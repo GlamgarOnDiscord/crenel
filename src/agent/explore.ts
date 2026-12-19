@@ -25,6 +25,7 @@ import { z } from "zod";
 import type { Config } from "../core/config.js";
 import { safeFetch, type SafeResponse } from "../core/net.js";
 import { deriveMarkers, WHOAMI_PATHS } from "./markers.js";
+import { ensureSessions, sessionCookie } from "./sessions.js";
 import { Scope, type NetEvent } from "../core/scope.js";
 import type { Check, Finding, Severity } from "../core/types.js";
 import { relative, walkFiles } from "../core/walk.js";
@@ -94,15 +95,21 @@ const requestShape = z.object({
   /** Bypass the read repetition detector when a second observation is intentional. */
   fresh: z.boolean().optional(),
 });
+/** A model often writes a lead's request as one line ("GET /path"): accept it instead of refusing the whole lead. */
+const requestOrLine = z.preprocess((v) => {
+  if (typeof v !== "string") return v;
+  const m = /^\s*(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s+(\S+)/i.exec(v);
+  return m ? { method: m[1]!.toUpperCase(), url: m[2]! } : { url: v.trim() };
+}, requestShape);
 const severity = z.enum(["info", "low", "medium", "high", "critical"]);
-const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag" } as const;
+const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag" } as const;
 const TOOL_ARGS = {
   "http.request": requestShape,
   "code.search": z.object({ pattern: z.string().min(1).max(200), glob: z.string().max(100).optional(), ignoreCase: z.boolean().optional() }),
   "code.read": z.object({ path: z.string().min(1).max(500), from: z.number().int().min(1).optional(), to: z.number().int().min(1).optional() }),
   "bundle.fetch": z.object({ path: z.string().max(2000).optional(), grep: z.string().max(200).optional() }),
   "toolbox.run": z.object({ tool: z.enum(TOOL_NAMES as unknown as [ToolName, ...ToolName[]]), args: z.array(z.string()).max(40).default([]) }),
-  "note.lead": z.object({ title: z.string().min(1).max(200), reasoning: z.string().max(2000).default(""), severity: severity.default("low"), location: z.string().max(500).optional(), requests: z.array(requestShape).max(5).optional() }),
+  "note.lead": z.object({ title: z.string().min(1).max(200), reasoning: z.string().max(2000).default(""), severity: severity.default("low"), location: z.string().max(500).optional(), requests: z.array(requestOrLine).max(5).optional() }),
   "claim.submit": z.object({
     class: z.enum(Object.keys(CLAIM_CLASSES) as [keyof typeof CLAIM_CLASSES, ...(keyof typeof CLAIM_CLASSES)[]]),
     title: z.string().min(1).max(200), severity: severity.default("medium"), reasoning: z.string().max(2000).default(""),
@@ -112,7 +119,8 @@ const TOOL_ARGS = {
 export type ExploreTool = keyof typeof TOOL_ARGS;
 const TURN = z.object({ thought: z.string().max(4000).optional(), calls: z.array(z.object({ tool: z.string(), args: z.unknown().optional() })).max(20).default([]), done: z.boolean().default(false) });
 const MAX_CALLS_PER_TURN = 8;
-const MAX_CLAIMS = 12;
+/** Claims one exploration may submit. A proof costs requests, which the request budget already bounds. */
+const MAX_CLAIMS = 30;
 
 /* ---------------- results ---------------- */
 
@@ -238,6 +246,7 @@ export class Explorer {
         + (links.length ? `\nLiens de la page d'accueil:\n${fence(untrusted("links", links.join("\n"), 2000))}` : ""));
     }
     for (let turn = 1; turn <= this.d.budget.maxCalls; turn++) {
+      await this.sessions();
       if (this.ac.signal.aborted) break;
       const over = this.overBudget();
       if (over) { this.halt(over); break; }
@@ -287,6 +296,12 @@ export class Explorer {
     return { found: this.found, calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, lines };
   }
 
+  /** Accounts that declare a login flow get a session (and a new one when a short-lived token is about to expire). */
+  private async sessions(): Promise<void> {
+    const accounts = ((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined;
+    try { for (const line of await ensureSessions(accounts, this.scope, this.d.config.scope.stagingUrl)) this.d.emit("log", { m: `exploration: ${line}` }); } catch { /* a failed login means fewer probes, never a finding */ }
+  }
+
   /* ---------------- the prompt ---------------- */
 
   private prompt(turn: number): string {
@@ -309,15 +324,17 @@ export class Explorer {
         `   replay: {request:{method?,url,as?,headers?,body?}, expect:{status?, bodyIncludes:["texte précis présent dans la réponse"]}, control?:{as}, id?}. Prouvé seulement si la réponse contient ces textes, que les témoins (sans identifiants, ou en tant qu'un autre compte, et un objet inexistant) ne les contiennent pas, et que l'un d'eux est le marqueur d'un AUTRE compte que celui de la requête (sinon c'est un fait rejoué, gardé comme piste).\n` +
         `   cross-actor: {url, attacker:"a"|"c"|"anon", owner?:"b", id?}. Prouvé si l'attaquant lit l'objet du propriétaire (même réponse ou marqueur), qu'un id inexistant ne répond pas pareil, et qu'un anonyme ne l'obtient pas. Tente aussi attacker:"anon" sur tout endpoint d'objet authentifié: si l'anonyme obtient l'objet d'un compte avec son marqueur, c'est une fuite d'auth prouvée (le validateur escalade seul).\n` +
         `   secret: {request:{url,as?}}. Prouvé si la réponse contient une clé secrète de forme connue (pas une clé publique).\n` +
+        `   credential-exposure: {request:{method?,url,as?,body?}}. Fuite d'identifiants: prouvé si la réponse à cette lecture contient le mot de passe d'un AUTRE compte de test (en clair ou en condensat md5/sha non salé), que le validateur connaît et que tu ne vois jamais. À soumettre pour tout point qui renvoie des comptes avec un champ password/hash (debug, liste d'utilisateurs, export, dump obtenu par injection), en anonyme ou depuis un autre compte.\n` +
         `   file-match: {file, text, line?}. Prouvé si le texte cité (12 caractères min.) est dans le fichier.\n` +
-        `   injection: {url, param, where?:"query"|"body"|"json", value?, method?, as?, timing?:true pour une SQLi aveugle temporelle (dernier recours quand aucun différentiel booléen/erreur n'apparaît)} pour un point REST (where:"json" place le paramètre dans un corps JSON pour les API JSON), OU {url, gql:"{ champ(arg:\\"__INJECT__\\"){...} }"} pour GraphQL (mets __INJECT__ là où la charge entre). Le validateur génère LUI-MÊME ses charges et prouve par oracle générique: SQLi (une condition VRAIE répond comme la base, une FAUSSE diverge; ou une erreur SQL), XSS réfléchi (balise injectée renvoyée non échappée), injection de template/commande (un calcul 7*7=49 que le serveur a évalué), NoSQL (opérateurs $ne/$eq en query bracket, body JSON, ou body multi-champ via bodyTemplate avec "__INJECT__" au champ ciblé, ex. login {user, pass:"__INJECT__"}: toujours-vrai répond comme la base, toujours-faux diverge). Un paramètre ignoré n'est jamais prouvé.`,
+        `   injection: {url, param, where?:"query"|"body"|"json", value?, method?, as?, timing?:true pour une SQLi aveugle temporelle (dernier recours quand aucun différentiel booléen/erreur n'apparaît)} pour un point REST (where:"json" place le paramètre dans un corps JSON pour les API JSON), OU {url, gql:"{ champ(arg:\\"__INJECT__\\"){...} }"} pour GraphQL (mets __INJECT__ là où la charge entre), OU {url:"/users/__INJECT__", value:"une valeur valide du segment"} quand le paramètre est un SEGMENT DE CHEMIN (mets __INJECT__ à la place du segment; value est la valeur normale, qui sert de référence). Le validateur génère LUI-MÊME ses charges et prouve par oracle générique: SQLi (une condition VRAIE répond comme la base, une FAUSSE diverge; ou une erreur SQL), XSS réfléchi (balise injectée renvoyée non échappée), injection de template/commande (un calcul 7*7=49 que le serveur a évalué), NoSQL (opérateurs $ne/$eq en query bracket, body JSON, ou body multi-champ via bodyTemplate avec "__INJECT__" au champ ciblé, ex. login {user, pass:"__INJECT__"}: toujours-vrai répond comme la base, toujours-faux diverge). Un paramètre ignoré n'est jamais prouvé.`,
         `   ssrf: {url, param (ou gql), where?, method?, as?}. Prouvé hors-bande : un écouteur reçoit la requête que le serveur a faite vers l'URL de rappel injectée (l'adresse de rappel vient de la config, jamais de la claim). En GraphQL, écris __CALLBACK_URL__ là où va une URL, ou __CALLBACK_HOST__, __CALLBACK_PORT__ (sans guillemets si Int) et "/__INJECT__" pour un hôte, un port et un chemin séparés: le validateur les remplit.${ssrfCb}`,
         `   stored-xss: {storeUrl, storeParam (ou storeGql avec __INJECT__), storeWhere?, retrieveUrl, retrieveGql?}. Pour une XSS STOCKÉE: le validateur stocke un marqueur <svg> via la 1re requête puis vérifie qu'il est servi NON échappé par la 2e (retrieveUrl).`,
         `   dom-xss: {url, param, where?}. Pour une XSS DOM (reflétée par le JS de la page, pas dans le HTML brut): le validateur charge l'URL dans un vrai navigateur et prouve si le script injecté s'exécute (alert avec nonce).`,
         `   lfi: {url, param, where?}. Path traversal / LFI: le validateur fait lire un fichier système connu via ../ (plusieurs encodages) et prouve par le contenu du fichier (ex. root:x:0:0 de /etc/passwd).`,
         `   jwt-none: {url, as?, override?}. Le validateur prend le JWT du compte configuré (as, défaut "a"), forge une version non signée (alg:none, claims modifiables via override) et prouve si le serveur l'accepte là où l'anonyme est refusé. (jwt-forge couvre aussi confusion et secret faible.)`,
-        `   mass-assignment: {url, field, value, update?, readUrl?, method?, bodyType?, as?}. Un champ que le client ne devrait pas pouvoir fixer (role, isAdmin, credits, plan, verified…): le validateur lit l'objet de l'acteur, fait un update SANS le champ (contrôle: il ne doit pas bouger) puis AVEC field=value, et prouve si la relecture montre exactement value. Mutant, sur l'objet de l'acteur, donc mode actif requis. Pour un champ fixé à la CRÉATION (inscription avec role:"admin"): {mode:"create", url (POST de création), update (le corps; "__UNIQUE__" dans une chaîne devient une valeur neuve, ex. un e-mail), field, value, readUrl avec ":id", as?}: deux objets sont créés (sans puis avec le champ) et relus par leur id.`,
+        `   mass-assignment: {url, field, value, update?, readUrl?, method?, bodyType?, as?}. Un champ que le client ne devrait pas pouvoir fixer (role, isAdmin, credits, plan, verified…): le validateur lit l'objet de l'acteur, fait un update SANS le champ (contrôle: il ne doit pas bouger) puis AVEC field=value, et prouve si la relecture montre exactement value. Mutant, sur l'objet de l'acteur, donc mode actif requis. Pour un champ fixé à la CRÉATION (inscription avec role:"admin"): {mode:"create", url (POST de création), update (le corps; "__UNIQUE__" dans une chaîne devient une valeur neuve, ex. un e-mail), field, value, readUrl avec ":id" (ou, si la création ne renvoie pas d'id, readUrl = une LISTE qui renvoie les objets créés: chaque objet y est retrouvé par sa valeur __UNIQUE__), as?}: deux objets sont créés (sans puis avec le champ) et relus par leur id.`,
         `   cross-actor-write: {createUrl, createBody, objectUrl (avec ":id"), method:"DELETE"|"PUT"|"PATCH", field?, value?, body?, owner?:"b", attacker?:"a"}. Écriture entre comptes: le validateur fait CRÉER l'objet par le propriétaire (createBody; "__UNIQUE__" devient une valeur neuve), le relit, tente l'écriture sans identifiants (témoin) puis en tant qu'attaquant, et prouve si seule l'écriture de l'attaquant supprime l'objet (404 pour le propriétaire) ou fixe field=value. Mode actif requis.`,
+        `   account-takeover: {url avec ":victim" à la place de l'identifiant de connexion du compte visé, method?:"PUT"|"PATCH"|"POST", body avec "__PASSWORD__" là où va le nouveau mot de passe, attacker?:"a", victim?:"b"}. Prise de contrôle de compte: quand une route de changement de mot de passe (ou de réinitialisation) semble ne pas vérifier le propriétaire. Le validateur écrit un mot de passe que lui seul connaît sur le compte de la victime en tant qu'attaquant, prouve par la CONNEXION de la victime (le nouveau passe, l'ancien non; une cible inexistante est refusée), puis restaure l'ancien. Ne tente jamais ce changement toi-même avec http.request. Mode actif requis.`,
         `   user-enum: {url, existing (un identifiant que le point d'accès possède), field (le champ identifiant) ou bodyTemplate avec "__USER__", password?, where?, method?}. Énumération d'utilisateurs: le validateur envoie la requête avec cet identifiant puis avec DEUX identifiants aléatoires inexistants, et prouve si la réponse à l'existant diffère de celle, stable, aux deux inexistants (login/inscription; pas de reset qui envoie un e-mail).`,
         `   priv-escalation: {updateUrl (modif de son propre objet), update (le corps), field, value, gateUrl (un point d'accès que le compte ne peut PAS atteindre), as, method?}. Élévation de privilège: le validateur vérifie que gateUrl refuse le compte (deux fois) et l'anonyme, écrit field=value sur l'objet du compte, et prouve si gateUrl répond ENSUITE au compte (accès gagné). Mode actif requis.`,
         `   data-exposure: {url, as?}. Exposition de données en masse: le validateur lit l'endpoint avec le compte et prouve si la réponse contient les marqueurs d'au moins DEUX autres comptes (liste/recherche non filtrée), là où l'anonyme est refusé (différent de cross-actor qui vise un seul objet).`,
@@ -335,7 +352,7 @@ export class Explorer {
     return `${UNTRUSTED_PREAMBLE}\n` +
       `Tu explores, pour un outil défensif, une application que l'utilisateur possède et est autorisé à tester. Le plan fixe de Crenel ne couvre que des schémas connus; ton rôle est de trouver ce qu'il rate: une route de forme inhabituelle qui ne vérifie pas le propriétaire, un point de debug au nom inventé, un secret servi par une réponse. ` +
       `Rien de ce que tu dis n'est une preuve: seul un validateur qui rejoue la requête décide. Une affirmation non prouvée reste une piste.\n` +
-      `Sois offensif et persévérant dans le périmètre: énumère les identifiants d'objets (1,2,3…), essaie CHAQUE requête authentifiée aussi en "anon", teste chaque paramètre/argument injectable, ${this.d.mode === "full" ? "enchaîne les étapes (crée une ressource puis lis-la depuis un autre compte, et supprime ensuite ce que tu as créé), " : "enchaîne les lectures (un objet vu par un compte, relu depuis un autre), "}et sers-toi de la boîte à outils (${this.d.mode === "full" && this.d.budget.maxToolRuns > 0 ? `${this.d.budget.maxToolRuns} lancements` : "indisponible"}) pour cartographier et sonder. Ne t'arrête pas tant qu'il te reste du budget et des pistes non prouvées; vise large, puis transforme chaque piste en claim qu'un validateur peut décider. Avant de conclure (done:true), soumets les gains SÛRS non encore tentés même peu graves: une claim graphql si un endpoint GraphQL existe, une claim cors sur l'origine, une claim secret sur les scripts servis, et si des comptes de test existent une claim jwt-forge {url: un endpoint protégé, as: le compte} et une claim cross-actor sur chaque objet d'un autre compte que tu as vu. Dès que tu vois un endpoint de login/inscription, soumets une claim user-enum {url, existing: un identifiant connu, field}. Si un compte peut modifier son propre profil et qu'un endpoint lui est refusé, soumets une claim priv-escalation {updateUrl, field: le champ de rôle, value, gateUrl}. ${this.d.mode === "full" ? "Si tu peux créer un objet, soumets une claim cross-actor-write {createUrl, createBody, objectUrl, method} pour voir si un autre compte le supprime ou le modifie." : ""}\n` +
+      `Sois offensif et persévérant dans le périmètre: énumère les identifiants d'objets (1,2,3…), essaie CHAQUE requête authentifiée aussi en "anon", teste chaque paramètre/argument injectable, ${this.d.mode === "full" ? "enchaîne les étapes (crée une ressource puis lis-la depuis un autre compte, et supprime ensuite ce que tu as créé), " : "enchaîne les lectures (un objet vu par un compte, relu depuis un autre), "}ne pointe JAMAIS un paramètre de requête côté serveur (import, fetch, webhook) vers la cible elle-même (elle peut se bloquer en s'appelant: c'est le validateur ssrf qui fournit l'adresse de rappel), et sers-toi de la boîte à outils (${this.d.mode === "full" && this.d.budget.maxToolRuns > 0 ? `${this.d.budget.maxToolRuns} lancements` : "indisponible"}) pour cartographier et sonder. Ne t'arrête pas tant qu'il te reste du budget et des pistes non prouvées; vise large, puis transforme chaque piste en claim qu'un validateur peut décider. Avant de conclure (done:true), soumets les gains SÛRS non encore tentés même peu graves: une claim graphql si un endpoint GraphQL existe, une claim cors sur l'origine, une claim secret sur les scripts servis, et si des comptes de test existent une claim jwt-forge {url: un endpoint protégé, as: le compte} et une claim cross-actor sur chaque objet d'un autre compte que tu as vu. Dès que tu vois un endpoint de login/inscription, soumets une claim user-enum {url, existing: un identifiant connu, field}. Si un compte peut modifier son propre profil et qu'un endpoint lui est refusé, soumets une claim priv-escalation {updateUrl, field: le champ de rôle, value, gateUrl}. ${this.d.mode === "full" ? "Si tu peux créer un objet, soumets une claim cross-actor-write {createUrl, createBody, objectUrl, method} pour voir si un autre compte le supprime ou le modifie." : ""}\n` +
       `Cible: ${cfg.scope.stagingUrl ?? "(pas de stagingUrl: projet seulement)"}. Hôtes déclarés: ${cfg.scope.allowedHosts.join(", ") || "aucun"}. ` +
       `Comptes de test: ${accounts.join(", ") || "aucun"}; "anon" = sans identifiants. Ressources déjà couvertes par la matrice: ${JSON.stringify((opts.resources ?? []).map((r) => r.path))}.\n` +
       `Demande de l'utilisateur: ${one(this.d.userPrompt, 400)}\n` +
@@ -424,6 +441,7 @@ export class Explorer {
     // Only GET and HEAD are reads for the gate; anything else, even a read-only POST, is a write here.
     const read = method === "GET" || method === "HEAD";
     const as = r.as ?? "anon";
+    if (as !== "anon") await this.sessions();
     if (as !== "anon" && !actorToken(this.d.config.options, as)) return refuse(`aucun jeton configuré pour le compte ${as.toUpperCase()}`);
     if (!read) {
       if (this.d.mode !== "full") return refuse(`${method} modifie l'état: seulement en exploration "full"`);
@@ -442,7 +460,8 @@ export class Explorer {
     const token = actorToken(this.d.config.options, as);
     let res: SafeResponse;
     try {
-      res = await safeFetch(url, this.scope, { method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: r.body, maxBytes: 256 * 1024 });
+      const cookie = as === "anon" ? undefined : sessionCookie(((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[as]);
+      res = await safeFetch(url, this.scope, { method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, maxBytes: 256 * 1024 });
     } catch (err) {
       this.log.push({ method, url, as, refused: (err as Error).message });
       return refuse(one((err as Error).message, 200));
@@ -704,7 +723,7 @@ export function lossStage(v: ClaimVerdict): string {
 }
 
 /** Most requests a claim's validator can send, reserved before it runs so a proof is never cut halfway. */
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {
@@ -717,6 +736,7 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
     case "cross-actor-write": method = "POST"; break; // the owner's create first, then the attacker's DELETE/PUT/PATCH
     case "user-enum": method = m(d.method) ?? (d.where === "query" ? "GET" : "POST"); break;
     case "priv-escalation": method = m(d.method) ?? "PUT"; break;
+    case "account-takeover": method = m(d.method) ?? "PUT"; break;
     case "bfla": method = m(d.method) ?? "GET"; break;
     case "stored-xss": method = m(d.storeMethod) ?? "POST"; break;
     case "injection": case "ssrf": case "lfi":
@@ -737,7 +757,7 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
     const urls = [d.storeUrl, d.retrieveUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
     return urls.length ? urls : null;
   }
-  const raw = (cls === "cross-actor" || cls === "injection" || cls === "ssrf" || cls === "dom-xss" || cls === "lfi" || cls === "mass-assignment" || cls === "cors" || cls === "reuse" || cls === "redirect" || cls === "graphql" || cls === "user-enum" || cls === "data-exposure" || cls === "bfla") ? d.url : (cls === "jwt-none" || cls === "jwt-forge") ? d.url : (d.request as { url?: unknown } | undefined)?.url;
+  const raw = (cls === "cross-actor" || cls === "injection" || cls === "ssrf" || cls === "dom-xss" || cls === "lfi" || cls === "mass-assignment" || cls === "cors" || cls === "reuse" || cls === "redirect" || cls === "graphql" || cls === "user-enum" || cls === "data-exposure" || cls === "bfla" || cls === "account-takeover") ? d.url : (cls === "jwt-none" || cls === "jwt-forge") ? d.url : (d.request as { url?: unknown } | undefined)?.url;
   if (cls === "cross-actor-write") {
     const urls = [d.createUrl, d.objectUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
     return urls.length === 2 ? urls : null;

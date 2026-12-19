@@ -234,3 +234,24 @@ test("safeFetch refuses a GraphQL mutation sent over GET without active testing"
   const ro = new Scope({ allowedHosts: ["a.example.com"] });
   await assert.rejects(safeFetch("https://a.example.com/graphql?query=mutation%7Bx%7D", ro), /not a read/);
 });
+
+test("a body shorter than its announced Content-Length is kept and flagged short, an empty one still throws", async () => {
+  const { createServer } = await import("node:net");
+  const srv = createServer((sock) => {
+    sock.once("data", (d) => {
+      const empty = d.toString().includes("/empty");
+      sock.write(`HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 100\r\nconnection: close\r\n\r\n${empty ? "" : "partial-body"}`, () => sock.destroy());
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+  const scope = new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base });
+  try {
+    const r = await safeFetch(`${base}/short`, scope);
+    assert.equal(r.status, 200);
+    assert.equal(r.body, "partial-body");
+    assert.equal(r.short, true);
+    assert.equal(r.truncated, false, "truncated means our size cap, which callers rely on");
+    await assert.rejects(() => safeFetch(`${base}/empty`, scope));
+  } finally { srv.close(); }
+});

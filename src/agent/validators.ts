@@ -38,6 +38,10 @@ import { massAssignOracle, buildBody, fieldRaw, fieldValue, createdId, createAss
 import { corsOracle } from "./cors.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
+import { ensureSessions, forgetSession, sessionCookie, sessionToken } from "./sessions.js";
+import { takeoverOracle } from "./takeover.js";
+import { login, type LoginSpec } from "../checks/session.js";
+import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, type RedirectResp } from "./redirect.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
@@ -437,7 +441,34 @@ export function cleanHeaders(h: Record<string, string> | undefined): Record<stri
 /** Bearer token of a configured account, from options.authz-matrix.accounts (never from a model). */
 export function actorToken(options: Record<string, unknown>, actor: Actor | undefined): string | undefined {
   if (!actor || actor === "anon") return undefined;
-  return ((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]?.token || undefined;
+  return sessionToken(((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]) || undefined;
+}
+
+/** A declared account's password as declared, read from the environment by the name its login flow gives (never from a model). */
+function declaredPassword(options: Record<string, unknown>, actor: Actor, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (actor === "anon") return undefined;
+  const name = (((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: { passwordEnv?: string } } | undefined)?.login?.passwordEnv;
+  return (name ? env[name] : undefined) || undefined;
+}
+
+/** The same password, only when it can serve as an oracle (credleak.ts: long enough, not a word a page may contain). */
+export function actorPassword(options: Record<string, unknown>, actor: Actor, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const v = declaredPassword(options, actor, env);
+  return v && usablePassword(v) ? v : undefined;
+}
+
+/** The first account other than `actor` whose password (clear or unsalted digest) is in `body` and not in the request. */
+export function foreignCredential(options: Record<string, unknown>, actor: Actor, body: string, sent: string, env: NodeJS.ProcessEnv = process.env): { account: "a" | "b" | "c"; form: CredentialForm } | null {
+  // A password the requester shares with another account identifies nobody: seeing one's own is not a leak.
+  const own = declaredPassword(options, actor, env);
+  for (const k of ["a", "b", "c"] as const) {
+    if (k === actor) continue;
+    const password = actorPassword(options, k, env);
+    if (!password || password === own) continue;
+    const form = credentialLeak({ body, sent, password });
+    if (form) return { account: k, form };
+  }
+  return null;
 }
 
 export function actorMarker(options: Record<string, unknown>, actor: Actor): string | undefined {
@@ -449,9 +480,13 @@ export function actorMarker(options: Record<string, unknown>, actor: Actor): str
 export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl">, urlOverride?: string): Promise<SafeResponse> {
   const url = urlOverride ?? resolveExploreUrl(req.url, env.stagingUrl);
   if (!url) throw new Error(`not an http(s) URL: ${String(req.url).slice(0, 120)}`);
+  // An account that declares a login flow is logged in (again) when its token is missing or about to expire.
+  if (actor && actor !== "anon") await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl);
   const token = actorToken(env.options, actor);
   if (actor && actor !== "anon" && !token) throw new Error(`no token configured for account ${actor.toUpperCase()}`);
-  const headers = { ...cleanHeaders(req.headers), ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  // A login that set a cookie next to its bearer needs both: the same session carries them together.
+  const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]) : undefined;
+  const headers = { ...cleanHeaders(req.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
   return safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024 });
 }
@@ -555,6 +590,10 @@ const exploreReplayValidator: Validator = {
     const foreign = (["a", "b", "c"] as const).filter((k) => k !== actor).map((k) => [k, actorMarker(env.options, k)] as const).find(([, m]) => m && includes.includes(m) && res.body.includes(m));
     const fact = `${actor === "anon" ? "without credentials" : `as account ${actor.toUpperCase()}`}, ${method} ${pathOnly(url)} returns ${includes.map((s) => `"${s.slice(0, 40)}"`).join(", ")}; ${controls.map((c) => c.label).join(" and ")} do not`;
     if (!foreign) {
+      // Another account's password (clear or unsalted digest) in the body is that account's credential: a proof on its own.
+      let sentText = sent; try { sentText = `${url} ${decodeURIComponent(url)} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`; } catch { sentText = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`; }
+      const cred = foreignCredential(env.options, actor, res.body, sentText);
+      if (cred) return { claimId: claim.id, state: "proven", validator: this.name, reason: `${fact}; the body carries account ${cred.account.toUpperCase()}'s password (${cred.form})`, evidence: { ...evidence, response: `HTTP ${res.status}\n(body withheld: it carries a credential)`, control: seen.join("; ") }, ceiling: "critical" };
       return no(`replayed (${fact}), but nothing in it is another account's data: whether it is a flaw is the model's reading. Expect another account's marker, or use the secret class for a key`, { ...evidence, control: seen.join("; ") });
     }
     return {
@@ -596,12 +635,14 @@ const exploreCrossActorValidator: Validator = {
     const req: ExploreRequest = { url };
     const ownerRes = await sendAs(req, owner, env, url);
     if (!ok2xx(ownerRes.status)) return no(`the owner (${owner.toUpperCase()}) gets HTTP ${ownerRes.status}: no object to compare`);
-    const marker = actorMarker(env.options, owner);
+    const declared = actorMarker(env.options, owner);
     // The URL is the model's: a marker it carries would come back as an echo, not as the owner's data.
     let decoded = url;
     try { decoded = decodeURIComponent(url); } catch { /* keep */ }
-    if (marker && (url.includes(marker) || decoded.includes(marker))) return no(`the URL itself carries ${owner.toUpperCase()}'s marker: a reflection would look like a leak, so it proves nothing`);
-    if (marker && !ownerRes.body.includes(marker)) return no(`the owner's response does not carry ${owner.toUpperCase()}'s marker: not shown to be ${owner.toUpperCase()}'s object`);
+    if (declared && (url.includes(declared) || decoded.includes(declared))) return no(`the URL itself carries ${owner.toUpperCase()}'s marker: a reflection would look like a leak, so it proves nothing`);
+    // An object that does not carry the marker (a basket, an order line) is judged like an account without one:
+    // by the object's own owner field against the identities in the two tokens (below), never by the body alone.
+    const marker = declared && ownerRes.body.includes(declared) ? declared : undefined;
     const id = typeof claim.detail.id === "string" ? claim.detail.id : undefined;
     const ctl = controlUrl(url, id);
     const attackerRes = await sendAs(req, attacker, env, url);
@@ -697,6 +738,42 @@ const exploreSecretValidator: Validator = {
   },
 };
 
+/* explore.credential-exposure: a response delivered to one actor carries ANOTHER declared account's password, in
+ * clear or as an unsalted digest (credleak.ts). The passwords are the operator's, read from the environment by the
+ * name each account's login flow declares; the claim supplies only the request. Read-only, replayed twice, with a
+ * control URL that must not carry it. The evidence never includes the body. */
+const exploreCredentialValidator: Validator = {
+  class: "explore.credential-exposure",
+  name: "credential exposure (another account's password, clear or unsalted digest, in the response)",
+  async validate(claim, env) {
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    const req = parseRequest(claim.detail.request);
+    if (!req) return no("no request to replay");
+    const url = resolveExploreUrl(req.url, env.stagingUrl);
+    if (!url) return no("not an http(s) URL");
+    if (!isReadRequest(req, url)) return no("only a read is replayed");
+    const actor = req.as ?? "anon";
+    if (!(["a", "b", "c"] as const).some((k) => k !== actor && actorPassword(env.options, k))) return no(`no other account has a password to recognise: declare accounts.<x>.login.passwordEnv (${MIN_PASSWORD} characters or more, two kinds of characters) for an account other than the requester`);
+    const method = (req.method ?? "GET").toUpperCase();
+    let sent = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`;
+    try { sent += ` ${decodeURIComponent(url)}`; } catch { /* keep */ }
+    const res = await sendAs(req, actor, env, url);
+    const evidence: Evidence = { request: reqLine(method, url, actor), response: `HTTP ${res.status}\n(body withheld: ${res.body.length} bytes)`, sha256: sha(res.body) };
+    if (!ok2xx(res.status)) return no(`HTTP ${res.status}: not a successful read`, evidence);
+    const cred = foreignCredential(env.options, actor, res.body, sent);
+    if (!cred) return no("the response carries no other declared account's password, in clear or as an unsalted digest", evidence);
+    const ctl = controlUrl(url, typeof claim.detail.id === "string" ? claim.detail.id : undefined);
+    const control = await sendAs(req, actor, env, ctl);
+    evidence.control = `${method} ${ctl} -> HTTP ${control.status}`;
+    if (ok2xx(control.status) && foreignCredential(env.options, actor, control.body, sent)) return no("a URL that names nothing returns the same credential: not specific to this request", evidence);
+    const again = await sendAs(req, actor, env, url);
+    const cred2 = ok2xx(again.status) ? foreignCredential(env.options, actor, again.body, sent) : null;
+    if (!cred2 || cred2.account !== cred.account) return no("the second replay did not reproduce", evidence);
+    const who = actor === "anon" ? "without credentials" : `as account ${actor.toUpperCase()}`;
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who}, ${method} ${pathOnly(url)} returns account ${cred.account.toUpperCase()}'s password (${cred.form === "plaintext" ? "in clear" : `unsalted ${cred.form} digest`}); a URL that names nothing does not`, evidence, ceiling: cred.form === "plaintext" ? "critical" : "high" };
+  },
+};
+
 /* explore.file-match: the quoted text is in the file, inside the project. */
 const exploreFileValidator: Validator = {
   class: "explore.file-match",
@@ -749,7 +826,9 @@ const pathOnly = (url: string) => { try { const u = new URL(url); return u.pathn
 
 /** Put `value` into `param` of a request, in the query string, the form body, or a
  * JSON body (so JSON REST endpoints receive the candidate too). Pure, tested. */
-export function injectParam(base: ExploreRequest, param: string, value: string, where: "query" | "body" | "json"): ExploreRequest {
+export function injectParam(base: ExploreRequest, param: string, value: string, where: "query" | "body" | "json" | "path"): ExploreRequest {
+  // path: the value replaces the literal __INJECT__ in the URL path, percent-encoded as one segment.
+  if (where === "path") return { ...base, url: base.url.replace(/__INJECT__/g, encodeURIComponent(value)), method: base.method ?? "GET" };
   if (where === "json") {
     let obj: Record<string, unknown> = {};
     if (base.body) { try { const p = JSON.parse(base.body); if (p && typeof p === "object" && !Array.isArray(p)) obj = p as Record<string, unknown>; } catch { /* non-JSON base body: start fresh */ } }
@@ -788,14 +867,16 @@ const exploreInjectionValidator: Validator = {
     const hasParam = typeof d.param === "string" && d.param.length > 0;
     const template = typeof d.bodyTemplate === "string" && d.bodyTemplate.includes('"__INJECT__"') ? d.bodyTemplate : null;
     if (typeof d.url !== "string") return no("need detail.url");
-    if (!gql && !hasParam && !template) return no("need detail.param (REST), detail.gql with __INJECT__ (GraphQL) or detail.bodyTemplate with \"__INJECT__\" (JSON)");
+    if (!gql && !hasParam && !template && !d.url.split("?")[0]!.includes("__INJECT__")) return no("need detail.param (REST), detail.gql with __INJECT__ (GraphQL) or detail.bodyTemplate with \"__INJECT__\" (JSON)");
     const url0 = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
-    const where: "query" | "body" | "json" = d.where === "body" ? "body" : d.where === "json" ? "json" : "query";
+    // A URL whose PATH carries __INJECT__ names a path-segment parameter, whatever `where` says.
+    const inPath = !gql && d.url.split("?")[0]!.includes("__INJECT__");
+    const where: "query" | "body" | "json" | "path" = inPath ? "path" : d.where === "body" ? "body" : d.where === "json" ? "json" : "query";
     const baseVal = typeof d.value === "string" && d.value ? d.value : "1";
-    const pname = hasParam ? d.param as string : gql ? "gql-arg" : (/"([^"]{1,60})"\s*:\s*"__INJECT__"/.exec(template ?? "")?.[1] ?? "__INJECT__");
+    const pname = hasParam ? d.param as string : gql ? "gql-arg" : inPath ? "path-segment" : (/"([^"]{1,60})"\s*:\s*"__INJECT__"/.exec(template ?? "")?.[1] ?? "__INJECT__");
     const actor = parseActor(d.as);
-    const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "query" ? "GET" : "POST"), as: actor, body: where !== "query" && typeof d.body === "string" ? d.body : undefined };
+    const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "query" || where === "path" ? "GET" : "POST"), as: actor, body: where !== "query" && where !== "path" && typeof d.body === "string" ? d.body : undefined };
     const imp0 = `crenel-${nonce(pname)}`;
     // A template-only claim: the value goes where "__INJECT__" is in the JSON body, as a string (SQL, XSS, template
     // and command probes) or as an operator object (NoSQL, below).
@@ -803,7 +884,7 @@ const exploreInjectionValidator: Validator = {
     const fetchWith = async (value: string) => {
       const req = gql ? { ...injectGraphql(d.url as string, gql, value), as: actor }
         : tplOnly ? { url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: template!.replace('"__INJECT__"', JSON.stringify(value)), as: actor }
-        : injectParam(base, d.param as string, value, where);
+        : injectParam(base, inPath ? "path-segment" : d.param as string, value, where);
       const res = await sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
       return { status: res.status, body: res.body, contentType: res.headers.get("content-type") ?? "" };
     };
@@ -901,7 +982,7 @@ const exploreInjectionValidator: Validator = {
     // or form body (param[$ne]=…, falsy param[$eq]=<fresh nonce>), or an operator
     // object in a JSON body (falsy {$in: []}, which matches nothing). Generic
     // document-store technique; the boolean differential or a new parse error decides.
-    if (gql === null && hasParam) {
+    if (gql === null && hasParam && !inPath) {
       const imp = `crenel-${nonce(pname)}`;
       if (where !== "json") {
         const opSend = async (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); const res = await sendAs({ ...req, as: actor }, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); return { status: res.status, body: res.body }; };
@@ -925,7 +1006,7 @@ const exploreInjectionValidator: Validator = {
     // 6. Time-based blind SQLi (opt-in: detail.timing true). A matched fast/slow pair
     // at the same point; the oracle needs clean separation, so a slow endpoint cannot
     // fool it. Only when the model asks, since it adds seconds of latency per context.
-    if (d.timing === true && hasParam) {
+    if (d.timing === true && (hasParam || inPath)) {
       const sleepMs = 1500, samples = 3;
       // Fast uses sleep(0), slow uses sleep(1.5s); same shape, so latency cancels.
       const forms: Array<{ fast: string; slow: string }> = [
@@ -1227,19 +1308,48 @@ const exploreMassAssignValidator: Validator = {
  * value, e.g. an e-mail), field, value, readUrl (with ":id" for the new object's id), as?}. Two objects are created on
  * the staging origin (control without the field, then with it) and read back as the same actor. They are not deleted:
  * the result says so. */
+/** The smallest JSON object in `body` one of whose own string values contains `unique`, serialised; undefined when none. Pure. */
+export function recordWith(body: string, unique: string): string | undefined {
+  let root: unknown;
+  try { root = JSON.parse(body); } catch { return undefined; }
+  let best: string | undefined;
+  const walk = (v: unknown, depth: number): void => {
+    if (!v || typeof v !== "object" || depth > 8) return;
+    if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return; }
+    const o = v as Record<string, unknown>;
+    if (Object.values(o).some((x) => typeof x === "string" && x.includes(unique))) { const j = JSON.stringify(o); if (best === undefined || j.length < best.length) best = j; }
+    for (const x of Object.values(o)) walk(x, depth + 1);
+  };
+  walk(root, 0);
+  return best;
+}
+
 async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): Promise<ClaimVerdict> {
   const d = claim.detail as { url?: unknown; field?: unknown; value?: unknown; update?: unknown; readUrl?: unknown; as?: unknown };
   const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: name, reason });
   if (typeof d.url !== "string" || typeof d.field !== "string" || !d.field || d.value === undefined) return no("create mode needs detail.url, field and value");
-  if (typeof d.readUrl !== "string" || !d.readUrl.includes(":id")) return no('create mode needs detail.readUrl with ":id" where the new object\'s id goes');
+  if (typeof d.readUrl !== "string" || !d.readUrl) return no('create mode needs detail.readUrl: with ":id" where the new object\'s id goes, or a listing that returns the created records');
+  // Without ":id" the readback is a listing: each created record is found in it by the unique value this
+  // validator put in its body, so one run never reads another object. That needs "__UNIQUE__" in the body.
+  const listing = !d.readUrl.includes(":id");
+  if (listing && !JSON.stringify(d.update ?? {}).includes("__UNIQUE__")) return no('a listing readback needs "__UNIQUE__" in detail.update, so each created record can be found by a value of its own');
   const url = resolveExploreUrl(d.url, env.stagingUrl);
   if (!url || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("create mode writes only to the declared stagingUrl's origin");
   const actor = parseActor(d.as);
   if (actor && actor !== "anon" && !actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
   const base = d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {};
-  const fresh = () => JSON.parse(JSON.stringify(base).replace(/__UNIQUE__/g, () => nonce("u"))) as Record<string, unknown>;
+  const fresh = (u: string) => JSON.parse(JSON.stringify(base).replace(/__UNIQUE__/g, listing ? () => u : () => nonce("u"))) as Record<string, unknown>;
   const create = async (extra: Record<string, unknown> | null) => {
-    const r = await sendAs({ url, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...fresh(), ...(extra ?? {}) }), as: actor }, actor, env, url);
+    const u = nonce("u");
+    const r = await sendAs({ url, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...fresh(u), ...(extra ?? {}) }), as: actor }, actor, env, url);
+    if (listing) {
+      if (!ok2xx(r.status)) return { status: r.status, body: r.body, id: undefined };
+      const listUrl = resolveExploreUrl(d.readUrl as string, env.stagingUrl);
+      if (!listUrl || new URL(listUrl).origin !== new URL(url).origin) return { status: 0, body: "", id: undefined };
+      const rr = await sendAs({ url: listUrl, method: "GET", as: actor }, actor, env, listUrl);
+      const rec = ok2xx(rr.status) ? recordWith(rr.body, u) : undefined;
+      return rec ? { status: rr.status, body: rec, id: u } : { status: ok2xx(rr.status) ? 404 : rr.status, body: "", id: undefined };
+    }
     const id = ok2xx(r.status) ? createdId(r.body) : undefined;
     if (!id) return { status: r.status, body: r.body, id };
     const readUrl = resolveExploreUrl((d.readUrl as string).replace(":id", encodeURIComponent(id)), env.stagingUrl);
@@ -1249,12 +1359,80 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   };
   let control, injected;
   try { control = await create(null); injected = await create({ [d.field]: d.value }); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-  if (!control.id || !injected.id) return no(`the create endpoint did not return a new object's id (HTTP ${control.status}): nothing to read back`);
+  if (!control.id || !injected.id) return no(listing ? `a created record was not found in the listing at ${String(d.readUrl)} by its unique value (HTTP ${control.status} / ${injected.status}): nothing to read back` : `the create endpoint did not return a new object's id (HTTP ${control.status}): nothing to read back. If a listing returns the created records, give it as readUrl (without ":id")`);
   const r = createAssignOracle({ field: d.field, injected: d.value, controlRead: control, injectedRead: injected });
   const left = `; two objects were created (ids ${control.id} and ${injected.id}) and left in place: delete them`;
   if (r.verdict === "set") return { claimId: claim.id, state: "proven", validator: name, reason: `Mass-assignment on create at ${pathOnly(url)}: ${r.reason} (whether "${d.field}" should be client-settable is the model's reading)${left}`, evidence: { request: `POST ${pathOnly(url)} with {"${d.field}": ${JSON.stringify(d.value)}}, read back at ${String(d.readUrl).replace(":id", injected.id)}`, response: `HTTP ${injected.status}\n${excerpt(injected.body)}`, sha256: sha(injected.body), control: `created without the field: id ${control.id}, read back HTTP ${control.status}` }, ceiling: "high" };
   return no(r.reason + left);
 }
+
+/* ---------------- explore.account-takeover ---------------- */
+// One account sets another account's password. The victim is a declared account with a login flow, so the proof
+// is the victim's own login (takeover.ts): it accepts a value only this validator knows after the attacker's
+// write, and refuses the old password. The password is restored afterwards (with the victim's new session, then
+// with the attacker's write if that fails), and the result says whether the old password logs in again.
+// Staging origin only; active mode. No password value appears in the claim, the verdict or the evidence.
+const exploreTakeoverValidator: Validator = {
+  class: "explore.account-takeover",
+  name: "account takeover (another account's password set, proven by the victim's login)",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; method?: unknown; body?: unknown; attacker?: unknown; victim?: unknown };
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    if (typeof d.url !== "string" || !d.url.includes(":victim")) return no('need detail.url with ":victim" where the victim\'s login name goes');
+    const bodyTpl = typeof d.body === "string" ? d.body : d.body && typeof d.body === "object" ? JSON.stringify(d.body) : "";
+    if (!bodyTpl.includes("__PASSWORD__")) return no('need detail.body with "__PASSWORD__" where the new password goes');
+    const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
+    if (!["PUT", "PATCH", "POST"].includes(method)) return no("the write must be PUT, PATCH or POST");
+    const attacker = parseActor(d.attacker) ?? "a", victim = parseActor(d.victim) ?? "b";
+    if (attacker === victim || victim === "anon") return no("attacker and victim must be two accounts, and the victim a declared one");
+    if (!env.scope.allowActiveTesting) return no("this proof changes a password: allowActiveTesting is off");
+    const spec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[victim] as { login?: LoginSpec } | undefined)?.login;
+    const old = declaredPassword(env.options, victim);
+    const name = spec ? (spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username) : undefined;
+    if (!spec || !old || !name) return no(`account ${victim.toUpperCase()} needs a declared login flow (username and passwordEnv): its own login is the proof, and its password is restored from it`);
+    if (attacker !== "anon" && !actorToken(env.options, attacker)) return no(`no token for account ${attacker.toUpperCase()}`);
+    const at = (who: string) => resolveExploreUrl((d.url as string).replace(/:victim/g, encodeURIComponent(who)), env.stagingUrl);
+    const url = at(name), ctl = at(`crenel-nonexistent-${randomBytes(6).toString("hex")}`);
+    if (!url || !ctl || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the write goes only to the declared stagingUrl's origin");
+    const fresh = `Cr-${randomBytes(12).toString("base64url")}`;
+    const body = (pw: string) => bodyTpl.replace(/__PASSWORD__/g, () => JSON.stringify(pw).slice(1, -1));
+    // A login that answers below 500 without a session REFUSED the password. A 5xx, a network or a scope
+    // failure says nothing about the password: it is an error of the proof, never a refusal.
+    const tryLogin = async (pw: string) => {
+      try { return await login({ stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, spec, { ...process.env, [spec.passwordEnv]: pw }); }
+      catch (e) { const m = /answered (\d+) with no token/.exec((e as Error).message); if (m && Number(m[1]) < 500) return null; throw e; }
+    };
+    const write = (to: string, pw: string, as: Actor) => sendAs({ url: to, method, headers: { "content-type": "application/json" }, body: body(pw), as }, as, env, to);
+    const oldWorkedBefore = !!(await tryLogin(old)), newWorkedBefore = !!(await tryLogin(fresh));
+    if (!oldWorkedBefore || newWorkedBefore) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: 0, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
+    const control = await write(ctl, fresh, attacker);
+    if (ok2xx(control.status)) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
+    // From here the password may have changed: whatever fails, the restore below runs and is reported.
+    let res: SafeResponse | undefined, session: Awaited<ReturnType<typeof tryLogin>> = null, oldWorksAfter = true, failure = "";
+    try {
+      res = await write(url, fresh, attacker);
+      session = await tryLogin(fresh);
+      oldWorksAfter = !!(await tryLogin(old));
+    } catch (e) { failure = (e as Error).message; }
+    // Put the password back: as the victim (its new session), else by the same write the attacker used.
+    let restored = false;
+    try {
+      if (session) await safeFetch(url, env.scope, { method, headers: { "content-type": "application/json", ...(session.token ? { authorization: `Bearer ${session.token}` } : {}), ...(session.cookie ? { cookie: session.cookie } : {}) }, body: body(old) });
+      if (!(await tryLogin(old))) { await write(url, old, attacker); restored = !!(await tryLogin(old)); } else restored = true;
+    } catch { restored = false; }
+    // The victim's held session may have been revoked by the change: the next probe logs in again.
+    forgetSession(spec);
+    const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`;
+    if (failure || !res) return no(`the proof could not finish (${failure || "no answer to the write"})${restoreNote}`);
+    const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
+    const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
+    // The write may have changed the password even when the takeover is not shown: the restore is always reported.
+    const tail = session && restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : restoreNote;
+    const evidence: Evidence = { request: `${reqLine(method, url, attacker)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
+    if (r.verdict !== "proven") return no(r.reason + tail, evidence);
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
+  },
+};
 
 /* ---------------- explore.cross-actor-write ---------------- */
 // A deletes or changes B's object. The object is created by B in the proof (so it
@@ -1752,7 +1930,7 @@ const exploreFlagValidator: Validator = {
   },
 };
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 
@@ -1761,6 +1939,8 @@ export async function validateClaim(claim: Claim, env: ValidatorEnv, validators 
   const v = validators.find((x) => x.class === claim.class);
   if (!v) return { claimId: claim.id, state: "unproven", validator: null, reason: `no validator for class ${claim.class}` };
   try {
+    // The generic validators check an account's token before their first request: a declared login flow is run first.
+    if (claim.class.startsWith("explore.")) await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl);
     return await v.validate(claim, env);
   } catch (err) {
     return { claimId: claim.id, state: "unproven", validator: v.name, reason: `replay failed: ${(err as Error).message}` };

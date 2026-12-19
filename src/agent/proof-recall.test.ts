@@ -1,0 +1,215 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Scope } from "../core/scope.js";
+import { recordWith, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+
+// A neutral fixture (no bench's routes or values): a directory keyed by a path segment, two diagnostic
+// reads, a signup that returns no id, carts with an owner field, and a login that issues 60 s JWTs.
+const PW_A = "fixture-A-passphrase", PW_B = "fixture-B-passphrase";
+const jwt = (id: number, ttl = 60) => `${Buffer.from('{"alg":"HS256","typ":"JWT"}').toString("base64url")}.${Buffer.from(JSON.stringify({ sub: String(id), exp: Math.floor(Date.now() / 1000) + ttl })).toString("base64url")}.${Buffer.from(`sig-${id}-${Math.random()}`).toString("base64url")}`;
+
+function fixture() {
+  const roster: { handle: string; staff: boolean }[] = [];
+  const issued = new Map<string, number>();
+  const pw: Record<string, string> = { ana: PW_A, ben: PW_B };
+  const ids: Record<string, number> = { ana: 11, ben: 22 };
+  let logins = 0, flaky = false;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const who = issued.get((req.headers.authorization ?? "").replace(/^Bearer /, ""));
+      const json = (s: number, b: unknown) => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+      const body = (() => { try { return JSON.parse(raw || "{}") as Record<string, unknown>; } catch { return {}; } })();
+      if (u.pathname === "/session" && req.method === "POST") {
+        logins++;
+        const user = String(body.username ?? "");
+        // After a flaky change, a login with the declared (old) password fails with a server error once.
+        if (flaky && user === "ben" && body.password === PW_B && pw.ben !== PW_B) { flaky = false; return json(500, { error: "backend down" }); }
+        const id = pw[user] !== undefined && body.password === pw[user] ? ids[user]! : 0;
+        if (!id) return json(401, { error: "bad credentials" });
+        const t = jwt(id); issued.set(t, id);
+        return json(200, { token: t });
+      }
+      // A password change that checks no owner, and one that does.
+      let pm = u.pathname.match(/^\/(people|safe-people|flaky-people)\/([^/]+)\/pass$/);
+      if (pm && req.method === "PUT") {
+        const user = decodeURIComponent(pm[2]!);
+        if (!who) return json(401, {});
+        if (pw[user] === undefined) return json(404, {});
+        if (pm[1] === "safe-people" && ids[user] !== who) return json(403, {});
+        if (pm[1] === "flaky-people" && body.password !== PW_B) flaky = true;
+        pw[user] = String(body.password ?? "");
+        return json(204, {});
+      }
+      // A path segment concatenated into a string comparison: `x' AND 'n'='m` is evaluated.
+      let m = u.pathname.match(/^\/people\/(.+)$/);
+      if (m) {
+        const seg = decodeURIComponent(m[1]!);
+        const q = /^(\w+)' AND '(\d)'='(\d)$/.exec(seg);
+        const name = q ? (q[2] === q[3] ? q[1] : null) : /^\w+$/.test(seg) ? seg : null;
+        return name === "kim" ? json(200, { name: "kim", team: "blue" }) : json(404, { error: "no such person" });
+      }
+      // The same lookup done safely: the segment is only ever compared whole.
+      m = u.pathname.match(/^\/safe-people\/(.+)$/);
+      if (m) return decodeURIComponent(m[1]!) === "kim" ? json(200, { name: "kim", team: "blue" }) : json(404, { error: "no such person" });
+      if (u.pathname === "/diag/accounts") return json(200, { accounts: [{ name: "ana", password: PW_A }, { name: "ben", password: PW_B }] });
+      if (u.pathname === "/diag/digests") return who ? json(200, { accounts: [{ name: "ben", pw: createHash("md5").update(PW_B).digest("hex") }] }) : json(401, {});
+      if (u.pathname === "/diag/clean") return json(200, { accounts: [{ name: "ben", password: "(hidden)" }] });
+      if (u.pathname === "/diag/mine") return who === 11 ? json(200, { name: "ana", password: PW_A }) : json(401, {});
+      if ((u.pathname === "/signup" || u.pathname === "/signup-safe") && req.method === "POST") {
+        roster.push({ handle: String(body.handle ?? ""), staff: u.pathname === "/signup" && body.staff === true });
+        return json(200, { message: "created" });
+      }
+      if (u.pathname === "/roster") return json(200, { people: roster });
+      // Carts carry an owner field and no account marker.
+      m = u.pathname.match(/^\/(carts|safe-carts)\/(\d+)$/);
+      if (m) {
+        if (!who) return json(401, {});
+        if (m[2] !== "7") return json(404, {});
+        return m[1] === "carts" || who === 22 ? json(200, { id: 7, OwnerId: 22, lines: [{ sku: "p-1", qty: 2 }] }) : json(403, {});
+      }
+      json(404, {});
+    });
+  });
+  return { srv, logins: () => logins };
+}
+
+async function withFixture(fn: (env: ValidatorEnv, logins: () => number) => Promise<void>, active = true) {
+  const f = fixture();
+  await new Promise<void>((r) => f.srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(f.srv.address() as AddressInfo).port}`;
+  process.env.CRENEL_TEST_PW_A = PW_A; process.env.CRENEL_TEST_PW_B = PW_B;
+  try {
+    await fn({
+      scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: active, stagingUrl: base }), projectDir: process.cwd(), stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: {
+        a: { marker: "ana-marker-zz", login: { url: "/session", username: "ana", passwordEnv: "CRENEL_TEST_PW_A" } },
+        b: { marker: "ben-marker-zz", login: { url: "/session", username: "ben", passwordEnv: "CRENEL_TEST_PW_B" } },
+      } } },
+    }, f.logins);
+  } finally { f.srv.close(); delete process.env.CRENEL_TEST_PW_A; delete process.env.CRENEL_TEST_PW_B; }
+}
+
+const claim = (cls: string, detail: Record<string, unknown>): Claim => ({ id: "c1", class: cls, source: "llm", detail });
+
+test("credential-exposure: another account's clear password served to anyone is proven, and the body is withheld", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.credential-exposure", { request: { url: "/diag/accounts", as: "anon" } }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.equal(v.ceiling, "critical");
+    assert.ok(!JSON.stringify(v).includes(PW_A) && !JSON.stringify(v).includes(PW_B), "no password in the verdict");
+  });
+});
+
+test("credential-exposure: an unsalted digest of B's password read by A is proven (account from a login flow)", async () => {
+  await withFixture(async (env, logins) => {
+    const v = await validateClaim(claim("explore.credential-exposure", { request: { url: "/diag/digests", as: "a" } }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /md5/);
+    assert.equal(logins(), 2, "one login per declared account, however many requests the proof sends");
+  });
+});
+
+test("credential-exposure: no credential, or only the requester's own, stays unproven", async () => {
+  await withFixture(async (env) => {
+    assert.equal((await validateClaim(claim("explore.credential-exposure", { request: { url: "/diag/clean", as: "anon" } }), env)).state, "unproven");
+    assert.equal((await validateClaim(claim("explore.credential-exposure", { request: { url: "/diag/mine", as: "a" } }), env)).state, "unproven");
+  });
+});
+
+test("replay: a fact whose body carries another account's password is proven by the same oracle", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.replay", { request: { url: "/diag/accounts", as: "anon" }, expect: { status: 200, bodyIncludes: ['"accounts"', '"name":"ben"'] } }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.ok(!JSON.stringify(v).includes(PW_B));
+  });
+});
+
+test("sessions: without active mode no login is sent, and the account has no token", async () => {
+  await withFixture(async (env, logins) => {
+    await assert.rejects(() => validateClaim(claim("explore.credential-exposure", { request: { url: "/diag/digests", as: "a" } }), env).then((v) => { if (v.state !== "proven") throw new Error(v.reason); }));
+    assert.equal(logins(), 0);
+  }, false);
+});
+
+test("injection: a path segment is proven by the boolean differential, a whole-segment lookup is not", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.injection", { url: "/people/__INJECT__", value: "kim" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /path-segment/);
+    const safe = await validateClaim(claim("explore.injection", { url: "/safe-people/__INJECT__", value: "kim" }), env);
+    assert.equal(safe.state, "unproven");
+  });
+});
+
+test("mass-assignment on create: a create that returns no id is read back from a listing, by the record's unique value", async () => {
+  await withFixture(async (env) => {
+    const d = { mode: "create", update: { handle: "__UNIQUE__" }, field: "staff", value: true, readUrl: "/roster", as: "anon" };
+    const v = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    const safe = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup-safe" }), env);
+    assert.equal(safe.state, "unproven");
+    const noUnique = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup", update: { handle: "fixed" } }), env);
+    assert.equal(noUnique.state, "unproven");
+    assert.match(noUnique.reason, /__UNIQUE__/);
+  });
+});
+
+test("recordWith picks the smallest object holding the unique value", () => {
+  assert.equal(recordWith(JSON.stringify({ people: [{ handle: "x1" }, { handle: "u-77", staff: true }] }), "u-77"), JSON.stringify({ handle: "u-77", staff: true }));
+  assert.equal(recordWith(JSON.stringify({ people: [{ handle: "x1" }] }), "u-77"), undefined);
+  assert.equal(recordWith("not json", "u-77"), undefined);
+});
+
+test("cross-actor: an object without the owner's marker is judged by its owner field, not refused", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.cross-actor", { url: "/carts/7", attacker: "a", owner: "b", id: "7" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    const safe = await validateClaim(claim("explore.cross-actor", { url: "/safe-carts/7", attacker: "a", owner: "b", id: "7" }), env);
+    assert.equal(safe.state, "unproven");
+  });
+});
+
+test("account-takeover: A setting B's password is proven by B's login, then restored; an owner-checked route is not", async () => {
+  await withFixture(async (env) => {
+    const d = { method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b" };
+    const v = await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /restored/);
+    assert.ok(!JSON.stringify(v).includes(PW_B), "no password in the verdict");
+    // The declared password logs in again: the same proof can run a second time.
+    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), env)).state, "proven");
+    const safe = await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), env);
+    assert.equal(safe.state, "unproven");
+  });
+});
+
+test("account-takeover: refused without active mode, a :victim placeholder or a declared login", async () => {
+  await withFixture(async (env) => {
+    assert.match((await validateClaim(claim("explore.account-takeover", { url: "/people/ben/pass", body: { password: "__PASSWORD__" } }), env)).reason, /:victim/);
+    assert.match((await validateClaim(claim("explore.account-takeover", { url: "/people/:victim/pass", body: { password: "x" } }), env)).reason, /__PASSWORD__/);
+  });
+  await withFixture(async (env) => {
+    assert.equal((await validateClaim(claim("explore.account-takeover", { url: "/people/:victim/pass", body: { password: "__PASSWORD__" } }), env)).state, "unproven");
+  }, false);
+});
+
+test("credential-exposure: a password the requester shares with another account identifies nobody", async () => {
+  await withFixture(async (env) => {
+    process.env.CRENEL_TEST_PW_B = PW_A;
+    assert.equal((await validateClaim(claim("explore.credential-exposure", { request: { url: "/diag/mine", as: "a" } }), env)).state, "unproven");
+  });
+});
+
+test("account-takeover: a login that fails with a server error is not read as a refused password", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.account-takeover", { url: "/flaky-people/:victim/pass", method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b" }), env);
+    assert.equal(v.state, "unproven", v.reason);
+    assert.match(v.reason, /declared password logs in/);
+  });
+});

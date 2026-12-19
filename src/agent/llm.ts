@@ -50,6 +50,7 @@ function runCli(args: string[], input: string, call: LlmCall = {}): Promise<stri
 export const DEFAULT_MODEL = "opus-4-8";
 const CLAUDE_MODELS: Record<string, string> = {
   "opus-4-8": "claude-opus-4-8",
+  "mythos-5-2": "claude-mythos-5-2",
   opus: "opus",
   sonnet: "sonnet",
   haiku: "haiku",
