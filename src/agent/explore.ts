@@ -26,7 +26,7 @@ import type { Config } from "../core/config.js";
 import { safeFetch, type SafeResponse } from "../core/net.js";
 import { deriveMarkers, WHOAMI_PATHS } from "./markers.js";
 import { ensureSessions, sessionCookie } from "./sessions.js";
-import { Scope, type NetEvent } from "../core/scope.js";
+import { Scope, ScopeError, type NetEvent } from "../core/scope.js";
 import type { Check, Finding, Severity } from "../core/types.js";
 import { relative, walkFiles } from "../core/walk.js";
 import { crawlLiveBundle, extractEndpoints, type ServedFile } from "../checks/live-bundle.js";
@@ -231,7 +231,9 @@ export class Explorer {
   private async targetDown(after: string): Promise<string> {
     const base = this.d.config.scope.stagingUrl;
     if (!base || this.ac.signal.aborted) return "";
-    const alive = async () => { try { await safeFetch(base, this.scope, { method: "GET", maxBytes: 1024 }); return true; } catch { return false; } };
+    // A refusal of our own (request budget, scope) is not a dead target: only a request that went out and got no answer is.
+    if (this.budgetLeft()) return "";
+    const alive = async () => { try { await safeFetch(base, this.scope, { method: "GET", maxBytes: 1024 }); return true; } catch (e) { return e instanceof ScopeError; } };
     if (await alive()) return "";
     const t0 = Date.now();
     const wait = (this.d.config.options.explore as { targetWaitMs?: number } | undefined)?.targetWaitMs ?? TARGET_WAIT_MS;
@@ -762,11 +764,11 @@ export function lossStage(v: ClaimVerdict): string {
   return "detail";
 }
 
-/** Most requests a claim's validator can send, reserved before it runs so a proof is never cut halfway. */
 /** How long a hung target is waited for before the exploration stops. */
 const TARGET_WAIT_MS = 180_000;
 
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 22, "weak-credential": 26 };
+/** Most requests a claim's validator can send, reserved before it runs so a proof is never cut halfway. */
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 24, "weak-credential": 27 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {

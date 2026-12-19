@@ -21,21 +21,26 @@ test("the collector records what calls it and serves the hits to the key holder 
     assert.ok(hits.includes("nonce-one") && hits.includes("nonce-two"));
     assert.ok(!hits.includes("__crenel"), "reading the hits is not itself a hit");
     assert.equal(cb.url("n1"), `http://127.0.0.1:${c.port}/n1`);
-    assert.deepEqual(await remoteCallback("h", 1, async () => "not json").hits(), []);
+    await assert.rejects(async () => remoteCallback("h", 1, async () => "not json").hits(), "an unreadable collector is an error, never an empty list");
+    for (let i = 0; i < 5200; i++) await fetch(`${base}/filler-${i}`);
+    await fetch(`${base}/latest-nonce`);
+    assert.ok((await cb.hits()).includes("latest-nonce"), "the newest hits are kept when the log is full");
   } finally { await c.close(); }
 });
 
-// A target with one route that fetches the URL it is given (vulnerable) and one that only stores it.
+// A target with one route that fetches the URL it is given (vulnerable) and one that ignores it.
+let targetRequests = 0;
 function target() {
   return createServer((req, res) => {
+    targetRequests++;
     const u = new URL(req.url!, "http://x");
     const link = u.searchParams.get("link") ?? "";
     if (u.pathname === "/preview" && /^http:\/\/127\.0\.0\.1:/.test(link)) { void fetch(link).catch(() => {}).then(() => { res.writeHead(200); res.end("fetched"); }); return; }
-    res.writeHead(200); res.end("stored");
+    res.writeHead(200); res.end("ignored");
   });
 }
 
-test("explore.ssrf through a collector: a server-side fetch is proven, a stored link is not, a bad setup sends nothing", async () => {
+test("explore.ssrf through a collector: a server-side fetch is proven, an ignored link is not, a bad setup sends nothing", async () => {
   const c = await startCollector("127.0.0.1", 0, KEY);
   const t = target();
   await new Promise<void>((r) => t.listen(0, "127.0.0.1", r));
@@ -49,10 +54,12 @@ test("explore.ssrf through a collector: a server-side fetch is proven, a stored 
     assert.equal(v.state, "proven", v.reason);
     const safe = await validateClaim(claim("/bookmark"), env(ok));
     assert.equal(safe.state, "unproven");
+    const sent = targetRequests;
     assert.match((await validateClaim(claim("/preview"), env({ ssrfCollectorUrl: ok.ssrfCollectorUrl }))).reason, /needs ssrfCallbackHost and ssrfCallbackPort/);
     process.env.CRENEL_COLLECTOR_KEY = "another-key-0123456789";
     assert.match((await validateClaim(claim("/preview"), env(ok))).reason, /refused the key/);
     delete process.env.CRENEL_COLLECTOR_KEY;
     assert.match((await validateClaim(claim("/preview"), env(ok))).reason, /CRENEL_COLLECTOR_KEY/);
+    assert.equal(targetRequests, sent, "a bad collector setup sends nothing to the target");
   } finally { delete process.env.CRENEL_COLLECTOR_KEY; t.close(); await c.close(); }
 });

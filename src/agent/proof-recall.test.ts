@@ -262,7 +262,7 @@ test("weak-credential: an account seen in a response that logs in with a common 
     const v = await validateClaim(claim("explore.weak-credential", { username: "ops" }), env);
     assert.equal(v.state, "proven", v.reason);
     assert.ok(!v.reason.includes("changeme") && !JSON.stringify(v.evidence).includes("changeme"), "the password is masked");
-    assert.match(v.reason, /c•+e \(8 characters\)/);
+    assert.match(v.reason, /c•+ \(8 characters\)/);
     assert.match(v.evidence?.control ?? "", /random password → 401/);
   });
 });
@@ -274,7 +274,7 @@ test("weak-credential: a strong password, a declared account, a login that accep
     assert.match((await validateClaim(claim("explore.weak-credential", { username: "ops" }), loginAt(env, "/open-session"))).reason, /accepts anything/);
     const t = await validateClaim(claim("explore.weak-credential", { username: "vault" }), loginAt(env, "/throttled-session"));
     assert.equal(t.state, "unproven");
-    assert.match(t.reason, /throttled at attempt/);
+    assert.match(t.reason, /throttled or failed \(429\) at attempt/);
     assert.equal((await validateClaim(claim("explore.weak-credential", {}), env)).state, "unproven");
   });
 });

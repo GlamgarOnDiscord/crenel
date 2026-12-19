@@ -372,10 +372,12 @@ async function main(): Promise<number> {
     const { startCollector, MIN_COLLECTOR_KEY } = await import("./agent/ssrf.js");
     const key = process.env.CRENEL_COLLECTOR_KEY ?? "";
     if (key.length < MIN_COLLECTOR_KEY) { process.stderr.write(`set CRENEL_COLLECTOR_KEY (${MIN_COLLECTOR_KEY} characters or more), the same on the machine that runs the exploration\n`); return 2; }
-    const port = Number(flags.port ?? 9013);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) { process.stderr.write("--port must be 1 to 65535\n"); return 2; }
-    const c = await startCollector(typeof flags.host === "string" ? flags.host : "0.0.0.0", port, key);
-    process.stderr.write(`crenel collector listening on port ${c.port}\n`);
+    const port = flags.port === undefined ? 9013 : typeof flags.port === "string" ? Number(flags.port) : NaN;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) { process.stderr.write("--port needs a value from 1 to 65535\n"); return 2; }
+    const bind = typeof flags.host === "string" ? flags.host : "0.0.0.0";
+    const c = await startCollector(bind, port, key);
+    process.stderr.write(`crenel collector listening on ${bind}:${c.port}\n`);
+    if (bind !== "127.0.0.1" && bind !== "::1" && bind !== "localhost") process.stderr.write("it answers anyone who can reach this port: bind it (--host) to the one address the target uses, on a network you control\n");
     await new Promise<void>((resolve) => { const stop = () => { void c.close().then(resolve); }; process.once("SIGINT", stop); process.once("SIGTERM", stop); });
     return 0;
   }

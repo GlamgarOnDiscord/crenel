@@ -28,16 +28,18 @@ export interface Callback {
  * container target, or a public collaborator for a remote target). The listener
  * binds that address when it is a local IP (loopback stays loopback), and all
  * interfaces only when it is a name or an address this machine does not hold
- * (a forwarded public collaborator). It records at most 5000 tokens.
+ * (a forwarded public collaborator). It keeps the 5000 most recent tokens.
  */
 /** Record what a callback request carried. The nonce may ride any path segment (structured SSRF builds
  *  /a/b/<nonce>), the query, or a subdomain label: record them all, capped to bound memory. */
 function record(seen: string[], reqUrl: string | undefined, hostHeader: string | undefined): void {
   const u = new URL(reqUrl ?? "/", "http://x");
-  for (const seg of u.pathname.split("/")) if (seg && seen.length < 5000) seen.push(seg);
   const fromHost = (hostHeader ?? "").split(":")[0] ?? "";
-  for (const v of [u.searchParams.get("t") ?? "", fromHost, ...fromHost.split(".")]) if (v && seen.length < 5000) seen.push(v);
+  for (const v of [...u.pathname.split("/"), u.searchParams.get("t") ?? "", fromHost, ...fromHost.split(".")]) if (v) seen.push(v.slice(0, 200));
+  // The newest are kept: a listener that has been up for long, or hit by other traffic, still sees the next nonce.
+  if (seen.length > MAX_SEEN) seen.splice(0, seen.length - MAX_SEEN);
 }
+const MAX_SEEN = 5000;
 
 export async function startCallback(host: string, fixedPort = 0): Promise<Callback> {
   const seen: string[] = [];
@@ -79,7 +81,9 @@ export function ssrfOracle(input: { nonce: string; hits: string[] }): { verdict:
 // firewall between a container network and its host, a target in a cloud and Crenel on a laptop). The same
 // listener then runs where the target CAN reach it (`crenel collector`), and Crenel reads its hits back over
 // HTTP. Reading needs a key (CRENEL_COLLECTOR_KEY on both sides), compared in constant time, so a collector on
-// a shared network does not hand one run's nonces to another reader.
+// a shared network does not hand one run's nonces to another reader. The collector speaks plain HTTP: when the
+// path between Crenel and the collector is not private, put it behind a TLS reverse proxy and give
+// ssrfCollectorUrl as https (the read goes through safeFetch, which speaks both).
 
 export const COLLECTOR_HITS_PATH = "/__crenel/hits";
 export const COLLECTOR_KEY_HEADER = "x-crenel-collector-key";
@@ -121,11 +125,11 @@ export function remoteCallback(host: string, port: number, read: () => Promise<s
   return {
     port,
     url: (nonce: string) => `http://${authority}:${port}/${nonce}`,
+    // A collector that stops answering, or answers something else, throws: "no hit" must never mean "could not ask".
     hits: async () => {
-      try {
-        const hits = (JSON.parse(await read()) as { hits?: unknown }).hits;
-        return Array.isArray(hits) ? hits.filter((h): h is string => typeof h === "string") : [];
-      } catch { return []; }
+      const hits = (JSON.parse(await read()) as { hits?: unknown }).hits;
+      if (!Array.isArray(hits)) throw new Error("the collector's answer has no hits list");
+      return hits.filter((h): h is string => typeof h === "string");
     },
     close: async () => {},
   };

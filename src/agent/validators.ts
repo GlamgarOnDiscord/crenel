@@ -26,7 +26,7 @@ import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
 import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
-import { proveDomXss, domXssPayload } from "./domxss.js";
+import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
 import { traversalPayloads, lfiOracle } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
@@ -1084,12 +1084,14 @@ const exploreSsrfValidator: Validator = {
       sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0).catch(() => {});
       // give the server time to make the outbound call (longer than one HTTP timeout)
       let hits: string[] = [];
-      for (let i = 0; i < 60; i++) {
-        // A remote collector is asked once a second, the local listener every 250 ms.
-        if (!opts.ssrfCollectorUrl || i % 4 === 3) hits = await cb.hits();
-        if (hits.includes(n)) break;
-        await new Promise((r) => setTimeout(r, 250));
-      }
+      try {
+        for (let i = 0; i < 60; i++) {
+          // A remote collector is asked once a second, the local listener every 250 ms.
+          if (!opts.ssrfCollectorUrl || i % 4 === 3) hits = await cb.hits();
+          if (hits.includes(n)) break;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      } catch (e) { return no(`the collector stopped answering while the callback was awaited (${(e as Error).message}): nothing can be concluded`); }
       const r = ssrfOracle({ nonce: n, hits });
       if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SSRF in ${String(d.param ?? "gql")} at ${pathOnly(url0)}: ${r.reason}`, evidence: { request: `${base.method} ${pathOnly(url0)} (callback ${payload})`, response: "out-of-band hit received" }, ceiling: "high" };
       return no(`${r.reason} (callback host ${host}:${cb.port}; set options.explore.ssrfCallbackHost to an address the target can reach)`);
@@ -1144,11 +1146,13 @@ const exploreStoredXssValidator: Validator = {
       // and load that page in a real browser. The dialog firing with our nonce is the proof, as for DOM XSS.
       const render = typeof d.renderUrl === "string" ? resolveExploreUrl(d.renderUrl, env.stagingUrl) : null;
       if (render && env.scope.isHostAllowed(render)) {
+        const bo = (env.options.explore as { domXssBrowser?: string; domXssPlaywright?: string } | undefined) ?? {};
+        // No browser, no second store: a value that runs is never left behind when nothing can observe it.
+        if (!(await browserAvailable({ playwrightPath: bo.domXssPlaywright }))) return no(`${r.reason}; no browser: install playwright (or set CRENEL_PLAYWRIGHT) to prove it in the page ${pathOnly(render)}; the inert probe "${payload}" stays in the record stored via ${pathOnly(sUrl)}: delete it`);
         const t2 = nonce("sx");
         const live = `<img src=x onerror=alert('${t2}')>`;
         const lReq = storeGql ? { ...injectGraphql(d.storeUrl, storeGql, live), as: actor } : injectParam(sBase, d.storeParam as string, live, where);
         try { await sendAs(lReq, actor, env, resolveExploreUrl(lReq.url, env.stagingUrl) ?? sUrl); } catch (e) { return no(`second store request failed: ${(e as Error).message}`); }
-        const bo = (env.options.explore as { domXssBrowser?: string; domXssPlaywright?: string } | undefined) ?? {};
         const b = await proveDomXss(render, t2, { executablePath: bo.domXssBrowser, playwrightPath: bo.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u) });
         const stays = `; the probes "${payload}" and "${live}" stay in the records stored via ${pathOnly(sUrl)}: delete them`;
         if (b.available && b.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stored XSS: markup stored via ${pathOnly(sUrl)} runs in the page ${pathOnly(render)} (${b.reason})${stays}`, evidence: { request: `store ${pathOnly(sUrl)} → render ${pathOnly(render)} (browser-executed)`, response: b.reason }, ceiling: "high" };
@@ -1987,26 +1991,35 @@ const exploreRateLimitValidator: Validator = {
     if (!username || !real) return no(`account ${actor.toUpperCase()}'s username or password is not set`);
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
-    const one = async (pw: string): Promise<Attempt> => { const a = await loginAttempt(ctx, spec, username, pw); return { status: a.status, opened: !!a.session, retryAfter: a.retryAfter }; };
+    // A session is a token. A cookie counts only on a login that sets none on a wrong password (many set one on every answer).
+    let cookieOnFailure = false;
+    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean }> => { const a = await loginAttempt(ctx, spec, username, pw); return { status: a.status, opened: !!a.session?.token || (!!a.session?.cookie && !cookieOnFailure), cookieOnly: !a.session?.token && !!a.session?.cookie, retryAfter: a.retryAfter, ms: a.ms }; };
     const wrong: Attempt[] = [];
-    let realAfter: Attempt | null = null, failure = "";
+    let realBefore: Attempt | null = null, realAfter: Attempt | null = null, failure = "";
     const t0 = Date.now();
     try {
-      for (let i = 0; i < BURST; i++) {
-        const a = await one(`crenel-wrong-${nonce("rl")}`);
-        wrong.push(a);
-        if (a.status === 429 || a.retryAfter || a.status !== wrong[0]!.status || a.opened) break;
+      const probe = await one(`crenel-wrong-${nonce("rl")}`);
+      cookieOnFailure = probe.cookieOnly;
+      const before = await one(real);
+      if (cookieOnFailure && before.cookieOnly) return no("this login sets a cookie on a wrong password and returns no token: a success cannot be told from a failure here");
+      realBefore = before;
+      if (realBefore.opened) {
+        for (let i = 0; i < BURST; i++) {
+          const a = await one(`crenel-wrong-${nonce("rl")}`);
+          wrong.push(a);
+          if (a.status === 429 || a.status >= 500 || a.retryAfter || a.status !== wrong[0]!.status || a.opened) break;
+        }
       }
     } catch (e) { failure = (e as Error).message; }
     const seconds = Math.max(1, Math.round((Date.now() - t0) / 1000));
-    // The real password is tried whatever happened, so the verdict can say whether the account still logs in.
-    try { realAfter = await one(real); } catch (e) { failure ||= (e as Error).message; }
+    // The real password is tried again whatever happened, so the verdict can say whether the account still logs in.
+    if (realBefore?.opened) { try { realAfter = await one(real); } catch (e) { failure ||= (e as Error).message; } }
     forgetSession(spec);
-    const r = throttleOracle({ wrong, realAfter });
+    const r = throttleOracle({ realBefore, wrong, realAfter });
     const path = pathOnly(loginUrl(ctx, spec));
     const ev: Evidence = { request: `POST ${path} (${wrong.length} wrong passwords for account ${actor.toUpperCase()} in ${seconds} s, then the real one)`, response: r.reason };
     if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `No login throttling at ${path}: ${r.reason} (${seconds} s)`, evidence: ev, ceiling: "medium" };
-    const locked = realAfter && !realAfter.opened ? `; account ${actor.toUpperCase()} does NOT log in any more: it may be locked, unlock it before the next run` : "";
+    const locked = realBefore?.opened && realAfter && !realAfter.opened ? `; account ${actor.toUpperCase()} does NOT log in any more: it may be locked, unlock it before the next run` : "";
     return no(`${r.reason}${failure ? ` (${failure})` : ""}${locked}`, ev);
   },
 };
@@ -2032,18 +2045,24 @@ const exploreWeakCredentialValidator: Validator = {
     if (declared.some((u) => u.toLowerCase() === (d.username as string).toLowerCase())) return no("this is a declared test account: its password is the operator's choice, not a finding");
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
-    const one = async (pw: string): Promise<Attempt> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); return { status: a.status, opened: !!a.session, retryAfter: a.retryAfter }; };
+    // As above: a cookie the login also sets for a random password is not a session.
+    let cookieOnFailure = false;
+    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean }> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); return { status: a.status, opened: !!a.session?.token || (!!a.session?.cookie && !cookieOnFailure), cookieOnly: !a.session?.token && !!a.session?.cookie, retryAfter: a.retryAfter, ms: a.ms }; };
     let control: Attempt | null = null, hit: { index: number; attempt: Attempt } | null = null, tried = 0, found = "", failure = "";
     try {
-      control = await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`);
-      if (!control.opened) {
+      const c1 = await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`);
+      // Two random passwords both "opening" a cookie session: the cookie is set on every answer.
+      if (c1.cookieOnly) { cookieOnFailure = (await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`)).cookieOnly; }
+      control = cookieOnFailure ? { ...c1, opened: false } : c1;
+      // The guesses start only after a plain refusal: not on a login that accepts anything, throttles or fails.
+      if (!control.opened && control.status !== 429 && !control.retryAfter && control.status < 500) {
         const list = guessList(d.username);
         for (let i = 0; i < list.length; i++) {
           const a = await one(list[i]!);
           tried++;
           if (a.opened) { hit = { index: i, attempt: a }; found = list[i]!; break; }
           // A login that starts to throttle is not pushed further.
-          if (a.status === 429 || a.retryAfter) { failure = `the login throttled at attempt ${i + 1}: stopped`; break; }
+          if (a.status === 429 || a.retryAfter || a.status >= 500) { failure = `the login throttled or failed (${a.status}) at attempt ${i + 1}: stopped`; break; }
         }
       }
     } catch (e) { failure = (e as Error).message; }

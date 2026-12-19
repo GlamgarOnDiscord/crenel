@@ -137,12 +137,13 @@ export function loginUrl(ctx: Pick<CheckContext, "stagingUrl">, spec: LoginSpec)
 }
 
 /** One login request with the given credentials: its status, the session it opened (or null), and any Retry-After. */
-export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string): Promise<{ status: number; session: Session | null; retryAfter: boolean }> {
+export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number }> {
   const fields = { [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
   const form = spec.format === "form";
   const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(fields);
+  const t0 = Date.now();
   const res = await safeFetch(loginUrl(ctx, spec), ctx.scope, { method: "POST", body, followRedirects: false, headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*" } });
-  return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after") };
+  return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0 };
 }
 
 /**
