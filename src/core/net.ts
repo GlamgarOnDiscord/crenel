@@ -312,7 +312,14 @@ export async function safeFetch(
     const chunks: Uint8Array[] = [];
     if (reader) {
       for (;;) {
-        const { done, value } = await reader.read();
+        let done: boolean, value: Uint8Array | undefined;
+        // A server that closes before the Content-Length it announced (a short body) still served what was
+        // read: keep it, marked truncated, as curl does. Our own abort or timeout, or an empty read, still throws.
+        try { ({ done, value } = await reader.read()); } catch (err) {
+          if (signal.aborted || received === 0) throw err;
+          truncated = true;
+          break;
+        }
         if (done) break;
         if (value) {
           if (received + value.length > cap) {
