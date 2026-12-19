@@ -52,7 +52,7 @@ Beyond the deterministic checks, `crenel explore` (or an agent run with `explore
 assist|full` in the config) lets a model choose its own requests and reads inside
 the declared perimeter. The model only **claims**: it submits a `claim.submit` with
 a class and a `detail`, and a validator in `agent/validators.ts` replays it. Any
-`state` or `proven` the model writes is ignored; at most 12 claims per exploration.
+`state` or `proven` the model writes is ignored; at most 30 claims per exploration.
 Budgets (`maxCalls`, `maxRequests`, `maxTokens`, `maxMs`, `maxToolRuns`) live in
 `options.explore`.
 
@@ -82,14 +82,14 @@ no callback, so it is never proven (at best a lead, which never gates CI).
 
 | Claim class | What it proves | Oracle |
 |---|---|---|
-| `explore.credential-exposure` | A read delivers another declared account's password to the requester (anonymous or a different account) | the password is the operator's, read from the environment by the name the account's `login.passwordEnv` gives (8 characters or more), never from the claim: the body carries it in clear or as an unsalted md5/sha1/sha256/sha512 digest, the request does not, a URL that names nothing does not return it, and a second read reproduces. The evidence withholds the body. `explore.replay` applies the same oracle to a replayed fact |
+| `explore.credential-exposure` | A read delivers another declared account's password to the requester (anonymous or a different account) | the password is the operator's, read from the environment by the name the account's `login.passwordEnv` gives (8 characters or more and two kinds of characters, so a word a page may contain is never an oracle; a password the requester shares is skipped), never from the claim: the body carries it in clear or as an unsalted md5/sha1/sha256/sha512 digest, the request does not, a URL that names nothing does not return it, and a second read reproduces. The evidence withholds the body. `explore.replay` applies the same oracle to a replayed fact |
 | `explore.injection` | SQL injection (boolean, error, and time-based blind with `timing:true`), reflected XSS, template/expression injection, OS command injection, NoSQL operator injection ($ne against $eq to a fresh nonce, or $in: [] in JSON) in one parameter, or a JSON `bodyTemplate` with `"__INJECT__"` at the field. REST query or form body, a path segment (`__INJECT__` in the URL path, `value` as the baseline), JSON-body operators, or GraphQL with `__INJECT__` inside a string argument | differential (TRUE matches the baseline, FALSE diverges, or a database/parse error), reflection (unescaped markup only), computation (`7*7` returned as `49` next to a nonce); time-based proves on a matched fast/slow sleep pair with clean separation (every slow sample above every fast one) |
 | `explore.ssrf` | The server fetches a URL taken from a parameter (REST or GraphQL) | out-of-band: Crenel starts a listener and injects a callback URL with a nonce; a hit proves it |
 | `explore.stored-xss` | Markup sent through a store request is served unescaped by another request | reflection, on the retrieve response |
 | `explore.dom-xss` | The page's own script runs the injected payload | real execution in headless Chromium: `alert(nonce)` must fire |
 | `explore.lfi` | Path traversal reading a system file | file signature (`/etc/passwd` or `win.ini` content) over several traversal encodings |
 | `explore.jwt-none` | A forged unsigned `alg:none` token is accepted | differential: accepted where the anonymous request is denied |
-| `explore.mass-assignment` | A body field is accepted and persisted by the update (whether the client should be able to set it is the model's reading) | differential on the actor's own object (its marker in the read, not what anonymous gets), writes only to the staging origin with POST/PUT/PATCH: the re-read shows the injected value, a control update without the field leaves it exactly unchanged; the field is restored afterwards. Create mode (`mode: "create"`): an object created with the field reads back the injected value while one created without it reads back the default (active mode); when the create answer carries no id, `readUrl` may be a listing, and each created record is found in it by the unique value the validator put in its body |
+| `explore.mass-assignment` | A body field is accepted and persisted by the update (whether the client should be able to set it is the model's reading) | differential on the actor's own object (its marker in the read, not what anonymous gets), writes only to the staging origin with POST/PUT/PATCH: the re-read shows the injected value, a control update without the field leaves it exactly unchanged; the field is restored afterwards. Create mode (`mode: "create"`): an object created with the field reads back the injected value while one created without it reads back the default (active mode); a `readUrl` without `:id` is a listing: each created record is found in it by the unique value the validator put in its body, so `update` must carry `"__UNIQUE__"` |
 | `explore.cross-actor-write` | Account A deletes or changes an object of account B | the owner creates the object in the proof (it is B's by construction) and reads it; an anonymous write (control) leaves it unchanged; after A's DELETE the owner gets 404/410, or after A's PUT/PATCH the owner's re-read shows exactly A's value; an anonymous write that already succeeds is reported as worse; the owner deletes a leftover test object (active mode) |
 | `explore.account-takeover` | One account (or nobody) sets another declared account's password | the victim declares a `login` flow, so the proof is its own login (takeover.ts): before the write the declared password logs in and the probe value does not; the same write aimed at an account that cannot exist is refused; after the attacker's write the login accepts the probe value and refuses the old one. The password is then restored (as the victim, else by the same write) and the result says whether the old one logs in again. Active mode, staging origin, no password value in the verdict |
 | `explore.user-enum` | A login or sign-up endpoint reveals whether an account exists | the request is sent with a known username and with two fresh non-existing ones; the two non-existing answers must be identical (control) and the existing one must differ in a stable way (status or a body phrase, after the submitted username is stripped). A POST login is an auth attempt, so it needs active mode |
@@ -142,8 +142,10 @@ The same `login` works for the accounts of `nested-authz`, `authz-write`,
 account, not every account in the matrix.
 The exploration layer uses the same `login`: an account without a token is
 logged in at the start of a run and again when its JWT is about to expire, so
-its validators reach an API whose tokens live a minute. The token stays in
-memory; a cookie-only session is not carried there.
+its validators reach an API whose tokens live a minute. The session stays in
+memory, held per login declaration of the loaded config, so another run or
+target never reuses it; a cookie the login sets next to its bearer is sent
+with it, and a cookie-only session is not carried there.
 
 Several personal emails plus an anonymous denial are not, by themselves, a PII
 proof: a gated member directory can be legitimate. `data-exposure.pii: true`

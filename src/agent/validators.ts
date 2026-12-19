@@ -38,10 +38,10 @@ import { massAssignOracle, buildBody, fieldRaw, fieldValue, createdId, createAss
 import { corsOracle } from "./cors.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
-import { ensureSessions, sessionToken } from "./sessions.js";
+import { ensureSessions, forgetSession, sessionCookie, sessionToken } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
 import { login, type LoginSpec } from "../checks/session.js";
-import { credentialLeak, MIN_PASSWORD, type CredentialForm } from "./credleak.js";
+import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, type RedirectResp } from "./redirect.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
@@ -444,20 +444,27 @@ export function actorToken(options: Record<string, unknown>, actor: Actor | unde
   return sessionToken(((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]) || undefined;
 }
 
-/** A declared account's password, read from the environment by the name its login flow gives (never from a model). */
-export function actorPassword(options: Record<string, unknown>, actor: Actor, env: NodeJS.ProcessEnv = process.env): string | undefined {
+/** A declared account's password as declared, read from the environment by the name its login flow gives (never from a model). */
+function declaredPassword(options: Record<string, unknown>, actor: Actor, env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (actor === "anon") return undefined;
   const name = (((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: { passwordEnv?: string } } | undefined)?.login?.passwordEnv;
-  const v = name ? env[name] : undefined;
-  return v && v.length >= MIN_PASSWORD ? v : undefined;
+  return (name ? env[name] : undefined) || undefined;
+}
+
+/** The same password, only when it can serve as an oracle (credleak.ts: long enough, not a word a page may contain). */
+export function actorPassword(options: Record<string, unknown>, actor: Actor, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const v = declaredPassword(options, actor, env);
+  return v && usablePassword(v) ? v : undefined;
 }
 
 /** The first account other than `actor` whose password (clear or unsalted digest) is in `body` and not in the request. */
 export function foreignCredential(options: Record<string, unknown>, actor: Actor, body: string, sent: string, env: NodeJS.ProcessEnv = process.env): { account: "a" | "b" | "c"; form: CredentialForm } | null {
+  // A password the requester shares with another account identifies nobody: seeing one's own is not a leak.
+  const own = declaredPassword(options, actor, env);
   for (const k of ["a", "b", "c"] as const) {
     if (k === actor) continue;
     const password = actorPassword(options, k, env);
-    if (!password) continue;
+    if (!password || password === own) continue;
     const form = credentialLeak({ body, sent, password });
     if (form) return { account: k, form };
   }
@@ -477,7 +484,9 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   if (actor && actor !== "anon") await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl);
   const token = actorToken(env.options, actor);
   if (actor && actor !== "anon" && !token) throw new Error(`no token configured for account ${actor.toUpperCase()}`);
-  const headers = { ...cleanHeaders(req.headers), ...(token ? { authorization: `Bearer ${token}` } : {}) };
+  // A login that set a cookie next to its bearer needs both: the same session carries them together.
+  const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]) : undefined;
+  const headers = { ...cleanHeaders(req.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
   return safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024 });
 }
@@ -744,7 +753,7 @@ const exploreCredentialValidator: Validator = {
     if (!url) return no("not an http(s) URL");
     if (!isReadRequest(req, url)) return no("only a read is replayed");
     const actor = req.as ?? "anon";
-    if (!(["a", "b", "c"] as const).some((k) => k !== actor && actorPassword(env.options, k))) return no(`no other account has a password to recognise: declare accounts.<x>.login.passwordEnv (${MIN_PASSWORD} characters or more) for an account other than the requester`);
+    if (!(["a", "b", "c"] as const).some((k) => k !== actor && actorPassword(env.options, k))) return no(`no other account has a password to recognise: declare accounts.<x>.login.passwordEnv (${MIN_PASSWORD} characters or more, two kinds of characters) for an account other than the requester`);
     const method = (req.method ?? "GET").toUpperCase();
     let sent = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`;
     try { sent += ` ${decodeURIComponent(url)}`; } catch { /* keep */ }
@@ -1378,7 +1387,7 @@ const exploreTakeoverValidator: Validator = {
     if (attacker === victim || victim === "anon") return no("attacker and victim must be two accounts, and the victim a declared one");
     if (!env.scope.allowActiveTesting) return no("this proof changes a password: allowActiveTesting is off");
     const spec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[victim] as { login?: LoginSpec } | undefined)?.login;
-    const old = actorPassword(env.options, victim);
+    const old = declaredPassword(env.options, victim);
     const name = spec ? (spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username) : undefined;
     if (!spec || !old || !name) return no(`account ${victim.toUpperCase()} needs a declared login flow (username and passwordEnv): its own login is the proof, and its password is restored from it`);
     if (attacker !== "anon" && !actorToken(env.options, attacker)) return no(`no token for account ${attacker.toUpperCase()}`);
@@ -1387,31 +1396,37 @@ const exploreTakeoverValidator: Validator = {
     if (!url || !ctl || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the write goes only to the declared stagingUrl's origin");
     const fresh = `Cr-${randomBytes(12).toString("base64url")}`;
     const body = (pw: string) => bodyTpl.replace(/__PASSWORD__/g, () => JSON.stringify(pw).slice(1, -1));
-    // A login that answers without a session is a refusal; anything else (network, scope) is an error of the proof.
+    // A login that answers below 500 without a session REFUSED the password. A 5xx, a network or a scope
+    // failure says nothing about the password: it is an error of the proof, never a refusal.
     const tryLogin = async (pw: string) => {
       try { return await login({ stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, spec, { ...process.env, [spec.passwordEnv]: pw }); }
-      catch (e) { if (/answered \d+ with no token/.test((e as Error).message)) return null; throw e; }
+      catch (e) { const m = /answered (\d+) with no token/.exec((e as Error).message); if (m && Number(m[1]) < 500) return null; throw e; }
     };
     const write = (to: string, pw: string, as: Actor) => sendAs({ url: to, method, headers: { "content-type": "application/json" }, body: body(pw), as }, as, env, to);
     const oldWorkedBefore = !!(await tryLogin(old)), newWorkedBefore = !!(await tryLogin(fresh));
     if (!oldWorkedBefore || newWorkedBefore) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: 0, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
     const control = await write(ctl, fresh, attacker);
     if (ok2xx(control.status)) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
-    const res = await write(url, fresh, attacker);
-    const session = await tryLogin(fresh);
-    const oldWorksAfter = !!(await tryLogin(old));
+    // From here the password may have changed: whatever fails, the restore below runs and is reported.
+    let res: SafeResponse | undefined, session: Awaited<ReturnType<typeof tryLogin>> = null, oldWorksAfter = true, failure = "";
+    try {
+      res = await write(url, fresh, attacker);
+      session = await tryLogin(fresh);
+      oldWorksAfter = !!(await tryLogin(old));
+    } catch (e) { failure = (e as Error).message; }
     // Put the password back: as the victim (its new session), else by the same write the attacker used.
-    let restored = oldWorksAfter && !session;
-    if (session) {
-      try {
-        await safeFetch(url, env.scope, { method, headers: { "content-type": "application/json", ...(session.token ? { authorization: `Bearer ${session.token}` } : {}), ...(session.cookie ? { cookie: session.cookie } : {}) }, body: body(old) });
-        if (!(await tryLogin(old))) await write(url, old, attacker);
-        restored = !!(await tryLogin(old));
-      } catch { restored = false; }
-    }
+    let restored = false;
+    try {
+      if (session) await safeFetch(url, env.scope, { method, headers: { "content-type": "application/json", ...(session.token ? { authorization: `Bearer ${session.token}` } : {}), ...(session.cookie ? { cookie: session.cookie } : {}) }, body: body(old) });
+      if (!(await tryLogin(old))) { await write(url, old, attacker); restored = !!(await tryLogin(old)); } else restored = true;
+    } catch { restored = false; }
+    // The victim's held session may have been revoked by the change: the next probe logs in again.
+    forgetSession(spec);
+    const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`;
+    if (failure || !res) return no(`the proof could not finish (${failure || "no answer to the write"})${restoreNote}`);
     const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
     const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
-    const tail = session ? (restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : `; ${victim.toUpperCase()}'s password could NOT be restored: reset it by hand`) : "";
+    const tail = session ? (restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : `; ${victim.toUpperCase()}'s password could NOT be restored: reset it by hand`) : restored ? "" : restoreNote;
     const evidence: Evidence = { request: `${reqLine(method, url, attacker)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
     if (r.verdict !== "proven") return no(r.reason + tail, evidence);
     return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };

@@ -25,7 +25,7 @@ import { z } from "zod";
 import type { Config } from "../core/config.js";
 import { safeFetch, type SafeResponse } from "../core/net.js";
 import { deriveMarkers, WHOAMI_PATHS } from "./markers.js";
-import { ensureSessions } from "./sessions.js";
+import { ensureSessions, sessionCookie } from "./sessions.js";
 import { Scope, type NetEvent } from "../core/scope.js";
 import type { Check, Finding, Severity } from "../core/types.js";
 import { relative, walkFiles } from "../core/walk.js";
@@ -98,7 +98,7 @@ const requestShape = z.object({
 /** A model often writes a lead's request as one line ("GET /path"): accept it instead of refusing the whole lead. */
 const requestOrLine = z.preprocess((v) => {
   if (typeof v !== "string") return v;
-  const m = /^\s*([A-Za-z]{3,7})\s+(\S+)/.exec(v);
+  const m = /^\s*(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s+(\S+)/i.exec(v);
   return m ? { method: m[1]!.toUpperCase(), url: m[2]! } : { url: v.trim() };
 }, requestShape);
 const severity = z.enum(["info", "low", "medium", "high", "critical"]);
@@ -460,7 +460,8 @@ export class Explorer {
     const token = actorToken(this.d.config.options, as);
     let res: SafeResponse;
     try {
-      res = await safeFetch(url, this.scope, { method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: r.body, maxBytes: 256 * 1024 });
+      const cookie = as === "anon" ? undefined : sessionCookie(((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[as]);
+      res = await safeFetch(url, this.scope, { method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, maxBytes: 256 * 1024 });
     } catch (err) {
       this.log.push({ method, url, as, refused: (err as Error).message });
       return refuse(one((err as Error).message, 200));

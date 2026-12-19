@@ -235,7 +235,7 @@ test("safeFetch refuses a GraphQL mutation sent over GET without active testing"
   await assert.rejects(safeFetch("https://a.example.com/graphql?query=mutation%7Bx%7D", ro), /not a read/);
 });
 
-test("a body shorter than its announced Content-Length is kept as truncated, an empty one still throws", async () => {
+test("a body shorter than its announced Content-Length is kept and flagged short, an empty one still throws", async () => {
   const { createServer } = await import("node:net");
   const srv = createServer((sock) => {
     sock.once("data", (d) => {
@@ -250,7 +250,8 @@ test("a body shorter than its announced Content-Length is kept as truncated, an 
     const r = await safeFetch(`${base}/short`, scope);
     assert.equal(r.status, 200);
     assert.equal(r.body, "partial-body");
-    assert.equal(r.truncated, true);
+    assert.equal(r.short, true);
+    assert.equal(r.truncated, false, "truncated means our size cap, which callers rely on");
     await assert.rejects(() => safeFetch(`${base}/empty`, scope));
   } finally { srv.close(); }
 });

@@ -12,12 +12,23 @@ import { createHash } from "node:crypto";
 /** Below this length a password can occur in a page by chance: it is never used as an oracle. */
 export const MIN_PASSWORD = 8;
 
+/**
+ * Whether a declared password can serve as an oracle. A word a page may contain on its own ("password",
+ * "12345678") would prove nothing: the value needs the minimum length and two kinds of characters among
+ * lower case, upper case, digits and others. The operator chooses the test accounts' passwords; one that
+ * fails this is simply never used.
+ */
+export function usablePassword(password: string): boolean {
+  if (password.length < MIN_PASSWORD) return false;
+  return [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((re) => re.test(password)).length >= 2;
+}
+
 export type CredentialForm = "plaintext" | "md5" | "sha1" | "sha256" | "sha512";
 const DIGESTS: Exclude<CredentialForm, "plaintext">[] = ["md5", "sha1", "sha256", "sha512"];
 
 /** The forms under which a password is recognised: itself, and its unsalted hex digests. */
 export function credentialForms(password: string): { form: CredentialForm; value: string }[] {
-  if (password.length < MIN_PASSWORD) return [];
+  if (!usablePassword(password)) return [];
   return [{ form: "plaintext", value: password }, ...DIGESTS.map((d) => ({ form: d, value: createHash(d).update(password, "utf8").digest("hex") }))];
 }
 

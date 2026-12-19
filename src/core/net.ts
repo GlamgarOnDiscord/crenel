@@ -154,7 +154,10 @@ export interface SafeResponse {
   url: string;
   headers: Headers;
   body: string;
+  /** The body was cut at the size cap. */
   truncated: boolean;
+  /** The server closed the connection before the Content-Length it announced: `body` is what arrived. */
+  short?: boolean;
 }
 
 const READ_METHODS = new Set(["GET", "HEAD"]);
@@ -308,16 +311,19 @@ export async function safeFetch(
 
     // Cap the body.
     const reader = res.body?.getReader();
-    let received = 0, truncated = false;
+    let received = 0, truncated = false, short = false;
     const chunks: Uint8Array[] = [];
     if (reader) {
       for (;;) {
         let done: boolean, value: Uint8Array | undefined;
-        // A server that closes before the Content-Length it announced (a short body) still served what was
-        // read: keep it, marked truncated, as curl does. Our own abort or timeout, or an empty read, still throws.
+        // A server that closes before the Content-Length it announced still served what was read: keep it,
+        // flagged `short` (not `truncated`, which means our own size cap), as curl does. Only that premature
+        // close is tolerated: our own abort or timeout, an empty read, a decoding error or any other failure throws.
         try { ({ done, value } = await reader.read()); } catch (err) {
-          if (signal.aborted || received === 0) throw err;
-          truncated = true;
+          const e = err as { code?: string; message?: string };
+          const prematureClose = e.code === "ECONNRESET" || e.message === "aborted";
+          if (signal.aborted || received === 0 || !prematureClose || res.headers.get("content-encoding")) throw err;
+          short = true;
           break;
         }
         if (done) break;
@@ -338,7 +344,7 @@ export async function safeFetch(
       const gateBody = detectAccessGate(res.status, res.headers, current, body);
       if (gateBody) throw gated(scope, current, res.status, gateBody, tokenSent);
     }
-    return { status: res.status, url: current, headers: res.headers, body, truncated };
+    return { status: res.status, url: current, headers: res.headers, body, truncated, ...(short ? { short } : {}) };
   }
   throw new ScopeError(`Refused: too many redirects from ${url}`);
 }

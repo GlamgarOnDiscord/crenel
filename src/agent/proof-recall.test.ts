@@ -5,7 +5,6 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Scope } from "../core/scope.js";
 import { recordWith, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
-import { resetSessions } from "./sessions.js";
 
 // A neutral fixture (no bench's routes or values): a directory keyed by a path segment, two diagnostic
 // reads, a signup that returns no id, carts with an owner field, and a login that issues 60 s JWTs.
@@ -17,7 +16,7 @@ function fixture() {
   const issued = new Map<string, number>();
   const pw: Record<string, string> = { ana: PW_A, ben: PW_B };
   const ids: Record<string, number> = { ana: 11, ben: 22 };
-  let logins = 0;
+  let logins = 0, flaky = false;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     let raw = "";
@@ -29,18 +28,21 @@ function fixture() {
       if (u.pathname === "/session" && req.method === "POST") {
         logins++;
         const user = String(body.username ?? "");
+        // After a flaky change, a login with the declared (old) password fails with a server error once.
+        if (flaky && user === "ben" && body.password === PW_B && pw.ben !== PW_B) { flaky = false; return json(500, { error: "backend down" }); }
         const id = pw[user] !== undefined && body.password === pw[user] ? ids[user]! : 0;
         if (!id) return json(401, { error: "bad credentials" });
         const t = jwt(id); issued.set(t, id);
         return json(200, { token: t });
       }
       // A password change that checks no owner, and one that does.
-      let pm = u.pathname.match(/^\/(people|safe-people)\/([^/]+)\/pass$/);
+      let pm = u.pathname.match(/^\/(people|safe-people|flaky-people)\/([^/]+)\/pass$/);
       if (pm && req.method === "PUT") {
         const user = decodeURIComponent(pm[2]!);
         if (!who) return json(401, {});
         if (pw[user] === undefined) return json(404, {});
         if (pm[1] === "safe-people" && ids[user] !== who) return json(403, {});
+        if (pm[1] === "flaky-people" && body.password !== PW_B) flaky = true;
         pw[user] = String(body.password ?? "");
         return json(204, {});
       }
@@ -82,7 +84,6 @@ async function withFixture(fn: (env: ValidatorEnv, logins: () => number) => Prom
   await new Promise<void>((r) => f.srv.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(f.srv.address() as AddressInfo).port}`;
   process.env.CRENEL_TEST_PW_A = PW_A; process.env.CRENEL_TEST_PW_B = PW_B;
-  resetSessions();
   try {
     await fn({
       scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: active, stagingUrl: base }), projectDir: process.cwd(), stagingUrl: base, checks: [],
@@ -91,7 +92,7 @@ async function withFixture(fn: (env: ValidatorEnv, logins: () => number) => Prom
         b: { marker: "ben-marker-zz", login: { url: "/session", username: "ben", passwordEnv: "CRENEL_TEST_PW_B" } },
       } } },
     }, f.logins);
-  } finally { f.srv.close(); delete process.env.CRENEL_TEST_PW_A; delete process.env.CRENEL_TEST_PW_B; resetSessions(); }
+  } finally { f.srv.close(); delete process.env.CRENEL_TEST_PW_A; delete process.env.CRENEL_TEST_PW_B; }
 }
 
 const claim = (cls: string, detail: Record<string, unknown>): Claim => ({ id: "c1", class: cls, source: "llm", detail });
@@ -196,4 +197,19 @@ test("account-takeover: refused without active mode, a :victim placeholder or a 
   await withFixture(async (env) => {
     assert.equal((await validateClaim(claim("explore.account-takeover", { url: "/people/:victim/pass", body: { password: "__PASSWORD__" } }), env)).state, "unproven");
   }, false);
+});
+
+test("credential-exposure: a password the requester shares with another account identifies nobody", async () => {
+  await withFixture(async (env) => {
+    process.env.CRENEL_TEST_PW_B = PW_A;
+    assert.equal((await validateClaim(claim("explore.credential-exposure", { request: { url: "/diag/mine", as: "a" } }), env)).state, "unproven");
+  });
+});
+
+test("account-takeover: a login that fails with a server error is not read as a refused password", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.account-takeover", { url: "/flaky-people/:victim/pass", method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b" }), env);
+    assert.equal(v.state, "unproven", v.reason);
+    assert.match(v.reason, /declared password logs in/);
+  });
 });
