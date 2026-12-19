@@ -22,14 +22,6 @@ export interface Callback {
   port: number;
 }
 
-/**
- * Start an OOB listener. `host` is the address to advertise in callback URLs —
- * the one the TARGET can reach back (e.g. the host's docker bridge IP for a
- * container target, or a public collaborator for a remote target). The listener
- * binds that address when it is a local IP (loopback stays loopback), and all
- * interfaces only when it is a name or an address this machine does not hold
- * (a forwarded public collaborator). It keeps the 5000 most recent tokens.
- */
 /** Record what a callback request carried. The nonce may ride any path segment (structured SSRF builds
  *  /a/b/<nonce>), the query, or a subdomain label: record them all, capped to bound memory. */
 function record(seen: string[], reqUrl: string | undefined, hostHeader: string | undefined): void {
@@ -41,6 +33,14 @@ function record(seen: string[], reqUrl: string | undefined, hostHeader: string |
 }
 const MAX_SEEN = 5000;
 
+/**
+ * Start an OOB listener. `host` is the address to advertise in callback URLs —
+ * the one the TARGET can reach back (e.g. the host's docker bridge IP for a
+ * container target, or a public collaborator for a remote target). The listener
+ * binds that address when it is a local IP (loopback stays loopback), and all
+ * interfaces only when it is a name or an address this machine does not hold
+ * (a forwarded public collaborator). It keeps the 5000 most recent tokens.
+ */
 export async function startCallback(host: string, fixedPort = 0): Promise<Callback> {
   const seen: string[] = [];
   const srv: Server = createServer((req, res) => {

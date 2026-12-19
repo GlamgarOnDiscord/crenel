@@ -374,6 +374,7 @@ async function main(): Promise<number> {
     if (key.length < MIN_COLLECTOR_KEY) { process.stderr.write(`set CRENEL_COLLECTOR_KEY (${MIN_COLLECTOR_KEY} characters or more), the same on the machine that runs the exploration\n`); return 2; }
     const port = flags.port === undefined ? 9013 : typeof flags.port === "string" ? Number(flags.port) : NaN;
     if (!Number.isInteger(port) || port < 1 || port > 65535) { process.stderr.write("--port needs a value from 1 to 65535\n"); return 2; }
+    if (flags.host !== undefined && typeof flags.host !== "string") { process.stderr.write("--host needs an address\n"); return 2; }
     const bind = typeof flags.host === "string" ? flags.host : "0.0.0.0";
     const c = await startCollector(bind, port, key);
     process.stderr.write(`crenel collector listening on ${bind}:${c.port}\n`);

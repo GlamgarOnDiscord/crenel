@@ -185,7 +185,7 @@ Options for the classes above, under `options.explore`:
   (Crenel appends the hits path itself; the host must be in
   `scope.allowedHosts`). The collector speaks plain HTTP: over a path that is
   not private, put it behind a TLS reverse proxy and give an `https` URL. Both sides share `CRENEL_COLLECTOR_KEY` (16 characters
-  or more); without the key the collector serves no hit.
+  or more); without the key the collector refuses to start and Crenel sends nothing.
 - `targetWaitMs`: how long a target that stopped answering is waited for
   (default 180 s). After a request with no answer or a proof that did not
   conclude, the exploration reads the staging URL once; if that fails too it

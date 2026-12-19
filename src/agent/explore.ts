@@ -233,7 +233,7 @@ export class Explorer {
     if (!base || this.ac.signal.aborted) return "";
     // A refusal of our own (request budget, scope) is not a dead target: only a request that went out and got no answer is.
     if (this.budgetLeft()) return "";
-    const alive = async () => { try { await safeFetch(base, this.scope, { method: "GET", maxBytes: 1024 }); return true; } catch (e) { return e instanceof ScopeError; } };
+    const alive = async () => { try { await safeFetch(base, this.scope, { method: "GET", maxBytes: 1024 }); return true; } catch (e) { return e instanceof ScopeError && !/cannot resolve/i.test(e.message); } };
     if (await alive()) return "";
     const t0 = Date.now();
     const wait = (this.d.config.options.explore as { targetWaitMs?: number } | undefined)?.targetWaitMs ?? TARGET_WAIT_MS;
