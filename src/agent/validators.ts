@@ -39,6 +39,8 @@ import { corsOracle } from "./cors.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, sessionToken } from "./sessions.js";
+import { takeoverOracle } from "./takeover.js";
+import { login, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, type CredentialForm } from "./credleak.js";
 import { redirectOracle, type RedirectResp } from "./redirect.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
@@ -1355,6 +1357,67 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   return no(r.reason + left);
 }
 
+/* ---------------- explore.account-takeover ---------------- */
+// One account sets another account's password. The victim is a declared account with a login flow, so the proof
+// is the victim's own login (takeover.ts): it accepts a value only this validator knows after the attacker's
+// write, and refuses the old password. The password is restored afterwards (with the victim's new session, then
+// with the attacker's write if that fails), and the result says whether the old password logs in again.
+// Staging origin only; active mode. No password value appears in the claim, the verdict or the evidence.
+const exploreTakeoverValidator: Validator = {
+  class: "explore.account-takeover",
+  name: "account takeover (another account's password set, proven by the victim's login)",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; method?: unknown; body?: unknown; attacker?: unknown; victim?: unknown };
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    if (typeof d.url !== "string" || !d.url.includes(":victim")) return no('need detail.url with ":victim" where the victim\'s login name goes');
+    const bodyTpl = typeof d.body === "string" ? d.body : d.body && typeof d.body === "object" ? JSON.stringify(d.body) : "";
+    if (!bodyTpl.includes("__PASSWORD__")) return no('need detail.body with "__PASSWORD__" where the new password goes');
+    const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
+    if (!["PUT", "PATCH", "POST"].includes(method)) return no("the write must be PUT, PATCH or POST");
+    const attacker = parseActor(d.attacker) ?? "a", victim = parseActor(d.victim) ?? "b";
+    if (attacker === victim || victim === "anon") return no("attacker and victim must be two accounts, and the victim a declared one");
+    if (!env.scope.allowActiveTesting) return no("this proof changes a password: allowActiveTesting is off");
+    const spec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[victim] as { login?: LoginSpec } | undefined)?.login;
+    const old = actorPassword(env.options, victim);
+    const name = spec ? (spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username) : undefined;
+    if (!spec || !old || !name) return no(`account ${victim.toUpperCase()} needs a declared login flow (username and passwordEnv): its own login is the proof, and its password is restored from it`);
+    if (attacker !== "anon" && !actorToken(env.options, attacker)) return no(`no token for account ${attacker.toUpperCase()}`);
+    const at = (who: string) => resolveExploreUrl((d.url as string).replace(/:victim/g, encodeURIComponent(who)), env.stagingUrl);
+    const url = at(name), ctl = at(`crenel-nonexistent-${randomBytes(6).toString("hex")}`);
+    if (!url || !ctl || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the write goes only to the declared stagingUrl's origin");
+    const fresh = `Cr-${randomBytes(12).toString("base64url")}`;
+    const body = (pw: string) => bodyTpl.replace(/__PASSWORD__/g, () => JSON.stringify(pw).slice(1, -1));
+    // A login that answers without a session is a refusal; anything else (network, scope) is an error of the proof.
+    const tryLogin = async (pw: string) => {
+      try { return await login({ stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, spec, { ...process.env, [spec.passwordEnv]: pw }); }
+      catch (e) { if (/answered \d+ with no token/.test((e as Error).message)) return null; throw e; }
+    };
+    const write = (to: string, pw: string, as: Actor) => sendAs({ url: to, method, headers: { "content-type": "application/json" }, body: body(pw), as }, as, env, to);
+    const oldWorkedBefore = !!(await tryLogin(old)), newWorkedBefore = !!(await tryLogin(fresh));
+    if (!oldWorkedBefore || newWorkedBefore) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: 0, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
+    const control = await write(ctl, fresh, attacker);
+    if (ok2xx(control.status)) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
+    const res = await write(url, fresh, attacker);
+    const session = await tryLogin(fresh);
+    const oldWorksAfter = !!(await tryLogin(old));
+    // Put the password back: as the victim (its new session), else by the same write the attacker used.
+    let restored = oldWorksAfter && !session;
+    if (session) {
+      try {
+        await safeFetch(url, env.scope, { method, headers: { "content-type": "application/json", ...(session.token ? { authorization: `Bearer ${session.token}` } : {}), ...(session.cookie ? { cookie: session.cookie } : {}) }, body: body(old) });
+        if (!(await tryLogin(old))) await write(url, old, attacker);
+        restored = !!(await tryLogin(old));
+      } catch { restored = false; }
+    }
+    const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
+    const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
+    const tail = session ? (restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : `; ${victim.toUpperCase()}'s password could NOT be restored: reset it by hand`) : "";
+    const evidence: Evidence = { request: `${reqLine(method, url, attacker)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
+    if (r.verdict !== "proven") return no(r.reason + tail, evidence);
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
+  },
+};
+
 /* ---------------- explore.cross-actor-write ---------------- */
 // A deletes or changes B's object. The object is created by B in the proof (so it
 // is B's by construction), read by B, written anonymously (control), written by A,
@@ -1851,7 +1914,7 @@ const exploreFlagValidator: Validator = {
   },
 };
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 

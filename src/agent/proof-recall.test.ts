@@ -15,6 +15,8 @@ const jwt = (id: number, ttl = 60) => `${Buffer.from('{"alg":"HS256","typ":"JWT"
 function fixture() {
   const roster: { handle: string; staff: boolean }[] = [];
   const issued = new Map<string, number>();
+  const pw: Record<string, string> = { ana: PW_A, ben: PW_B };
+  const ids: Record<string, number> = { ana: 11, ben: 22 };
   let logins = 0;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
@@ -26,10 +28,21 @@ function fixture() {
       const body = (() => { try { return JSON.parse(raw || "{}") as Record<string, unknown>; } catch { return {}; } })();
       if (u.pathname === "/session" && req.method === "POST") {
         logins++;
-        const id = body.username === "ana" && body.password === PW_A ? 11 : body.username === "ben" && body.password === PW_B ? 22 : 0;
+        const user = String(body.username ?? "");
+        const id = pw[user] !== undefined && body.password === pw[user] ? ids[user]! : 0;
         if (!id) return json(401, { error: "bad credentials" });
         const t = jwt(id); issued.set(t, id);
         return json(200, { token: t });
+      }
+      // A password change that checks no owner, and one that does.
+      let pm = u.pathname.match(/^\/(people|safe-people)\/([^/]+)\/pass$/);
+      if (pm && req.method === "PUT") {
+        const user = decodeURIComponent(pm[2]!);
+        if (!who) return json(401, {});
+        if (pw[user] === undefined) return json(404, {});
+        if (pm[1] === "safe-people" && ids[user] !== who) return json(403, {});
+        pw[user] = String(body.password ?? "");
+        return json(204, {});
       }
       // A path segment concatenated into a string comparison: `x' AND 'n'='m` is evaluated.
       let m = u.pathname.match(/^\/people\/(.+)$/);
@@ -159,4 +172,28 @@ test("cross-actor: an object without the owner's marker is judged by its owner f
     const safe = await validateClaim(claim("explore.cross-actor", { url: "/safe-carts/7", attacker: "a", owner: "b", id: "7" }), env);
     assert.equal(safe.state, "unproven");
   });
+});
+
+test("account-takeover: A setting B's password is proven by B's login, then restored; an owner-checked route is not", async () => {
+  await withFixture(async (env) => {
+    const d = { method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b" };
+    const v = await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /restored/);
+    assert.ok(!JSON.stringify(v).includes(PW_B), "no password in the verdict");
+    // The declared password logs in again: the same proof can run a second time.
+    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), env)).state, "proven");
+    const safe = await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), env);
+    assert.equal(safe.state, "unproven");
+  });
+});
+
+test("account-takeover: refused without active mode, a :victim placeholder or a declared login", async () => {
+  await withFixture(async (env) => {
+    assert.match((await validateClaim(claim("explore.account-takeover", { url: "/people/ben/pass", body: { password: "__PASSWORD__" } }), env)).reason, /:victim/);
+    assert.match((await validateClaim(claim("explore.account-takeover", { url: "/people/:victim/pass", body: { password: "x" } }), env)).reason, /__PASSWORD__/);
+  });
+  await withFixture(async (env) => {
+    assert.equal((await validateClaim(claim("explore.account-takeover", { url: "/people/:victim/pass", body: { password: "__PASSWORD__" } }), env)).state, "unproven");
+  }, false);
 });
