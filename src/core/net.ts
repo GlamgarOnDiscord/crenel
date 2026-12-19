@@ -156,7 +156,7 @@ export interface SafeResponse {
   body: string;
   /** The body was cut at the size cap. */
   truncated: boolean;
-  /** The server closed the connection before the Content-Length it announced: `body` is what arrived. */
+  /** The connection closed before the body was complete (e.g. short of its Content-Length): `body` is what arrived. */
   short?: boolean;
 }
 

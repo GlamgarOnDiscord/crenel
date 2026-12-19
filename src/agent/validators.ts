@@ -1426,7 +1426,8 @@ const exploreTakeoverValidator: Validator = {
     if (failure || !res) return no(`the proof could not finish (${failure || "no answer to the write"})${restoreNote}`);
     const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
     const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
-    const tail = session ? (restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : `; ${victim.toUpperCase()}'s password could NOT be restored: reset it by hand`) : restored ? "" : restoreNote;
+    // The write may have changed the password even when the takeover is not shown: the restore is always reported.
+    const tail = session && restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : restoreNote;
     const evidence: Evidence = { request: `${reqLine(method, url, attacker)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
     if (r.verdict !== "proven") return no(r.reason + tail, evidence);
     return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
