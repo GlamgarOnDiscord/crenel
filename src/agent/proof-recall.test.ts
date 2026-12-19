@@ -14,8 +14,10 @@ const jwt = (id: number, ttl = 60) => `${Buffer.from('{"alg":"HS256","typ":"JWT"
 function fixture() {
   const roster: { handle: string; staff: boolean }[] = [];
   const issued = new Map<string, number>();
-  const pw: Record<string, string> = { ana: PW_A, ben: PW_B };
-  const ids: Record<string, number> = { ana: 11, ben: 22 };
+  // "ops" chose a password everybody tries; "vault" did not. Neither is a declared account.
+  const pw: Record<string, string> = { ana: PW_A, ben: PW_B, ops: "changeme", vault: "Zr8-quiet-harbor-44" };
+  const ids: Record<string, number> = { ana: 11, ben: 22, ops: 33, vault: 44 };
+  const failed: Record<string, number> = {};
   let logins = 0, flaky = false;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
@@ -25,6 +27,19 @@ function fixture() {
       const who = issued.get((req.headers.authorization ?? "").replace(/^Bearer /, ""));
       const json = (s: number, b: unknown) => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
       const body = (() => { try { return JSON.parse(raw || "{}") as Record<string, unknown>; } catch { return {}; } })();
+      // The same login behind a throttle (429 after five failures in a row) and behind a lockout (the
+      // account refuses every password after five failures, with the same 401).
+      if ((u.pathname === "/throttled-session" || u.pathname === "/locking-session" || u.pathname === "/open-session") && req.method === "POST") {
+        const user = String(body.username ?? "");
+        if (u.pathname === "/open-session") { const t = jwt(99); issued.set(t, 99); return json(200, { token: t }); }
+        const n = failed[u.pathname + user] ?? 0;
+        if (n >= 5) return u.pathname === "/throttled-session" ? json(429, { error: "slow down" }) : json(401, { error: "bad credentials" });
+        const id = pw[user] !== undefined && body.password === pw[user] ? ids[user]! : 0;
+        if (!id) { failed[u.pathname + user] = n + 1; return json(401, { error: "bad credentials" }); }
+        failed[u.pathname + user] = 0;
+        const t = jwt(id); issued.set(t, id);
+        return json(200, { token: t });
+      }
       if (u.pathname === "/session" && req.method === "POST") {
         logins++;
         const user = String(body.username ?? "");
@@ -211,5 +226,55 @@ test("account-takeover: a login that fails with a server error is not read as a 
     const v = await validateClaim(claim("explore.account-takeover", { url: "/flaky-people/:victim/pass", method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b" }), env);
     assert.equal(v.state, "unproven", v.reason);
     assert.match(v.reason, /declared password logs in/);
+  });
+});
+
+const loginAt = (env: ValidatorEnv, url: string): ValidatorEnv => ({ ...env, options: { "authz-matrix": { accounts: {
+  a: { login: { url, username: "ana", passwordEnv: "CRENEL_TEST_PW_A" } },
+  b: { login: { url, username: "ben", passwordEnv: "CRENEL_TEST_PW_B" } },
+} } } });
+
+test("no-rate-limit: a login that answers every wrong password alike and still logs in is proven", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.no-rate-limit", { as: "b" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /20 wrong passwords/);
+    assert.equal(v.ceiling, "medium");
+  });
+});
+
+test("no-rate-limit: a throttle, a lockout, a missing account and passive mode are not findings", async () => {
+  await withFixture(async (env) => {
+    const throttled = await validateClaim(claim("explore.no-rate-limit", { as: "b" }), loginAt(env, "/throttled-session"));
+    assert.equal(throttled.state, "unproven");
+    assert.match(throttled.reason, /answered 429/);
+    const locked = await validateClaim(claim("explore.no-rate-limit", { as: "a" }), loginAt(env, "/locking-session"));
+    assert.equal(locked.state, "unproven");
+    assert.match(locked.reason, /does NOT log in any more/);
+    assert.equal((await validateClaim(claim("explore.no-rate-limit", {}), env)).state, "unproven");
+    assert.equal((await validateClaim(claim("explore.no-rate-limit", { as: "c" }), env)).state, "unproven");
+  });
+  await withFixture(async (env) => { assert.match((await validateClaim(claim("explore.no-rate-limit", { as: "b" }), env)).reason, /allowActiveTesting/); }, false);
+});
+
+test("weak-credential: an account seen in a response that logs in with a common password is proven, masked", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.weak-credential", { username: "ops" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.ok(!v.reason.includes("changeme") && !JSON.stringify(v.evidence).includes("changeme"), "the password is masked");
+    assert.match(v.reason, /c•+e \(8 characters\)/);
+    assert.match(v.evidence?.control ?? "", /random password → 401/);
+  });
+});
+
+test("weak-credential: a strong password, a declared account, a login that accepts anything or throttles stay unproven", async () => {
+  await withFixture(async (env) => {
+    assert.match((await validateClaim(claim("explore.weak-credential", { username: "vault" }), env)).reason, /none of \d+ common passwords/);
+    assert.match((await validateClaim(claim("explore.weak-credential", { username: "Ben" }), env)).reason, /declared test account/);
+    assert.match((await validateClaim(claim("explore.weak-credential", { username: "ops" }), loginAt(env, "/open-session"))).reason, /accepts anything/);
+    const t = await validateClaim(claim("explore.weak-credential", { username: "vault" }), loginAt(env, "/throttled-session"));
+    assert.equal(t.state, "unproven");
+    assert.match(t.reason, /throttled at attempt/);
+    assert.equal((await validateClaim(claim("explore.weak-credential", {}), env)).state, "unproven");
   });
 });

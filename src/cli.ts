@@ -366,6 +366,19 @@ async function main(): Promise<number> {
     });
   }
 
+  if (cmd === "collector") {
+    // The out-of-band listener of explore.ssrf, run where the target can reach it when it cannot reach the
+    // machine Crenel runs on. It records what calls it and serves the hits to the holder of the key only.
+    const { startCollector, MIN_COLLECTOR_KEY } = await import("./agent/ssrf.js");
+    const key = process.env.CRENEL_COLLECTOR_KEY ?? "";
+    if (key.length < MIN_COLLECTOR_KEY) { process.stderr.write(`set CRENEL_COLLECTOR_KEY (${MIN_COLLECTOR_KEY} characters or more), the same on the machine that runs the exploration\n`); return 2; }
+    const port = Number(flags.port ?? 9013);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) { process.stderr.write("--port must be 1 to 65535\n"); return 2; }
+    const c = await startCollector(typeof flags.host === "string" ? flags.host : "0.0.0.0", port, key);
+    process.stderr.write(`crenel collector listening on port ${c.port}\n`);
+    await new Promise<void>((resolve) => { const stop = () => { void c.close().then(resolve); }; process.once("SIGINT", stop); process.once("SIGTERM", stop); });
+    return 0;
+  }
   if (cmd === "explore") {
     // Free exploration alone: the model picks its requests and reads within the
     // declared perimeter; only the generic validators decide what is proven.
@@ -567,6 +580,7 @@ async function main(): Promise<number> {
       "  crenel triage [--config path] [--model opus-4-8] [--max 3]  LLM triage of leads (claude -p)",
       "  crenel review-bundle [--config path] [--model opus-4-8] [--max 20] [--out review.json]",
       "                 the model reads every JS chunk the live site serves (leads only)",
+      "  crenel collector [--port 9013] [--host 0.0.0.0]   out-of-band listener for explore.ssrf, read with CRENEL_COLLECTOR_KEY",
       "  crenel explore [--config path] [--mode assist|full] [--model sonnet|openai:<m>|ollama:<m>|anthropic-api:<m>] [--model-base-url URL] [--model-api-key-env NAME] [--effort low|medium|high|max] [--max-calls N] [--llm-script file] [--json] [--state dir]",
       "                 free exploration by the model (claude -p); claims proven only by a validator's replay",
       "                 [--llm-script turns.json]: replay a recorded exploration, no model spent",

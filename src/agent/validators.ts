@@ -24,7 +24,8 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
 import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce } from "./inject.js";
-import { startCallback, ssrfOracle } from "./ssrf.js";
+import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
+import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { proveDomXss, domXssPayload } from "./domxss.js";
 import { traversalPayloads, lfiOracle } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
@@ -40,7 +41,7 @@ import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, sessionCookie, sessionToken } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
-import { login, type LoginSpec } from "../checks/session.js";
+import { login, loginAttempt, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, type RedirectResp } from "./redirect.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
@@ -1046,13 +1047,25 @@ const exploreSsrfValidator: Validator = {
     if (!gql && typeof d.param !== "string") return no("need detail.param (REST) or detail.gql with __INJECT__ or __CALLBACK_URL__ (GraphQL)");
     const url0 = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
-    const opts = (env.options.explore as { ssrfCallbackHost?: string; ssrfCallbackPort?: number } | undefined) ?? {};
+    const opts = (env.options.explore as { ssrfCallbackHost?: string; ssrfCallbackPort?: number; ssrfCollectorUrl?: string } | undefined) ?? {};
     // The callback host is operator config only: never let a claim point the target
     // at an arbitrary third-party host (that would turn Crenel into an SSRF relay).
     const host = opts.ssrfCallbackHost || "127.0.0.1";
     const actor = parseActor(d.as);
     const where: "query" | "body" = d.where === "body" ? "body" : "query";
-    const cb = await startCallback(host, typeof opts.ssrfCallbackPort === "number" ? opts.ssrfCallbackPort : 0);
+    // A collector (`crenel collector`) listens where the target can reach it, when it cannot reach this machine:
+    // the callback goes to ssrfCallbackHost:ssrfCallbackPort and the hits are read back from ssrfCollectorUrl.
+    let cb: AnyCallback;
+    if (opts.ssrfCollectorUrl) {
+      const key = process.env.CRENEL_COLLECTOR_KEY ?? "";
+      if (!opts.ssrfCallbackHost || typeof opts.ssrfCallbackPort !== "number") return no("options.explore.ssrfCollectorUrl needs ssrfCallbackHost and ssrfCallbackPort (the collector's address as the target reaches it)");
+      if (key.length < MIN_COLLECTOR_KEY) return no(`the collector needs CRENEL_COLLECTOR_KEY (${MIN_COLLECTOR_KEY} characters or more) in the environment`);
+      const hitsUrl = opts.ssrfCollectorUrl.replace(/\/$/, "") + COLLECTOR_HITS_PATH;
+      if (!env.scope.isHostAllowed(hitsUrl)) return no("the collector's host is not in scope.allowedHosts: nothing was sent");
+      try { if ((await safeFetch(hitsUrl, env.scope, { headers: { [COLLECTOR_KEY_HEADER]: key } })).status !== 200) return no("the collector refused the key or is not a Crenel collector: nothing was sent to the target"); }
+      catch (e) { return no(`the collector does not answer (${(e as Error).message}): nothing was sent to the target`); }
+      cb = remoteCallback(host, opts.ssrfCallbackPort, async () => (await safeFetch(hitsUrl, env.scope, { headers: { [COLLECTOR_KEY_HEADER]: key } })).body);
+    } else cb = await startCallback(host, typeof opts.ssrfCallbackPort === "number" ? opts.ssrfCallbackPort : 0);
     try {
       const n = nonce(String(d.param ?? "gql"));
       // Single URL parameter: inject the whole callback URL (validator composes it).
@@ -1070,8 +1083,14 @@ const exploreSsrfValidator: Validator = {
       // poll the listener regardless of the request's own outcome.
       sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0).catch(() => {});
       // give the server time to make the outbound call (longer than one HTTP timeout)
-      for (let i = 0; i < 60 && !cb.hits().includes(n); i++) await new Promise((r) => setTimeout(r, 250));
-      const r = ssrfOracle({ nonce: n, hits: cb.hits() });
+      let hits: string[] = [];
+      for (let i = 0; i < 60; i++) {
+        // A remote collector is asked once a second, the local listener every 250 ms.
+        if (!opts.ssrfCollectorUrl || i % 4 === 3) hits = await cb.hits();
+        if (hits.includes(n)) break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const r = ssrfOracle({ nonce: n, hits });
       if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SSRF in ${String(d.param ?? "gql")} at ${pathOnly(url0)}: ${r.reason}`, evidence: { request: `${base.method} ${pathOnly(url0)} (callback ${payload})`, response: "out-of-band hit received" }, ceiling: "high" };
       return no(`${r.reason} (callback host ${host}:${cb.port}; set options.explore.ssrfCallbackHost to an address the target can reach)`);
     } finally {
@@ -1090,7 +1109,7 @@ const exploreStoredXssValidator: Validator = {
   class: "explore.stored-xss",
   name: "stored XSS (store then serve, unescaped markup)",
   async validate(claim, env) {
-    const d = claim.detail as { storeUrl?: unknown; storeParam?: unknown; storeWhere?: unknown; storeGql?: unknown; storeMethod?: unknown; retrieveUrl?: unknown; retrieveGql?: unknown; as?: unknown };
+    const d = claim.detail as { storeUrl?: unknown; storeParam?: unknown; storeWhere?: unknown; storeGql?: unknown; storeMethod?: unknown; retrieveUrl?: unknown; retrieveGql?: unknown; renderUrl?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     const storeGql = typeof d.storeGql === "string" && d.storeGql.includes("__INJECT__") ? d.storeGql : null;
     if (typeof d.storeUrl !== "string") return no("need detail.storeUrl");
@@ -1119,7 +1138,23 @@ const exploreStoredXssValidator: Validator = {
     let r = xssOracle({ token: t, body, status: 200 });
     // As for reflected XSS: only an HTML context runs markup. Stored markup served inside JSON is what a page may
     // later render unescaped, which this validator cannot see: a lead.
-    if (r.verdict === "proven" && ctype && !/html|xhtml|\bxml\b|xml;/i.test(ctype)) r = { ...r, verdict: "lead", reason: `the stored markup comes back unescaped but served as ${ctype.split(";")[0]} (not an HTML page): whether a page renders it unescaped needs a browser` };
+    if (r.verdict === "proven" && ctype && !/html|xhtml|\bxml\b|xml;/i.test(ctype)) {
+      r = { ...r, verdict: "lead", reason: `the stored markup comes back unescaped but served as ${ctype.split(";")[0]} (not an HTML page): whether a page renders it unescaped needs a browser` };
+      // The claim names the page that shows the record: store a second value whose script calls alert(nonce)
+      // and load that page in a real browser. The dialog firing with our nonce is the proof, as for DOM XSS.
+      const render = typeof d.renderUrl === "string" ? resolveExploreUrl(d.renderUrl, env.stagingUrl) : null;
+      if (render && env.scope.isHostAllowed(render)) {
+        const t2 = nonce("sx");
+        const live = `<img src=x onerror=alert('${t2}')>`;
+        const lReq = storeGql ? { ...injectGraphql(d.storeUrl, storeGql, live), as: actor } : injectParam(sBase, d.storeParam as string, live, where);
+        try { await sendAs(lReq, actor, env, resolveExploreUrl(lReq.url, env.stagingUrl) ?? sUrl); } catch (e) { return no(`second store request failed: ${(e as Error).message}`); }
+        const bo = (env.options.explore as { domXssBrowser?: string; domXssPlaywright?: string } | undefined) ?? {};
+        const b = await proveDomXss(render, t2, { executablePath: bo.domXssBrowser, playwrightPath: bo.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u) });
+        const stays = `; the probes "${payload}" and "${live}" stay in the records stored via ${pathOnly(sUrl)}: delete them`;
+        if (b.available && b.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stored XSS: markup stored via ${pathOnly(sUrl)} runs in the page ${pathOnly(render)} (${b.reason})${stays}`, evidence: { request: `store ${pathOnly(sUrl)} → render ${pathOnly(render)} (browser-executed)`, response: b.reason }, ceiling: "high" };
+        return no(`the stored markup comes back unescaped in ${ctype.split(";")[0]}, and in the page ${pathOnly(render)}: ${b.reason}${stays}`);
+      }
+    }
     // The probe stays stored: it is inert (onload=1 runs no code), and the result says where to delete it.
     const left = `; the inert probe "${payload}" stays in the record stored via ${pathOnly(sUrl)}: delete it, or point storeUrl at a disposable record`;
     if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stored XSS: markup stored via ${pathOnly(sUrl)} is served unescaped at ${pathOnly(rUrl)}${left}`, evidence: { request: `store ${pathOnly(sUrl)} → serve ${pathOnly(rUrl)}`, response: r.reason }, ceiling: "high" };
@@ -1930,7 +1965,98 @@ const exploreFlagValidator: Validator = {
   },
 };
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator];
+/* ---------------- explore.no-rate-limit ---------------- */
+// A login with no throttle and no lockout. Nothing comes from the model but the account: the validator uses
+// the login flow that account DECLARES, sends BURST wrong passwords (random, each different) in a row, then
+// the real one. throttleOracle proves it only when every wrong attempt was refused like the first (no 429, no
+// Retry-After, no status change) and the real password still logs in at once. A login that reacts, or an
+// account that ends up locked, is a refutation, said as such (the operator then knows the account is locked).
+const exploreRateLimitValidator: Validator = {
+  class: "explore.no-rate-limit",
+  name: "login throttling (burst of wrong passwords, then the real one)",
+  async validate(claim, env) {
+    const d = claim.detail as { as?: unknown };
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    const actor = parseActor(d.as);
+    if (!actor || actor === "anon") return no('need detail.as: the declared account whose login is tested ("a", "b" or "c")');
+    if (!env.scope.allowActiveTesting) return no("a burst of login attempts needs allowActiveTesting");
+    const spec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: LoginSpec } | undefined)?.login;
+    if (!spec?.url) return no(`account ${actor.toUpperCase()} declares no login flow (accounts.${actor}.login): there is no login to test`);
+    const username = spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username;
+    const real = process.env[spec.passwordEnv ?? ""];
+    if (!username || !real) return no(`account ${actor.toUpperCase()}'s username or password is not set`);
+    const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
+    if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
+    const one = async (pw: string): Promise<Attempt> => { const a = await loginAttempt(ctx, spec, username, pw); return { status: a.status, opened: !!a.session, retryAfter: a.retryAfter }; };
+    const wrong: Attempt[] = [];
+    let realAfter: Attempt | null = null, failure = "";
+    const t0 = Date.now();
+    try {
+      for (let i = 0; i < BURST; i++) {
+        const a = await one(`crenel-wrong-${nonce("rl")}`);
+        wrong.push(a);
+        if (a.status === 429 || a.retryAfter || a.status !== wrong[0]!.status || a.opened) break;
+      }
+    } catch (e) { failure = (e as Error).message; }
+    const seconds = Math.max(1, Math.round((Date.now() - t0) / 1000));
+    // The real password is tried whatever happened, so the verdict can say whether the account still logs in.
+    try { realAfter = await one(real); } catch (e) { failure ||= (e as Error).message; }
+    forgetSession(spec);
+    const r = throttleOracle({ wrong, realAfter });
+    const path = pathOnly(loginUrl(ctx, spec));
+    const ev: Evidence = { request: `POST ${path} (${wrong.length} wrong passwords for account ${actor.toUpperCase()} in ${seconds} s, then the real one)`, response: r.reason };
+    if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `No login throttling at ${path}: ${r.reason} (${seconds} s)`, evidence: ev, ceiling: "medium" };
+    const locked = realAfter && !realAfter.opened ? `; account ${actor.toUpperCase()} does NOT log in any more: it may be locked, unlock it before the next run` : "";
+    return no(`${r.reason}${failure ? ` (${failure})` : ""}${locked}`, ev);
+  },
+};
+
+/* ---------------- explore.weak-credential ---------------- */
+// An account whose password is one of the few everybody tries first. The model names an account it SAW (a
+// listing, a leak, a page); the validator tries, on the login flow account A declares, a random password (the
+// control: it must be refused) then at most GUESSES passwords from a fixed list (authguard.ts). guessOracle
+// proves it when one opens a session. Declared accounts are refused: their passwords are the operator's.
+const exploreWeakCredentialValidator: Validator = {
+  class: "explore.weak-credential",
+  name: "guessable password (fixed list of common passwords, random-password control)",
+  async validate(claim, env) {
+    const d = claim.detail as { username?: unknown };
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    if (typeof d.username !== "string" || d.username.length < 2 || d.username.length > 200) return no("need detail.username: an account identifier seen in a response");
+    if (!env.scope.allowActiveTesting) return no("login attempts need allowActiveTesting");
+    const accounts = ((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts ?? {};
+    const specs = (["a", "b", "c"] as const).map((k) => (accounts[k] as { login?: LoginSpec } | undefined)?.login).filter((x): x is LoginSpec => !!x?.url);
+    const spec = specs[0];
+    if (!spec) return no("no declared account has a login flow (accounts.<x>.login): there is no login to test");
+    const declared = specs.map((s) => (s.usernameEnv ? process.env[s.usernameEnv] : s.username) ?? "");
+    if (declared.some((u) => u.toLowerCase() === (d.username as string).toLowerCase())) return no("this is a declared test account: its password is the operator's choice, not a finding");
+    const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
+    if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
+    const one = async (pw: string): Promise<Attempt> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); return { status: a.status, opened: !!a.session, retryAfter: a.retryAfter }; };
+    let control: Attempt | null = null, hit: { index: number; attempt: Attempt } | null = null, tried = 0, found = "", failure = "";
+    try {
+      control = await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`);
+      if (!control.opened) {
+        const list = guessList(d.username);
+        for (let i = 0; i < list.length; i++) {
+          const a = await one(list[i]!);
+          tried++;
+          if (a.opened) { hit = { index: i, attempt: a }; found = list[i]!; break; }
+          // A login that starts to throttle is not pushed further.
+          if (a.status === 429 || a.retryAfter) { failure = `the login throttled at attempt ${i + 1}: stopped`; break; }
+        }
+      }
+    } catch (e) { failure = (e as Error).message; }
+    const r = guessOracle({ control, hit, tried });
+    const path = pathOnly(loginUrl(ctx, spec));
+    const ev: Evidence = { request: `POST ${path} (account ${one_(d.username)}, a random password then ${tried} common ones)`, response: r.reason, control: control ? `random password → ${control.status}, no session` : undefined };
+    if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Guessable password at ${path}: account ${one_(d.username)} logs in with ${maskPassword(found)}; ${r.reason}`, evidence: ev, ceiling: "high" };
+    return no(`${r.reason}${failure ? ` (${failure})` : ""}`, ev);
+  },
+};
+const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
+
+export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 

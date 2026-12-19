@@ -9,6 +9,7 @@
 // Generic, definitive, no signature for any target. If nothing calls back within
 // the window it stays a lead (a firewall, no egress, or simply not vulnerable).
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { AddressInfo, isIP } from "node:net";
 
@@ -29,16 +30,20 @@ export interface Callback {
  * interfaces only when it is a name or an address this machine does not hold
  * (a forwarded public collaborator). It records at most 5000 tokens.
  */
+/** Record what a callback request carried. The nonce may ride any path segment (structured SSRF builds
+ *  /a/b/<nonce>), the query, or a subdomain label: record them all, capped to bound memory. */
+function record(seen: string[], reqUrl: string | undefined, hostHeader: string | undefined): void {
+  const u = new URL(reqUrl ?? "/", "http://x");
+  for (const seg of u.pathname.split("/")) if (seg && seen.length < 5000) seen.push(seg);
+  const fromHost = (hostHeader ?? "").split(":")[0] ?? "";
+  for (const v of [u.searchParams.get("t") ?? "", fromHost, ...fromHost.split(".")]) if (v && seen.length < 5000) seen.push(v);
+}
+
 export async function startCallback(host: string, fixedPort = 0): Promise<Callback> {
   const seen: string[] = [];
   const srv: Server = createServer((req, res) => {
     try {
-      const u = new URL(req.url ?? "/", "http://x");
-      // nonce may ride any path segment (structured SSRF builds /a/b/<nonce>), the
-      // query, or a subdomain label — record them all. Cap to bound memory.
-      for (const seg of u.pathname.split("/")) if (seg && seen.length < 5000) seen.push(seg);
-      const fromHost = (req.headers.host ?? "").split(":")[0] ?? "";
-      for (const v of [u.searchParams.get("t") ?? "", fromHost, ...fromHost.split(".")]) if (v && seen.length < 5000) seen.push(v);
+      record(seen, req.url, req.headers.host);
       res.writeHead(200, { "content-type": "text/plain" });
       res.end("ok");
     } catch { try { res.writeHead(400); res.end(); } catch { /* socket gone */ } }
@@ -67,4 +72,61 @@ export async function startCallback(host: string, fixedPort = 0): Promise<Callba
 export function ssrfOracle(input: { nonce: string; hits: string[] }): { verdict: "proven" | "lead"; reason: string } {
   if (input.hits.includes(input.nonce)) return { verdict: "proven", reason: "the server made an outbound request to our listener (out-of-band callback received)" };
   return { verdict: "lead", reason: "no callback received: a firewall, no egress, or not vulnerable" };
+}
+
+/* ---------------- a collector on another machine ---------------- */
+// The listener above only works when the target can reach the machine Crenel runs on. Often it cannot (a
+// firewall between a container network and its host, a target in a cloud and Crenel on a laptop). The same
+// listener then runs where the target CAN reach it (`crenel collector`), and Crenel reads its hits back over
+// HTTP. Reading needs a key (CRENEL_COLLECTOR_KEY on both sides), compared in constant time, so a collector on
+// a shared network does not hand one run's nonces to another reader.
+
+export const COLLECTOR_HITS_PATH = "/__crenel/hits";
+export const COLLECTOR_KEY_HEADER = "x-crenel-collector-key";
+export const MIN_COLLECTOR_KEY = 16;
+
+/** Run a collector: every request is recorded and answered "ok"; the hits are served to the key holder only. */
+export async function startCollector(bind: string, port: number, key: string): Promise<{ port: number; close: () => Promise<void> }> {
+  if (key.length < MIN_COLLECTOR_KEY) throw new Error(`the collector key needs ${MIN_COLLECTOR_KEY} characters or more`);
+  const want = createHash("sha256").update(key).digest();
+  const seen: string[] = [];
+  const srv: Server = createServer((req, res) => {
+    try {
+      const path = new URL(req.url ?? "/", "http://x").pathname;
+      if (path === COLLECTOR_HITS_PATH) {
+        const got = createHash("sha256").update(String(req.headers[COLLECTOR_KEY_HEADER] ?? "")).digest();
+        if (!timingSafeEqual(got, want)) { res.writeHead(403); res.end(); return; }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ hits: seen }));
+        return;
+      }
+      record(seen, req.url, req.headers.host);
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    } catch { try { res.writeHead(400); res.end(); } catch { /* socket gone */ } }
+  });
+  const bound = await new Promise<number>((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(port, bind, () => { srv.removeListener("error", reject); resolve((srv.address() as AddressInfo).port); });
+  });
+  return { port: bound, close: () => new Promise<void>((r) => srv.close(() => r())) };
+}
+
+/** A Callback whose listener is a remote collector: `host:port` is what the target reaches, `read` fetches the hits. */
+/** A listener that is local (read at once) or a remote collector (asked over HTTP). */
+export type AnyCallback = Omit<Callback, "hits"> & { hits: () => string[] | Promise<string[]> };
+
+export function remoteCallback(host: string, port: number, read: () => Promise<string>): AnyCallback {
+  const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return {
+    port,
+    url: (nonce: string) => `http://${authority}:${port}/${nonce}`,
+    hits: async () => {
+      try {
+        const hits = (JSON.parse(await read()) as { hits?: unknown }).hits;
+        return Array.isArray(hits) ? hits.filter((h): h is string => typeof h === "string") : [];
+      } catch { return []; }
+    },
+    close: async () => {},
+  };
 }
