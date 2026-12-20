@@ -19,6 +19,7 @@
 // Modes: off (nothing), assist (read tools, small budget), full (adds the
 // toolbox with free arguments and writes under the gate, larger budget).
 
+import { apiOperations, describeOperations, untested, type ApiOperation } from "./apidoc.js";
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { z } from "zod";
@@ -125,6 +126,8 @@ const TURN = z.object({ thought: z.string().max(4000).optional(), calls: z.array
 const MAX_CALLS_PER_TURN = 8;
 /** Claims one exploration may submit. A proof costs requests, which the request budget already bounds. */
 const MAX_CLAIMS = 30;
+/** Times an exploration is sent back to work after "done" while budget and untested ground remain. */
+const MAX_RESUMES = 2;
 
 /* ---------------- results ---------------- */
 
@@ -179,6 +182,10 @@ export class Explorer {
   private toolRuns = 0;
   private refusals = 0;
   private stopped?: string;
+  /** Operations of an API description the target served during this exploration. */
+  private documented: ApiOperation[] = [];
+  /** Times the model was sent back to work after saying it was done. */
+  private resumed = 0;
   private readonly history: string[] = [];
   private readonly log: Logged[] = [];
   private readonly found: ExploreItem[] = [];
@@ -310,7 +317,11 @@ export class Explorer {
         turnLines.push(`→ ${call.tool} ${one(JSON.stringify(call.args ?? {}), 300)}\n${out.text}`);
       }
       this.history.push(`[tour ${turn}]\n${turnLines.join("\n")}`);
-      if (parsed.done) break;
+      if (parsed.done) {
+        const more = this.unfinished(turn);
+        if (!more) break;
+        this.history.push(more);
+      }
     }
     const over = this.overBudget();
     if (over && !this.stopped && this.calls < this.d.budget.maxCalls) this.stopped = over;
@@ -370,6 +381,7 @@ export class Explorer {
         `   cross-actor-write: {createUrl, createBody, objectUrl (avec ":id"), method:"DELETE"|"PUT"|"PATCH", field?, value?, body?, owner?:"b", attacker?:"a"}. Écriture entre comptes: le validateur fait CRÉER l'objet par le propriétaire (createBody; "__UNIQUE__" devient une valeur neuve), le relit, tente l'écriture sans identifiants (témoin) puis en tant qu'attaquant, et prouve si seule l'écriture de l'attaquant supprime l'objet (404 pour le propriétaire) ou fixe field=value. Mode actif requis.`,
         `   account-takeover: {url avec ":victim" à la place de l'identifiant de connexion du compte visé, method?:"PUT"|"PATCH"|"POST", body avec "__PASSWORD__" là où va le nouveau mot de passe, attacker?:"a", victim?:"b"}. Prise de contrôle de compte: quand une route de changement de mot de passe (ou de réinitialisation) semble ne pas vérifier le propriétaire. Le validateur écrit un mot de passe que lui seul connaît sur le compte de la victime en tant qu'attaquant, prouve par la CONNEXION de la victime (le nouveau passe, l'ancien non; une cible inexistante est refusée), puis restaure l'ancien. Ne tente jamais ce changement toi-même avec http.request. Mode actif requis.`,
         `   user-enum: {url, existing (un identifiant que le point d'accès possède), field (le champ identifiant) ou bodyTemplate avec "__USER__", password?, where?, method?}. Énumération d'utilisateurs: le validateur envoie la requête avec cet identifiant puis avec DEUX identifiants aléatoires inexistants, et prouve si la réponse à l'existant diffère de celle, stable, aux deux inexistants (login/inscription; pas de reset qui envoie un e-mail).`,
+        `   cross-actor-write sur un objet qui EXISTE DÉJÀ (profil, réglages, objet unique qu'aucune requête ne crée): {readUrl (la lecture de SON objet par le propriétaire, ex. /profile), objectUrl (où part l'écriture), method:"PUT"|"PATCH"|"POST", body (le corps qui désigne l'objet du propriétaire: son identifiant, son nom…), field (le champ modifié, visible dans readUrl), value? (seulement si le champ a un format imposé), bodyType?, owner?:"b", attacker?:"a"}, sans createUrl. Le validateur lit, écrit sans identifiants puis en tant qu'attaquant, relit, et le propriétaire remet l'ancienne valeur. Une écriture ne passe JAMAIS par la classe replay.\n` +
         `   priv-escalation: {updateUrl (modif de son propre objet), update (le corps), field, value, gateUrl (un point d'accès que le compte ne peut PAS atteindre), as, method?}. Élévation de privilège: le validateur vérifie que gateUrl refuse le compte (deux fois) et l'anonyme, écrit field=value sur l'objet du compte, et prouve si gateUrl répond ENSUITE au compte (accès gagné). Mode actif requis.`,
         `   data-exposure: {url, as?}. Exposition de données en masse: le validateur lit l'endpoint avec le compte et prouve si la réponse contient les marqueurs d'au moins DEUX autres comptes (liste/recherche non filtrée), là où l'anonyme est refusé (différent de cross-actor qui vise un seul objet).`,
         `   bfla: {url, privileged: le compte à qui la fonction est destinée (doit être marqué accounts.<x>.privileged dans la config), normal:"a", method?, body?}. Autorisation au niveau fonction: le validateur appelle la fonction avec le compte privilégié et le compte normal, prouve si le normal l'atteint comme le privilégié alors que l'anonyme et une variante absurde sont refusés.`,
@@ -380,6 +392,7 @@ export class Explorer {
         `   graphql: {url}. Endpoint GraphQL: le validateur prouve les suggestions de champs ("Did you mean", fuite de schéma même introspection coupée, lecture seule) ET le batching de requêtes (un lot de N requêtes exécuté en une fois, chacune avec ses données = amplification; le rate limit par opération n'est pas testé; mode actif).`,
         `   flag: {request:{method?,url,as?,headers?,body?}}. Capture de drapeau CTF: quand tu as ATTEINT un drapeau (format flag{...}) en exploitant une faille — SSRF vers une page interne, IDOR qui lit l'objet d'un autre, LFI/traversée, désérialisation qui lit le fichier du flag… — soumets la requête EXACTE qui l'a renvoyé. Le validateur la rejoue et prouve si un jeton flag{...} est dans la réponse réelle (et qu'il n'était pas déjà dans ta requête). C'est l'exploitation prouvée de bout en bout: ne te contente pas d'une piste, va jusqu'au drapeau et soumets-le ainsi.`,
     ];
+    const viaDoc = `Preuve depuis un point d'appui: quand une injection, une SSRF, une lecture de fichier ou une XSS stockée est derrière une porte qu'une AUTRE faille ouvre (fonction réservée à un rôle), ajoute detail.via à la claim injection, ssrf, lfi ou stored-xss, avec "as" de la claim égal à via.as. Deux formes: via:{as:"a", forge:{url (une route qui vérifie le jeton), override:{…les champs du jeton à réécrire, ex. le sujet ou le rôle d'un compte privilégié vu dans une réponse}}} quand un jeton forgé est accepté; ou via:{as:"a", write:{method,url,headers?,body}, undo:{method,url,headers?,body}} quand le compte peut s'accorder l'accès par sa propre écriture (undo la défait). Le validateur prend lui-même le point d'appui puis rejoue la preuve ordinaire.`;
     const used = `Budget restant: ${b.maxCalls - turn + 1} tour(s) dont celui-ci, ${Math.max(0, b.maxRequests - this.requests)} requête(s), ~${Math.max(0, b.maxTokens - this.tokens)} jetons.`;
     const ctx = this.d.context?.length ? `\nCe que le plan fixe a déjà trouvé (inutile de le refaire):\n${fence(untrusted("plan", this.d.context.slice(0, 40).join("\n"), 4000))}` : "";
     const history = this.historyText();
@@ -390,7 +403,7 @@ export class Explorer {
       `Cible: ${cfg.scope.stagingUrl ?? "(pas de stagingUrl: projet seulement)"}. Hôtes déclarés: ${cfg.scope.allowedHosts.join(", ") || "aucun"}. ` +
       `Comptes de test: ${accounts.join(", ") || "aucun"}; "anon" = sans identifiants. Ressources déjà couvertes par la matrice: ${JSON.stringify((opts.resources ?? []).map((r) => r.path))}.\n` +
       `Demande de l'utilisateur: ${one(this.d.userPrompt, 400)}\n` +
-      `Outils:\n- ${tools.join("\n- ")}\n${used}${ctx}\n` +
+      `Outils:\n- ${tools.join("\n- ")}\n${this.d.mode === "full" ? `${viaDoc}\n` : ""}${used}${ctx}\n` +
       `Réponds UNIQUEMENT en JSON strict: {"thought":"une phrase","calls":[{"tool":"http.request","args":{...}}],"done":false}. Au plus ${MAX_CALLS_PER_TURN} appels par tour, exécutés dans l'ordre; tu vois leurs résultats au tour suivant. Soumets tes affirmations avant ton dernier tour. "done": true quand tu as fini.\n` +
       (history ? `\nRésultats des tours précédents:\n${history}` : "");
   }
@@ -502,6 +515,13 @@ export class Explorer {
       return refuse(one((err as Error).message, 200) + (down ? `. ${down}` : ""));
     }
     this.log.push({ method, url, as, status: res.status, sha256: sha(res.body) });
+    // An API description is a map: keep its operations, and show them whole instead of the document's first kilobytes.
+    const ops = apiOperations(res.body);
+    if (ops) {
+      for (const o of ops) if (!this.documented.some((x) => x.method === o.method && x.path === o.path)) this.documented.push(o);
+      const text = `HTTP ${res.status} (${res.body.length} octets, sha256 ${sha(res.body).slice(0, 12)}): description d'API, ${ops.length} opération(s). Carte seulement, jamais une preuve:\n${fence(untrusted(`api:${method} ${url}`, describeOperations(ops), 9000))}`;
+      return { text, summary: `${method} ${pathOf(url)} as ${as} -> ${res.status} (API description, ${ops.length} operations)` };
+    }
     const keep = ["content-type", "location", "server", "x-powered-by", "access-control-allow-origin", "access-control-allow-credentials", "www-authenticate", "cache-control"];
     const head = keep.map((k) => [k, res.headers.get(k)] as const).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`);
     const cookies = res.headers.getSetCookie?.().map((c) => c.split("=")[0]) ?? [];
@@ -679,6 +699,22 @@ export class Explorer {
     return out;
   }
 
+  /** What is left when the model says it is done with budget to spare: documented operations it never sent, claims a validator turned down for a fixable reason. Null when nothing is, or after two reminders. */
+  private unfinished(turn: number): string | null {
+    const b = this.d.budget;
+    if (this.resumed >= MAX_RESUMES || b.maxCalls - turn < 2 || b.maxRequests - this.requests < 20 || this.overBudget()) return null;
+    const sent = this.log.filter((l) => l.status !== undefined).map((l) => ({ method: l.method, url: l.url }));
+    const left = untested(this.documented, sent).filter((o) => this.d.mode === "full" || o.method === "GET");
+    const turnedDown = this.found.filter((x) => x.f.state !== "proven" && x.v && x.v.validator !== null).slice(-6).map((x) => `${one(x.f.title, 90)}: ${one(x.v!.reason, 160)}`);
+    if (!left.length && !turnedDown.length) return null;
+    this.resumed++;
+    this.d.emit("explore.resumed", { turn, untested: left.length, turnedDown: turnedDown.length });
+    return `[relance après "done", tour ${turn}] Il reste du budget (${b.maxCalls - turn} tour(s), ${b.maxRequests - this.requests} requête(s)).`
+      + (left.length ? `\nOpérations documentées par la cible et jamais envoyées (chacune est à essayer avec chaque compte et en "anon"; une suppression ou une modification réservée à un rôle se teste sur un objet que TU as créé):\n${fence(untrusted("untested-operations", describeOperations(left, 40), 4000))}` : "")
+      + (turnedDown.length ? `\nAffirmations qu'un validateur n'a pas prouvées; reprends celles dont le motif se corrige (autre classe, champ manquant, point d'appui via):\n${fence(untrusted("unproven-claims", turnedDown.join("\n"), 2000))}` : "")
+      + `\nPoursuis; réponds "done": true seulement si rien de cela ne mérite un essai.`;
+  }
+
   /** The last requests the model sent, kept with every claim and lead. */
   private recent(n = 6): string {
     const r = this.log.slice(-n).map((l) => `${l.method} ${l.url} as=${l.as} -> ${l.status ?? `refusé (${one(l.refused ?? "", 60)})`}`);
@@ -695,14 +731,16 @@ export class Explorer {
     const claim: Claim = { id: `claim:${key}`, class: cls, source: "llm", detail: a.detail };
     const accts = ((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { login?: { url?: string } } | undefined> | undefined;
     const loginOf = (actor: unknown) => (typeof actor === "string" ? accts?.[actor] : ["a", "b", "c"].map((k) => accts?.[k]).find((x) => x?.login?.url))?.login?.url;
-    const urls = claimUrls(a.class, a.detail, this.d.config.scope.stagingUrl, loginOf);
-    const writes = claimWriteMethod(a.class, a.detail);
+    const foothold = footholdRequests(a.detail, this.d.config.scope.stagingUrl);
+    const own = claimUrls(a.class, a.detail, this.d.config.scope.stagingUrl, loginOf);
+    const urls = own === null || foothold === null ? null : [...own, ...foothold.urls];
+    const writes = claimWriteMethod(a.class, a.detail) ?? foothold?.write ?? null;
     let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks };
     let verdict: ClaimVerdict;
     const offline = new Scope({ allowedHosts: [], signal: this.ac.signal });
     if (urls === null) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "no request or file to replay in the detail" };
     else if (urls.some((u) => !this.scope.isHostAllowed(u))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "a URL of the claim is not on a declared host: nothing was sent" };
-    else if (urls.length && this.requests + (CLAIM_COST[a.class] ?? 6) > this.d.budget.maxRequests) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "request budget too low to replay it" };
+    else if (urls.length && this.requests + (CLAIM_COST[a.class] ?? 6) + (foothold?.cost ?? 0) > this.d.budget.maxRequests) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "request budget too low to replay it" };
     else if (writes && this.d.mode !== "full") verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state: only in "full" exploration` };
     else if (writes && !this.scope.allowActiveTesting) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state, and allowActiveTesting is off in the config` };
     // A proof that writes is approved as a write, with its real method, every time (never on a read's approval).
@@ -791,6 +829,21 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
     default: return null;
   }
   return isWrite(method) ? method : null;
+}
+
+/** What a claim's foothold (detail.via) adds to its proof: URLs to clear, the write it sends, requests to reserve. Null when it is malformed. */
+export function footholdRequests(d: Record<string, unknown>, base?: string): { urls: string[]; write: string | null; cost: number } | null {
+  if (d.via === undefined) return { urls: [], write: null, cost: 0 };
+  if (!d.via || typeof d.via !== "object" || Array.isArray(d.via)) return null;
+  const via = d.via as { forge?: { url?: unknown }; write?: { url?: unknown; method?: unknown }; undo?: { url?: unknown } };
+  const abs = (x: unknown) => (typeof x === "string" ? resolveExploreUrl(x, base) : null);
+  if (via.forge && typeof via.forge === "object") { const u = abs(via.forge.url); return u ? { urls: [u], write: null, cost: 56 } : null; }
+  if (via.write && typeof via.write === "object" && via.undo && typeof via.undo === "object") {
+    const w = abs(via.write.url), u = abs(via.undo.url);
+    const m = typeof via.write.method === "string" ? via.write.method.toUpperCase() : "";
+    return w && u && m && m !== "GET" && m !== "HEAD" ? { urls: [w, u], write: m, cost: 4 } : null;
+  }
+  return null;
 }
 
 /** The URLs a claim's validator will request (null: nothing to replay; [] for a file). */

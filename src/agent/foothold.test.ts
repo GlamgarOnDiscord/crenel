@@ -1,0 +1,186 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Scope } from "../core/scope.js";
+import { validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+import { footholdRequests } from "./explore.js";
+
+// A small application with two doors in front of one reflected parameter:
+//   GET /staff/greet?name=   reflects `name` unescaped, for a "staff" role only
+//   PUT /me {role}           lets an account set its own role (the write foothold)
+//   tokens                   HS256 with a long random secret, but a token whose
+//                            header says alg "none" with no signature is accepted
+//                            (the forge foothold); /strict/* verifies every token
+//   GET/PUT /profile         PUT names the account in its body and never checks
+//                            who sends it; /guarded-profile does
+const SECRET = "k9-long-random-secret-not-in-any-list-71c0";
+const b64 = (x: unknown) => Buffer.from(JSON.stringify(x)).toString("base64url");
+const sign = (payload: Record<string, unknown>) => { const h = `${b64({ alg: "HS256", typ: "JWT" })}.${b64(payload)}`; return `${h}.${createHmac("sha256", SECRET).update(h).digest("base64url")}`; };
+const far = Math.floor(Date.now() / 1000) + 3600;
+
+function app() {
+  const roles: Record<string, string> = { ana: "customer", ben: "customer" };
+  const phones: Record<string, string> = { ana: "phone-of-ana", ben: "phone-of-ben" };
+  const seen: string[] = [];
+  const who = (auth: string | undefined, strict: boolean): { sub: string; role: string } | null => {
+    const t = (auth ?? "").replace(/^Bearer /, "");
+    const [h, p, sig] = t.split(".");
+    if (!h || !p) return null;
+    try {
+      const header = JSON.parse(Buffer.from(h, "base64url").toString()) as { alg?: string };
+      const payload = JSON.parse(Buffer.from(p, "base64url").toString()) as { sub?: string; role?: string };
+      const unsigned = String(header.alg).toLowerCase() === "none" && !sig;
+      const good = sig === createHmac("sha256", SECRET).update(`${h}.${p}`).digest("base64url");
+      if (!(good || (unsigned && !strict)) || !payload.sub) return null;
+      // A signed token carries no role: the role is the account's, read at each request.
+      return { sub: payload.sub, role: payload.role ?? roles[payload.sub] ?? "customer" };
+    } catch { return null; }
+  };
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    seen.push(`${req.method} ${u.pathname}`);
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString() || "{}") as Record<string, unknown>; } catch { /* not JSON */ }
+      const json = (code: number, o: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
+      const strict = u.pathname.startsWith("/strict/");
+      const me = who(req.headers.authorization, strict);
+      const path = u.pathname.replace(/^\/strict/, "");
+      if (path === "/whoami") return me ? json(200, { sub: me.sub }) : json(401, { error: "no" });
+      if (path === "/staff/greet") {
+        if (!me) return json(401, { error: "no" });
+        if (me.role !== "staff") return json(403, { error: "staff only" });
+        res.writeHead(200, { "content-type": "text/html" });
+        return res.end(`<h1>Hello ${u.searchParams.get("name") ?? ""}</h1>`);
+      }
+      if (path === "/me" && req.method === "PUT") {
+        if (!me) return json(401, { error: "no" });
+        if (typeof body.role === "string") roles[me.sub] = body.role;
+        return json(200, { sub: me.sub, role: roles[me.sub] });
+      }
+      if (path === "/locked-me" && req.method === "PUT") return json(403, { error: "roles are set by an administrator" });
+      if (path === "/profile" || path === "/guarded-profile") {
+        if (!me) return json(401, { error: "no" });
+        if (req.method === "GET") return json(200, { username: me.sub, phone: phones[me.sub] });
+        const target = String(body.username ?? "");
+        if (!(target in phones)) return json(404, { error: "no such account" });
+        if (path === "/guarded-profile" && target !== me.sub) return json(403, { error: "not yours" });
+        if (typeof body.phone === "string") phones[target] = body.phone;
+        return json(200, { username: target, phone: phones[target] });
+      }
+      return json(404, { error: "not found" });
+    });
+  });
+  return { srv, roles, phones, seen };
+}
+
+async function withApp(fn: (env: ValidatorEnv, a: ReturnType<typeof app>) => Promise<void>, active = true) {
+  const a = app();
+  await new Promise<void>((r) => a.srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(a.srv.address() as AddressInfo).port}`;
+  try {
+    await fn({
+      scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: active, stagingUrl: base }), projectDir: process.cwd(), stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: { a: { token: sign({ sub: "ana", exp: far }), marker: "ana" }, b: { token: sign({ sub: "ben", exp: far }), marker: "ben" } } } },
+    }, a);
+  } finally { a.srv.close(); }
+}
+const claim = (cls: string, detail: Record<string, unknown>): Claim => ({ id: "c1", class: cls, source: "llm", detail });
+const greet = { url: "/staff/greet?name=x", param: "name", as: "a" };
+
+test("foothold: an injection behind a role is unproven alone, proven through a forged token, and the account's token is left as it was", async () => {
+  await withApp(async (env) => {
+    const alone = await validateClaim(claim("explore.injection", greet), env);
+    assert.equal(alone.state, "unproven");
+    const v = await validateClaim(claim("explore.injection", { ...greet, via: { as: "a", forge: { url: "/whoami", override: { role: "staff" } } } }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /reached with a token forged from account A's \(alg:none, role rewritten\)/);
+    assert.match(v.evidence?.control ?? "", /foothold:/);
+    const after = await validateClaim(claim("explore.injection", greet), env);
+    assert.equal(after.state, "unproven");
+  });
+});
+
+test("foothold: where forged tokens are refused, nothing is proven and the reason says the foothold was not taken", async () => {
+  await withApp(async (env) => {
+    const v = await validateClaim(claim("explore.injection", { url: "/strict/staff/greet?name=x", param: "name", as: "a", via: { as: "a", forge: { url: "/strict/whoami", override: { role: "staff" } } } }), env);
+    assert.equal(v.state, "unproven");
+    assert.match(v.reason, /foothold not taken: no forged token was accepted/);
+  });
+});
+
+test("foothold: the account's own write opens the door, the proof runs, and the undo is sent whatever the verdict", async () => {
+  await withApp(async (env, a) => {
+    const via = { as: "a", write: { method: "PUT", url: "/me", headers: { "content-type": "application/json" }, body: '{"role":"staff"}' }, undo: { method: "PUT", url: "/me", headers: { "content-type": "application/json" }, body: '{"role":"customer"}' } };
+    const v = await validateClaim(claim("explore.injection", { ...greet, via }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /after account A's own PUT \/me, undone afterwards/);
+    assert.equal(a.roles.ana, "customer");
+    // A parameter that is not injectable stays unproven behind the same foothold, and the role is still put back.
+    const none = await validateClaim(claim("explore.injection", { url: "/whoami?name=x", param: "name", as: "a", via }), env);
+    assert.equal(none.state, "unproven");
+    assert.equal(a.roles.ana, "customer");
+  });
+});
+
+test("foothold: a refused write, a missing undo, passive mode and an access-control class take no foothold", async () => {
+  await withApp(async (env, a) => {
+    const write = { method: "PUT", url: "/locked-me", body: '{"role":"staff"}' }, undo = { method: "PUT", url: "/me", body: '{"role":"customer"}' };
+    const refused = await validateClaim(claim("explore.injection", { ...greet, via: { as: "a", write, undo } }), env);
+    assert.match(refused.reason, /foothold not taken: the account's own PUT \/locked-me answered HTTP 403/);
+    assert.equal(a.seen.filter((s) => s === "PUT /me").length, 0, "no undo after a write that did not happen");
+    const noUndo = await validateClaim(claim("explore.injection", { ...greet, via: { as: "a", write } }), env);
+    assert.match(noUndo.reason, /need detail\.via\.write and detail\.via\.undo/);
+    const offOrigin = await validateClaim(claim("explore.injection", { ...greet, via: { as: "a", write: { ...write, url: "http://127.0.0.1:1/me" }, undo } }), env);
+    assert.match(offOrigin.reason, /only to the declared stagingUrl's origin/);
+    const wrongClass = await validateClaim(claim("explore.cross-actor", { url: "/profile", attacker: "a", via: { as: "a", forge: { url: "/whoami" } } }), env);
+    assert.match(wrongClass.reason, /detail\.via is only for injection, ssrf, lfi, stored-xss/);
+  });
+  await withApp(async (env, a) => {
+    const v = await validateClaim(claim("explore.injection", { ...greet, via: { as: "a", write: { method: "PUT", url: "/me", body: '{"role":"staff"}' }, undo: { method: "PUT", url: "/me", body: '{"role":"customer"}' } } }), env);
+    assert.match(v.reason, /needs allowActiveTesting/);
+    assert.equal(a.roles.ana, "customer");
+  }, false);
+});
+
+test("footholdRequests: the URLs, the write and the requests a foothold adds; a malformed one is refused before anything is sent", () => {
+  assert.deepEqual(footholdRequests({}, "http://t"), { urls: [], write: null, cost: 0 });
+  assert.deepEqual(footholdRequests({ via: { as: "a", forge: { url: "/whoami" } } }, "http://t"), { urls: ["http://t/whoami"], write: null, cost: 56 });
+  assert.deepEqual(footholdRequests({ via: { as: "a", write: { method: "put", url: "/me" }, undo: { url: "/me" } } }, "http://t"), { urls: ["http://t/me", "http://t/me"], write: "PUT", cost: 4 });
+  assert.equal(footholdRequests({ via: { as: "a", write: { method: "GET", url: "/me" }, undo: { url: "/me" } } }, "http://t"), null);
+  assert.equal(footholdRequests({ via: "forge" }, "http://t"), null);
+  assert.equal(footholdRequests({ via: { as: "a" } }, "http://t"), null);
+});
+
+test("cross-actor-write on an existing object: A changing B's profile is proven and put back; an owner-checked route is not", async () => {
+  await withApp(async (env, a) => {
+    const d = { readUrl: "/profile", objectUrl: "/profile", method: "PUT", body: { username: "ben" }, field: "phone", owner: "b", attacker: "a" };
+    const v = await validateClaim(claim("explore.cross-actor-write", d), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /Account A changes B's existing object/);
+    assert.match(v.reason, /the owner put "phone" back/);
+    assert.equal(a.phones.ben, "phone-of-ben");
+    assert.equal(a.phones.ana, "phone-of-ana");
+    const guarded = await validateClaim(claim("explore.cross-actor-write", { ...d, readUrl: "/guarded-profile", objectUrl: "/guarded-profile" }), env);
+    assert.equal(guarded.state, "unproven");
+    assert.equal(a.phones.ben, "phone-of-ben");
+  });
+});
+
+test("cross-actor-write on an existing object: a field the owner cannot read, a DELETE and passive mode prove nothing and write nothing", async () => {
+  await withApp(async (env, a) => {
+    const d = { readUrl: "/profile", objectUrl: "/profile", method: "PUT", body: { username: "ben" }, field: "phone", owner: "b", attacker: "a" };
+    assert.match((await validateClaim(claim("explore.cross-actor-write", { ...d, field: "address" }), env)).reason, /"address" is not in the owner's read/);
+    assert.match((await validateClaim(claim("explore.cross-actor-write", { ...d, method: "DELETE" }), env)).reason, /never deleted/);
+    assert.equal(a.seen.filter((s) => s === "PUT /profile").length, 0);
+  });
+  await withApp(async (env, a) => {
+    const v = await validateClaim(claim("explore.cross-actor-write", { readUrl: "/profile", objectUrl: "/profile", body: { username: "ben" }, field: "phone" }), env);
+    assert.match(v.reason, /needs allowActiveTesting/);
+    assert.equal(a.seen.length, 0);
+  }, false);
+});

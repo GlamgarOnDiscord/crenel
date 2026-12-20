@@ -1479,6 +1479,56 @@ const exploreTakeoverValidator: Validator = {
 // and read by B after each write; crossWriteOracle decides (xwrite.ts). Everything
 // stays on the staging origin; active mode. A changed object that remains is
 // deleted by B afterwards (best effort, said in the result). See xwrite.test.ts.
+// The same proof on an object that already exists and that no request creates: a
+// profile, the settings of an account, a singleton. The owner reads it (readUrl),
+// the attacker sends the write that names it (objectUrl and body), the owner reads
+// again. The value written is the validator's own unless the model gave one that
+// the object does not already hold, and the owner puts the old value back.
+async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string): Promise<ClaimVerdict> {
+  const d = claim.detail as { readUrl?: unknown; objectUrl?: unknown; method?: unknown; body?: unknown; bodyType?: unknown; field?: unknown; value?: unknown; owner?: unknown; attacker?: unknown };
+  const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: name, reason, evidence });
+  if (typeof d.readUrl !== "string" || typeof d.objectUrl !== "string") return no("need detail.readUrl (the owner's read of its object) and detail.objectUrl (where the write goes)");
+  if (typeof d.field !== "string" || !d.field) return no("need detail.field: the field of the owner's object the write sets");
+  const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
+  if (method !== "PUT" && method !== "PATCH" && method !== "POST") return no(`method ${method}: PUT, PATCH or POST (an object that already exists is never deleted)`);
+  const owner = parseActor(d.owner) ?? "b", attacker = parseActor(d.attacker) ?? "a";
+  if (owner === "anon" || attacker === "anon" || owner === attacker) return no("owner and attacker must be two configured accounts");
+  const ownerTok = actorToken(env.options, owner), attTok = actorToken(env.options, attacker);
+  if (!ownerTok || !attTok) return no(`tokens for accounts ${owner.toUpperCase()} and ${attacker.toUpperCase()} are needed`);
+  const same = sameIdentity(attTok, ownerTok);
+  if (same) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} ${same}: not two tenants`);
+  const readUrl = resolveExploreUrl(d.readUrl, env.stagingUrl), objUrl = resolveExploreUrl(d.objectUrl, env.stagingUrl);
+  if (!readUrl || !objUrl || !env.stagingUrl || new URL(objUrl).origin !== new URL(env.stagingUrl).origin || new URL(readUrl).origin !== new URL(objUrl).origin) return no("the read and the write go only to the declared stagingUrl's origin");
+  const bodyType: "json" | "form" = d.bodyType === "form" ? "form" : "json";
+  const base = d.body && typeof d.body === "object" && !Array.isArray(d.body) ? (d.body as Record<string, unknown>) : {};
+  const field = d.field;
+  const read = async () => { const r = await sendAs({ url: readUrl, method: "GET" }, owner, env, readUrl); return { status: r.status, body: r.body }; };
+  const write = async (who: Actor, v: unknown) => { const { body, contentType } = buildBody(base, { [field]: v }, bodyType); const r = await sendAs({ url: objUrl, method, headers: { "content-type": contentType }, body }, who, env, objUrl); return { status: r.status, body: r.body }; };
+  try {
+    const before = await read();
+    const v0 = ok2xx(before.status) ? fieldRaw(before.body, field) : undefined;
+    if (v0 === undefined || v0 === null) return no(`"${field}" is not in the owner's read of ${pathOnly(readUrl)} (HTTP ${before.status}): cannot see a change`);
+    // The validator's own value, unless the model gave one the object does not hold yet (a field with a format).
+    const given = d.value !== undefined && d.value !== v0 && !(typeof d.value === "string" && before.body.includes(d.value));
+    if (typeof v0 !== "string" && !given) return no(`"${field}" is not text: give detail.value, a value that differs from the current one`);
+    const value = given ? d.value : nonce("w");
+    await write("anon", value);
+    const afterAnon = await read();
+    const att = await write(attacker, value);
+    const after = await read();
+    const v = crossWriteOracle({ method: "PUT", field, value, before, afterAnon, attacker: att, after });
+    let left = "";
+    if (fieldRaw(after.body, field) !== v0) {
+      try { await write(owner, v0); left = fieldRaw((await read()).body, field) === v0 ? `; the owner put "${field}" back` : `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; } catch { left = `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; }
+    }
+    const sent = buildBody(base, { [field]: value }, bodyType).body;
+    const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}\n${sent.slice(0, 300)}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `${owner.toUpperCase()} read ${pathOnly(readUrl)} before: HTTP ${before.status}; after the same write with no credentials: HTTP ${afterAnon.status}; after the attacker's: HTTP ${after.status}` };
+    if (v.verdict === "written") return { claimId: claim.id, state: "proven", validator: name, reason: `Account ${attacker.toUpperCase()} changes ${owner.toUpperCase()}'s existing object (${owner.toUpperCase()} reads it at ${pathOnly(readUrl)}) through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "high" };
+    if (v.verdict === "anon-written") return { claimId: claim.id, state: "proven", validator: name, reason: `No credentials at all change ${owner.toUpperCase()}'s existing object through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "critical" };
+    return no(v.reason + left, evidence);
+  } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+}
+
 const exploreCrossWriteValidator: Validator = {
   class: "explore.cross-actor-write",
   name: "cross-account write (owner creates, attacker deletes or changes, owner re-reads)",
@@ -1486,6 +1536,7 @@ const exploreCrossWriteValidator: Validator = {
     const d = claim.detail as { createUrl?: unknown; createBody?: unknown; objectUrl?: unknown; method?: unknown; body?: unknown; field?: unknown; value?: unknown; owner?: unknown; attacker?: unknown };
     const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
     if (!env.scope.allowActiveTesting) return no("a cross-account write changes data: needs allowActiveTesting");
+    if (d.createUrl === undefined && typeof (d as { readUrl?: unknown }).readUrl === "string") return existingObjectWrite(claim, env, this.name);
     if (typeof d.createUrl !== "string" || typeof d.objectUrl !== "string" || !d.objectUrl.includes(":id")) return no('need detail.createUrl (where the owner creates the object) and detail.objectUrl with ":id"');
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "DELETE";
     if (method !== "DELETE" && method !== "PUT" && method !== "PATCH") return no(`method ${method}: DELETE, PUT or PATCH`);
@@ -1901,6 +1952,35 @@ async function fetchJwkPems(base: string, scope: Scope, jwksUrl?: string): Promi
   return [...new Set(pems)];
 }
 
+/** A token forged from `token` that the target accepts at `url` while the same token with a corrupted signature is refused; otherwise what was met on the way. */
+async function acceptedForgery(token: string, url: string, scope: Scope, override?: Record<string, unknown>, jwksUrl?: string): Promise<{ how: string; token: string; reason: string } | { leads: string[]; none?: boolean }> {
+  const base = new URL(url).origin;
+  const hdr = headerOf(token);
+  const candidates: { how: string; token: string }[] = [];
+  for (const t of forgeNoneVariants(token, override)) candidates.push({ how: "alg:none", token: t });
+  if (isRsaAlg(hdr?.alg)) {
+    const pems = await fetchJwkPems(base, scope, jwksUrl);
+    for (const pem of pems.slice(0, 8)) { const t = forgeHs256(token, pem, override); if (t) candidates.push({ how: "RS->HS algorithm confusion", token: t }); }
+  }
+  if (isHmacAlg(hdr?.alg) || !hdr?.alg) {
+    for (const s of WEAK_SECRETS) { const t = forgeHs256(token, s, override); if (t) candidates.push({ how: `weak secret "${s}"`, token: t }); }
+  }
+  if (!candidates.length) return { leads: [], none: true };
+  const read = async (tok: string) => { const r = await safeFetch(url, scope, { method: "GET", headers: { authorization: `Bearer ${tok}` }, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
+  const leads: string[] = [];
+  for (const c of candidates.slice(0, 28)) {
+    try {
+      const forged = await read(c.token);
+      if (!(forged.status >= 200 && forged.status < 300)) continue;
+      const control = await read(corruptSig(c.token));
+      const r = jwtForgeOracle({ forged, control });
+      if (r.verdict === "proven") return { how: c.how, token: c.token, reason: r.reason };
+      if (r.verdict === "lead") leads.push(`${c.how}: ${r.reason}`);
+    } catch (e) { leads.push(`${c.how}: ${(e as Error).message}`); }
+  }
+  return { leads };
+}
+
 const exploreJwtForgeValidator: Validator = {
   class: "explore.jwt-forge",
   name: "JWT signature bypass (alg:none, algorithm confusion, weak secret)",
@@ -1915,31 +1995,11 @@ const exploreJwtForgeValidator: Validator = {
     const url = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url)) return no("off-scope host");
-    const base = new URL(url).origin;
     const override = d.override && typeof d.override === "object" ? (d.override as Record<string, unknown>) : undefined;
-    const hdr = headerOf(token);
-    const candidates: { how: string; token: string }[] = [];
-    for (const t of forgeNoneVariants(token, override)) candidates.push({ how: "alg:none", token: t });
-    if (isRsaAlg(hdr?.alg)) {
-      const pems = await fetchJwkPems(base, env.scope, typeof d.jwksUrl === "string" ? d.jwksUrl : undefined);
-      for (const pem of pems.slice(0, 8)) { const t = forgeHs256(token, pem, override); if (t) candidates.push({ how: "RS->HS algorithm confusion", token: t }); }
-    }
-    if (isHmacAlg(hdr?.alg) || !hdr?.alg) {
-      for (const s of WEAK_SECRETS) { const t = forgeHs256(token, s, override); if (t) candidates.push({ how: `weak secret "${s}"`, token: t }); }
-    }
-    if (!candidates.length) return no("no forgery candidate (need an RSA token for confusion, an HS token for weak-secret, or any for alg:none)");
-    const read = async (tok: string) => { const r = await safeFetch(url, env.scope, { method: "GET", headers: { authorization: `Bearer ${tok}` }, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
-    const leads: string[] = [];
-    for (const c of candidates.slice(0, 28)) {
-      try {
-        const forged = await read(c.token);
-        if (!(forged.status >= 200 && forged.status < 300)) continue;
-        const control = await read(corruptSig(c.token));
-        const r = jwtForgeOracle({ forged, control });
-        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT forgery (${c.how}) at ${pathOnly(url)}: ${r.reason}`, evidence: { request: `GET ${pathOnly(url)} with a ${c.how} token`, response: r.reason }, ceiling: "critical" };
-        if (r.verdict === "lead") leads.push(`${c.how}: ${r.reason}`);
-      } catch (e) { leads.push(`${c.how}: ${(e as Error).message}`); }
-    }
+    const got = await acceptedForgery(token, url, env.scope, override, typeof d.jwksUrl === "string" ? d.jwksUrl : undefined);
+    if ("token" in got) return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT forgery (${got.how}) at ${pathOnly(url)}: ${got.reason}`, evidence: { request: `GET ${pathOnly(url)} with a ${got.how} token`, response: got.reason }, ceiling: "critical" };
+    if (got.none) return no("no forgery candidate (need an RSA token for confusion, an HS token for weak-secret, or any for alg:none)");
+    const leads = got.leads;
     return no(leads.length ? `not proven; leads: ${leads.slice(0, 2).join("; ")}` : "no forged token was accepted");
   },
 };
@@ -2080,12 +2140,79 @@ export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreC
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 
 /** Route a claim to its validator. No validator: unproven, labelled. A validator that throws: unproven. */
+/* ---------------- a proof that starts from a foothold ---------------- */
+// Some flaws sit behind a door another flaw opens: an injection in a function
+// only staff reach, on a target where an account can make itself staff or where
+// tokens can be forged. detail.via names that foothold and the validator takes it
+// ITSELF before the ordinary proof, which then decides alone, with its own
+// controls:
+//   via: {as, forge: {url, override?, jwksUrl?}}  the account's token is replaced,
+//        for this proof only, by one forged from it that the target accepts at
+//        `url` while its corrupted copy is refused (the jwt-forge proof, redone).
+//   via: {as, write: {url, method, body?, headers?}, undo: {...}}  the account's
+//        own write first (active mode, the declared origin only), its session
+//        renewed, and the `undo` request afterwards whatever the verdict.
+// Only for the classes below: a foothold in front of an access-control proof would
+// prove the foothold twice, not a second flaw.
+export const FOOTHOLD_CLASSES = ["explore.injection", "explore.ssrf", "explore.lfi", "explore.stored-xss"] as const;
+
+async function throughFoothold(claim: Claim, env: ValidatorEnv, v: Validator, raw: unknown): Promise<ClaimVerdict> {
+  const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: v.name, reason: `foothold not taken: ${reason}` });
+  if (!(FOOTHOLD_CLASSES as readonly string[]).includes(claim.class)) return no(`detail.via is only for ${FOOTHOLD_CLASSES.map((c) => c.replace("explore.", "")).join(", ")}`);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return no("detail.via must be an object");
+  const via = raw as { as?: unknown; forge?: unknown; write?: unknown; undo?: unknown };
+  const actor = parseActor(via.as);
+  if (!actor || actor === "anon") return no("detail.via.as names the configured account that takes it");
+  const { via: _via, ...detail } = claim.detail as Record<string, unknown>;
+  const inner: Claim = { ...claim, detail };
+  const tag = (verdict: ClaimVerdict, how: string): ClaimVerdict => ({ ...verdict, reason: `${verdict.reason} (reached ${how})`, evidence: verdict.evidence ? { ...verdict.evidence, control: `${verdict.evidence.control ? `${verdict.evidence.control}; ` : ""}foothold: ${how}` } : verdict.evidence });
+  const matrix = (env.options["authz-matrix"] ?? {}) as AuthzOptions;
+  if (via.forge && typeof via.forge === "object") {
+    const f = via.forge as { url?: unknown; override?: unknown; jwksUrl?: unknown };
+    const token = actorToken(env.options, actor);
+    if (!token) return no(`no token for account ${actor.toUpperCase()} to forge from`);
+    const url = typeof f.url === "string" ? resolveExploreUrl(f.url, env.stagingUrl) : null;
+    if (!url || !env.scope.isHostAllowed(url)) return no("detail.via.forge.url must be a URL on a declared host where the forged token is checked");
+    const override = f.override && typeof f.override === "object" && !Array.isArray(f.override) ? (f.override as Record<string, unknown>) : undefined;
+    const got = await acceptedForgery(token, url, env.scope, override, typeof f.jwksUrl === "string" ? f.jwksUrl : undefined);
+    if (!("token" in got)) return no(`no forged token was accepted at ${pathOnly(url)}`);
+    // The forged token stands in for the account's, for this proof only; no login flow may replace it.
+    const accounts = { ...(matrix.accounts ?? {}), [actor]: { ...(matrix.accounts?.[actor] ?? {}), token: got.token, login: undefined } };
+    const options = { ...env.options, "authz-matrix": { ...matrix, accounts } };
+    return tag(await v.validate(inner, { ...env, options }), `with a token forged from account ${actor.toUpperCase()}'s (${got.how}${override ? `, ${Object.keys(override).join(", ")} rewritten` : ""}), accepted at ${pathOnly(url)} while its corrupted copy is refused`);
+  }
+  if (via.write !== undefined) {
+    if (!env.scope.allowActiveTesting) return no("the account's own write changes state: needs allowActiveTesting");
+    const w = parseRequest(via.write), u = parseRequest(via.undo);
+    if (!w || !u) return no("need detail.via.write and detail.via.undo: the account's own write and the request that puts things back");
+    const wUrl = resolveExploreUrl(w.url, env.stagingUrl), uUrl = resolveExploreUrl(u.url, env.stagingUrl);
+    const origin = env.stagingUrl ? new URL(env.stagingUrl).origin : "";
+    if (!wUrl || !uUrl || !origin || new URL(wUrl).origin !== origin || new URL(uUrl).origin !== origin) return no("the write and its undo go only to the declared stagingUrl's origin");
+    const spec = (matrix.accounts?.[actor] as { login?: LoginSpec } | undefined)?.login;
+    const first = await sendAs(w, actor, env, wUrl);
+    if (!ok2xx(first.status)) return no(`the account's own ${(w.method ?? "GET").toUpperCase()} ${pathOnly(wUrl)} answered HTTP ${first.status}`);
+    let verdict: ClaimVerdict, undone = "";
+    try {
+      // A session can carry what the write changed (a role in a token): log in again for the proof.
+      forgetSession(spec);
+      verdict = await v.validate(inner, env);
+    } finally {
+      try { const r = await sendAs(u, actor, env, uUrl); undone = ok2xx(r.status) ? "undone afterwards" : `WARNING: its undo answered HTTP ${r.status}`; } catch { undone = "WARNING: its undo could not be sent"; }
+      forgetSession(spec);
+    }
+    return tag(verdict, `after account ${actor.toUpperCase()}'s own ${(w.method ?? "GET").toUpperCase()} ${pathOnly(wUrl)}, ${undone}`);
+  }
+  return no("detail.via needs forge or write");
+}
+
 export async function validateClaim(claim: Claim, env: ValidatorEnv, validators = VALIDATORS): Promise<ClaimVerdict> {
   const v = validators.find((x) => x.class === claim.class);
   if (!v) return { claimId: claim.id, state: "unproven", validator: null, reason: `no validator for class ${claim.class}` };
   try {
     // The generic validators check an account's token before their first request: a declared login flow is run first.
     if (claim.class.startsWith("explore.")) await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl);
+    const via = (claim.detail as { via?: unknown }).via;
+    if (via !== undefined && claim.class.startsWith("explore.")) return await throughFoothold(claim, env, v, via);
     return await v.validate(claim, env);
   } catch (err) {
     return { claimId: claim.id, state: "unproven", validator: v.name, reason: `replay failed: ${(err as Error).message}` };

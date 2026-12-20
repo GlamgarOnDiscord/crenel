@@ -37,6 +37,20 @@ export function cspRestrictsFraming(csp: string): boolean {
   return true;
 }
 
+// Headers whose only purpose is to name the software, and headers that may name
+// it with a version. "Server: nginx" alone says little and is everywhere: only a
+// version number in it counts.
+const TECH_ALWAYS = ["x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator"] as const;
+const TECH_WITH_VERSION = ["server", "via", "x-runtime-version", "x-version"] as const;
+
+/** Pure: the headers of a response that disclose the software behind it, as "name: value". */
+export function techDisclosure(headers: Headers): string[] {
+  const out: string[] = [];
+  for (const h of TECH_ALWAYS) { const v = headers.get(h); if (v) out.push(`${h}: ${v.slice(0, 80)}`); }
+  for (const h of TECH_WITH_VERSION) { const v = headers.get(h); if (v && /[a-z][\w.-]*[/ ]v?\d+\.\d+/i.test(v)) out.push(`${h}: ${v.slice(0, 80)}`); }
+  return out;
+}
+
 /** Pure: given a response's headers, return the security findings. */
 export function analyzeHeaders(headers: Headers, url: string): Finding[] {
   const out: Finding[] = [];
@@ -78,6 +92,21 @@ export function analyzeHeaders(headers: Headers, url: string): Finding[] {
       description: `The response sets Access-Control-Allow-Credentials: true with Access-Control-Allow-Origin: ${acao}. Another origin can read authenticated responses.`,
       remediation: "Allow credentials only for an allowlist of exact origins, never * or null, and refuse unknown origins.",
       proof: { method: "live CORS headers", replay: `curl -sI ${url} | grep -i access-control-allow-` },
+    });
+  }
+
+  const tech = techDisclosure(headers);
+  if (tech.length) {
+    out.push({
+      id: `headers:tech:${url}`,
+      check: "headers",
+      title: `Response headers name the software behind the site (${tech.map((t) => t.split(":")[0]).join(", ")})`,
+      severity: "low",
+      state: "proven", // read on the live response
+      location: `${url} (headers)`,
+      description: `The response from ${url} carries ${tech.join("; ")}. A product and its version tell an attacker which known flaws to try first.`,
+      remediation: "Remove these headers at the server or the proxy, or strip the version from them.",
+      proof: { method: "header read on the live response", replay: `curl -sI ${url} | grep -iE '^(${tech.map((t) => t.split(":")[0]).join("|")}):'` },
     });
   }
 
