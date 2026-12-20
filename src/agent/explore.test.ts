@@ -36,6 +36,7 @@ function app() {
       if (who !== "t_b") return json(404, { error: "no note" });
       return json(200, { id: "n1", owner: "acct_b_marker", body: "B's note" });
     }
+    if (u.pathname === "/openapi.json") return json(200, { openapi: "3.1.0", paths: { "/rpc/billing.getPlan": { get: {} }, "/rpc/notes.get": { get: { parameters: [{ name: "id", in: "query" }] } }, "/rpc/notes.purge": { delete: {} } } });
     if (u.pathname === "/hello") return json(200, { msg: INJECTION });
     // An identity endpoint: each account's own id, which its objects carry as owner.
     if (u.pathname === "/api/me") return who ? json(200, { user: { id: who === "t_a" ? "acct_a_marker" : "acct_b_marker", plan: "pro" } }) : json(401, { error: "auth" });
@@ -360,5 +361,30 @@ test("explore: one failed request to a live target stops nothing", async () => {
     assert.ok(!/^\d{3}\b/.test(String(events(t.run, "explore.tool")[0]!.result)), "the first request got no HTTP answer");
     assert.equal(events(t.run, "explore.stop").length, 0);
     assert.equal(t.hits.filter((h) => String(h).includes("billing.getPlan")).length, 1);
+  } finally { t.close(); }
+});
+
+test("explore: an API description is shown as its operations, and \"done\" with operations never sent is answered twice at most", async () => {
+  const t = await setup({ script: [turn([{ tool: "http.request", args: { url: "/openapi.json" } }], true), turn([{ tool: "http.request", args: { url: "/rpc/notes.get?id=n1", as: "a" } }], true), turn([], true), turn([], true)] });
+  try {
+    await t.run.start();
+    assert.equal(t.llm.prompts.length, 3, "two reminders, then the model's word is taken");
+    assert.match(t.llm.prompts[1]!, /description d'API, 3 opération\(s\)/);
+    assert.match(t.llm.prompts[1]!, /GET \/rpc\/notes\.get params: id\?/);
+    assert.match(t.llm.prompts[1]!, /relance après "done"/);
+    // In assist nothing but a read is asked for, and what was sent is no longer listed.
+    const second = t.llm.prompts[2]!.slice(t.llm.prompts[2]!.lastIndexOf("relance après"));
+    assert.match(second, /GET \/rpc\/billing\.getPlan/);
+    assert.doesNotMatch(second, /notes\.get|notes\.purge/);
+    assert.deepEqual(events(t.run, "explore.resumed").map((e) => e.untested), [2, 1]);
+  } finally { t.close(); }
+});
+
+test("explore: \"done\" ends the exploration when nothing documented is left and no claim was turned down", async () => {
+  const t = await setup({ script: [turn([{ tool: "http.request", args: { url: "/rpc/billing.getPlan" } }], true), turn([], true)] });
+  try {
+    await t.run.start();
+    assert.equal(t.llm.prompts.length, 1);
+    assert.equal(events(t.run, "explore.resumed").length, 0);
   } finally { t.close(); }
 });

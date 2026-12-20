@@ -33,6 +33,13 @@ export function fieldValue(body: string, field: string): string | undefined {
 export function fieldRaw(body: string, field: string): string | number | boolean | null | undefined {
   let root: unknown;
   try { root = JSON.parse(body); } catch { return undefined; }
+  // A dotted name ("user.admin") is a path from the root; an answer that wraps or unwraps differently is searched for its last part.
+  if (field.includes(".")) {
+    let at: unknown = root;
+    for (const part of field.split(".")) at = at && typeof at === "object" && !Array.isArray(at) ? (at as Record<string, unknown>)[part] : undefined;
+    if (at === null || typeof at === "string" || typeof at === "number" || typeof at === "boolean") return at;
+    field = field.slice(field.lastIndexOf(".") + 1);
+  }
   const seen = new Set<unknown>();
   const walk = (node: unknown): string | number | boolean | null | undefined => {
     if (node === null || typeof node !== "object") return undefined;
@@ -84,8 +91,36 @@ export function massAssignOracle(input: {
 }
 
 /** Build a JSON or form body merging `base` with an optional extra field. Pure. */
+/** Set a value in a JSON object by name; a dotted name ("user.admin") nests, keeping what is already there. */
+export function setPath(obj: Record<string, unknown>, name: string, value: unknown): Record<string, unknown> {
+  const parts = name.split(".").filter(Boolean);
+  // A name that would reach the prototype chain is a plain key, never a path.
+  if (parts.length < 2 || parts.some((x) => x === "__proto__" || x === "constructor" || x === "prototype")) { Object.defineProperty(obj, name, { value, enumerable: true, writable: true, configurable: true }); return obj; }
+  let at = obj;
+  for (const part of parts.slice(0, -1)) { const next = at[part]; at = (next && typeof next === "object" && !Array.isArray(next) ? next : (at[part] = {})) as Record<string, unknown>; }
+  at[parts[parts.length - 1]!] = value;
+  return obj;
+}
+
+/** A base body that already sets the field would write it in the control too: take it out, and say where it was (its dotted path). Pure. */
+export function withoutField(base: Record<string, unknown>, field: string): { base: Record<string, unknown>; path?: string } {
+  const leaf = field.slice(field.lastIndexOf(".") + 1);
+  const copy = structuredClone(base);
+  let found: string | undefined;
+  const walk = (node: Record<string, unknown>, at: string, depth: number) => {
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (k === leaf) { delete node[k]; found ??= at ? `${at}.${k}` : k; }
+      else if (v && typeof v === "object" && !Array.isArray(v) && depth < 4) walk(v as Record<string, unknown>, at ? `${at}.${k}` : k, depth + 1);
+    }
+  };
+  walk(copy, "", 0);
+  return { base: copy, path: found };
+}
+
 export function buildBody(base: Record<string, unknown>, extra: Record<string, unknown> | null, as: "json" | "form"): { body: string; contentType: string } {
-  const merged = extra ? { ...base, ...extra } : { ...base };
+  // In JSON a dotted field name nests (APIs that wrap their bodies: {"user": {...}}); a form keeps it as the field's name.
+  const merged = as === "form" ? (extra ? { ...base, ...extra } : { ...base }) : Object.entries(extra ?? {}).reduce((o, [k, v]) => setPath(o, k, v), structuredClone(base));
   if (as === "form") {
     const p = new URLSearchParams();
     for (const [k, v] of Object.entries(merged)) p.set(k, typeof v === "string" ? v : JSON.stringify(v));

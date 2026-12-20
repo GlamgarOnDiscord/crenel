@@ -232,6 +232,14 @@ export function readOnlyPost(url: string, body: string | undefined): string | nu
 }
 
 /** Fetch `url`, enforcing the scope allowlist, no private IPs, and safe redirects. */
+/** The same headers with a bearer token presented under the scheme the target expects. Pure. */
+export function withScheme(headers: Record<string, string> | undefined, scheme: string | undefined): Record<string, string> | undefined {
+  if (!headers || !scheme) return headers;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) out[k] = k.toLowerCase() === "authorization" && /^Bearer /i.test(v) ? `${scheme} ${v.slice(7)}` : v;
+  return out;
+}
+
 export async function safeFetch(
   url: string,
   scope: Scope,
@@ -240,7 +248,7 @@ export async function safeFetch(
   // A caller may raise the cap for one known-large read (registry metadata), never past 16 MB.
   const cap = Math.min(init.maxBytes ?? MAX_BYTES, 16 * 1024 * 1024);
   let current = url;
-  let carried = init.headers;
+  let carried = withScheme(init.headers, scope.authScheme);
   const method = (init.method ?? "GET").toUpperCase();
   if (READ_METHODS.has(method) && init.body !== undefined) {
     const why = `Refused: ${method} ${url} cannot carry a request body`;

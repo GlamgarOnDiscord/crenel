@@ -19,6 +19,8 @@ export interface ScopeConfig {
   stagingUrl?: string;
   /** Allow targets that resolve to private IPs (an internal staging box). Off by default. */
   allowPrivate?: boolean;
+  /** The word the target expects in front of a token in Authorization, when it is not "Bearer" ("Token", "JWT"). */
+  authScheme?: string;
   /**
    * Kill switch for everything sent under this scope. When it aborts, the
    * scoped client refuses new requests and cancels the one in flight, so
@@ -71,6 +73,8 @@ export class Scope {
   private readonly allowed: Set<string>;
   readonly allowActiveTesting: boolean;
   readonly allowPrivate: boolean;
+  /** Set only when the target does not take "Bearer": every bearer token sent under this scope carries this word instead. */
+  readonly authScheme?: string;
   readonly stagingUrl?: string;
   readonly signal?: AbortSignal;
   readonly onRequest?: (e: NetEvent) => void;
@@ -94,6 +98,7 @@ export class Scope {
     this.allowed = new Set(config.allowedHosts.map((h) => h.toLowerCase().trim()));
     this.allowActiveTesting = config.allowActiveTesting ?? false;
     this.allowPrivate = config.allowPrivate ?? false;
+    if (config.authScheme && config.authScheme.toLowerCase() !== "bearer") this.authScheme = config.authScheme;
     if (config.ratePerSec !== undefined && config.ratePerSec > 0) this.ratePerSec = config.ratePerSec;
     if (config.maxRequests !== undefined && config.maxRequests > 0) this.maxRequests = config.maxRequests;
     if (config.access && Object.keys(config.access).length) {

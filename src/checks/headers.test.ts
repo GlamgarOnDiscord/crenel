@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { analyzeHeaders, headers as headersCheck } from "./headers.js";
+import { analyzeHeaders, headers as headersCheck, techDisclosure } from "./headers.js";
 import { Scope } from "../core/scope.js";
 
 test("flags every missing security header", () => {
@@ -133,4 +133,16 @@ test("a reflected sentinel origin with credentials is high; reflected without cr
   assert.equal(analyzeReflectedCors(h({ "access-control-allow-origin": "https://crenel-cors-check.invalid", "access-control-allow-credentials": "true" }), "https://s/")!.severity, "high");
   assert.equal(analyzeReflectedCors(h({ "access-control-allow-origin": "https://crenel-cors-check.invalid" }), "https://s/")!.severity, "low");
   assert.equal(analyzeReflectedCors(h({ "access-control-allow-origin": "https://app.example.com", "access-control-allow-credentials": "true" }), "https://s/"), null);
+});
+
+test("techDisclosure: a header that names the software, or a version in Server, is disclosed; a bare product name is not", () => {
+  assert.deepEqual(techDisclosure(new Headers({ server: "nginx" })), []);
+  assert.deepEqual(techDisclosure(new Headers({ server: "cloudflare", via: "1.1 vegur" })), []);
+  assert.deepEqual(techDisclosure(new Headers({ server: "Werkzeug/2.2.3 Python/3.11.2" })), ["server: Werkzeug/2.2.3 Python/3.11.2"]);
+  assert.deepEqual(techDisclosure(new Headers({ "x-powered-by": "Express", server: "nginx" })), ["x-powered-by: Express"]);
+  const f = analyzeHeaders(new Headers({ "x-powered-by": "PHP/8.1.2", server: "Apache/2.4.52 (Ubuntu)" }), "https://t.example/").find((x) => x.id.startsWith("headers:tech:"))!;
+  assert.equal(f.severity, "low");
+  assert.equal(f.state, "proven");
+  assert.match(f.title, /x-powered-by, server/);
+  assert.equal(analyzeHeaders(new Headers({ server: "nginx" }), "https://t.example/").some((x) => x.id.startsWith("headers:tech:")), false);
 });

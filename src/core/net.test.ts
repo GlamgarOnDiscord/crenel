@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { installSafeFetchTestTransport, isGraphqlGetWrite, isGraphqlQueryOnly, isPrivateIp, pinnedLookup, readOnlyPost, redirectHeaders, resolveTarget, safeFetch, topLevelKeys } from "./net.js";
 import { Scope } from "./scope.js";
+import { withScheme } from "./net.js";
 
 test("private and loopback addresses are refused", () => {
   for (const ip of ["127.0.0.1", "10.0.0.5", "192.168.1.10", "172.16.4.4", "172.31.255.1", "169.254.1.1", "100.64.0.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1"]) {
@@ -254,4 +255,13 @@ test("a body shorter than its announced Content-Length is kept and flagged short
     assert.equal(r.truncated, false, "truncated means our size cap, which callers rely on");
     await assert.rejects(() => safeFetch(`${base}/empty`, scope));
   } finally { srv.close(); }
+});
+
+test("withScheme: a bearer token is presented under the declared scheme, nothing else changes", () => {
+  assert.deepEqual(withScheme({ Authorization: "Bearer abc.def.ghi", accept: "x" }, "Token"), { Authorization: "Token abc.def.ghi", accept: "x" });
+  assert.deepEqual(withScheme({ authorization: "Basic dXNlcg==" }, "Token"), { authorization: "Basic dXNlcg==" });
+  const same = { authorization: "Bearer t" };
+  assert.equal(withScheme(same, undefined), same);
+  assert.equal(new Scope({ allowedHosts: [], authScheme: "Bearer" }).authScheme, undefined);
+  assert.equal(new Scope({ allowedHosts: [], authScheme: "Token" }).authScheme, "Token");
 });

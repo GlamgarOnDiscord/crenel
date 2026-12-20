@@ -1111,3 +1111,30 @@ test("explore.flag proves a CTF flag retrieved by replay, and refuses an echo of
     assert.equal(none.state, "unproven");
   } finally { srv.close(); }
 });
+
+test("cross-actor-write: an object addressed by a slug is attacked through detail.idField; without it the id leads nowhere", async () => {
+  const posts = new Map<string, string>(); let n = 0;
+  const srv = createServer((req, res) => {
+    const m = /^\/posts\/([a-z0-9-]+)$/.exec(req.url ?? "");
+    const who = req.headers.authorization;
+    let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+      const J = (st: number, b: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+      if (!who) return J(401, {});
+      if (req.url === "/posts" && req.method === "POST") { const slug = `post-${++n}-x`; posts.set(slug, who); return J(201, { post: { id: n + 1000, slug } }); }
+      if (m && req.method === "DELETE") { posts.delete(m[1]!); return J(200, {}); } // no owner check
+      if (m) return posts.has(m[1]!) ? J(200, { post: { slug: m[1] } }) : J(404, {});
+      return J(404, {});
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-slug-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: { a: { token: "ta" }, b: { token: "tb" } } } } };
+    const d = { createUrl: "/posts", createBody: {}, objectUrl: "/posts/:id", method: "DELETE", owner: "b", attacker: "a" };
+    assert.equal((await validateClaim(claim("explore.cross-actor-write", d), env)).state, "unproven");
+    const v = await validateClaim(claim("explore.cross-actor-write", { ...d, idField: "slug" }), env);
+    assert.equal(v.state, "proven", v.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
