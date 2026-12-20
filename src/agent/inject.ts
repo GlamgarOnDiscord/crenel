@@ -43,7 +43,8 @@ export function xssOracle(input: { token: string; body: string; status: number }
   const { token, body } = input;
   if (!body.includes(token)) return { verdict: "denied", kind: "xss", reason: "the marker is not reflected at all" };
   // Raw, HTML-breaking reflection: the tag characters survive unescaped next to the token.
-  const rawForms = [`<svg/onload=1>${token}`, `<svg/onload=1>`, `"><svg`, `<script>${token}`];
+  // Only what the payload itself carries: a page's own inline SVG (`"><svg viewBox…`) is not our markup.
+  const rawForms = [`<svg/onload=1>${token}`, `<svg/onload=1>`, `<script>${token}`];
   if (rawForms.some((f) => body.includes(f))) {
     return { verdict: "proven", kind: "xss", reason: "the injected markup is reflected unescaped (HTML context)" };
   }

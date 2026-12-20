@@ -1,7 +1,12 @@
 import { test } from "node:test";
+import { xssOracle } from "./inject.js";
+import { privilegeField } from "./massassign.js";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { Scope } from "../core/scope.js";
 import { injectParam, templateText, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
@@ -216,4 +221,38 @@ test("claimWriteMethod: a write on an object that exists is gated with its own m
   assert.equal(claimWriteMethod("cross-actor-write", { readUrl: "/profile", objectUrl: "/profile", method: "patch" }), "PATCH");
   assert.equal(claimWriteMethod("cross-actor-write", { readUrl: "/profile", objectUrl: "/profile" }), "PUT");
   assert.equal(claimWriteMethod("cross-actor-write", { createUrl: "/notes", objectUrl: "/notes/:id" }), "POST");
+});
+
+test("lfi in a path segment: encoded traversal is proven with a control; a server that serves nothing outside is not", async () => {
+  const mk = (vulnerable: boolean) => createServer((req, res) => {
+    const m = /^\/public\/plugins\/x\/(.*)$/.exec(req.url ?? "");
+    if (!m) { res.writeHead(404); return res.end("no"); }
+    const name = decodeURIComponent(m[1]!);
+    if (vulnerable && /(\.\.\/){3,}etc\/passwd$/.test(name)) { res.writeHead(200, { "content-type": "text/plain" }); return res.end("root:x:0:0:root:/root:/bin/ash\nbin:x:1:1:bin:/bin:/sbin/nologin\n"); }
+    res.writeHead(404); res.end("Plugin file not found");
+  });
+  for (const vulnerable of [true, false]) {
+    const srv = mk(vulnerable);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-lfip-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+      const v = await validateClaim({ id: "c1", class: "explore.lfi", detail: { url: "/public/plugins/x/__INJECT__", where: "path", as: "anon" } } as never, env);
+      assert.equal(v.state, vulnerable ? "proven" : "unproven", v.reason);
+      if (vulnerable) assert.match(v.reason, /without credentials/);
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("xssOracle: a page's own inline SVG next to an escaped reflection is not our markup", () => {
+  const t = "crabc123";
+  const page = `<button aria-label="Menu"><svg viewBox="0 0 16 16"></svg></button><input value="&lt;svg/onload=1&gt;${t}">`;
+  assert.notEqual(xssOracle({ token: t, body: page, status: 200 }).verdict, "proven");
+  assert.equal(xssOracle({ token: t, body: `<p>results for <svg/onload=1>${t}</p>`, status: 200 }).verdict, "proven");
+});
+
+test("privilegeField: a right, a role, an owner or a balance, not an ordinary field", () => {
+  for (const f of ["admin", "isAdmin", "is_admin", "user.admin", "role", "roles", "permissions", "verified", "email_verified", "credits", "balance", "plan", "owner", "owner_id", "userId", "tenant_id"]) assert.equal(privilegeField(f), true, f);
+  for (const f of ["amount", "title", "description", "name", "bio", "quantity", "color"]) assert.equal(privilegeField(f), false, f);
 });
