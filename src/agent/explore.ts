@@ -19,6 +19,7 @@
 // Modes: off (nothing), assist (read tools, small budget), full (adds the
 // toolbox with free arguments and writes under the gate, larger budget).
 
+import { FOOTHOLD_CLASSES } from "./validators.js";
 import { apiOperations, describeOperations, untested, type ApiOperation } from "./apidoc.js";
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
@@ -732,10 +733,11 @@ export class Explorer {
     const claim: Claim = { id: `claim:${key}`, class: cls, source: "llm", detail: a.detail };
     const accts = ((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { login?: { url?: string } } | undefined> | undefined;
     const loginOf = (actor: unknown) => (typeof actor === "string" ? accts?.[actor] : ["a", "b", "c"].map((k) => accts?.[k]).find((x) => x?.login?.url))?.login?.url;
-    const foothold = footholdRequests(a.detail, this.d.config.scope.stagingUrl);
+    const foothold = a.detail.via !== undefined && !FOOTHOLD_CLASSES.includes(cls as (typeof FOOTHOLD_CLASSES)[number]) ? null : footholdRequests(a.detail, this.d.config.scope.stagingUrl);
     const own = claimUrls(a.class, a.detail, this.d.config.scope.stagingUrl, loginOf);
     const urls = own === null || foothold === null ? null : [...own, ...foothold.urls];
-    const writes = claimWriteMethod(a.class, a.detail) ?? foothold?.write ?? null;
+    const ownWrite = claimWriteMethod(a.class, a.detail);
+    const writes = ownWrite ?? foothold?.write ?? null;
     let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks };
     let verdict: ClaimVerdict;
     const offline = new Scope({ allowedHosts: [], signal: this.ac.signal });
@@ -745,7 +747,7 @@ export class Explorer {
     else if (writes && this.d.mode !== "full") verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state: only in "full" exploration` };
     else if (writes && !this.scope.allowActiveTesting) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state, and allowActiveTesting is off in the config` };
     // A proof that writes is approved as a write, with its real method, every time (never on a read's approval).
-    else if (urls.length && !(await this.gateFor(writes ? "explore.write" : "explore.http", urls.map((url, i) => ({ method: i === 0 && writes ? writes : "GET", url }))))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "the gate refused the replay: nothing was sent" };
+    else if (urls.length && !(await this.gateFor(writes ? "explore.write" : "explore.http", [...(own ?? []).map((url, i) => ({ method: i === 0 && ownWrite ? ownWrite : "GET", url })), ...(foothold?.requests ?? [])]))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "the gate refused the replay: nothing was sent" };
     else {
       if (!urls.length) env = { ...env, scope: offline };
       verdict = await validateClaim(claim, env);
@@ -817,7 +819,8 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
   switch (cls) {
     case "mass-assignment": method = m(d.method) ?? "PUT"; break;
     case "reuse": method = m(d.method) ?? "POST"; break;
-    case "cross-actor-write": method = "POST"; break; // the owner's create first, then the attacker's DELETE/PUT/PATCH
+    // The owner's create first, then the attacker's DELETE/PUT/PATCH; on an object that exists, the write itself.
+    case "cross-actor-write": method = d.createUrl === undefined && typeof d.readUrl === "string" ? m(d.method) ?? "PUT" : "POST"; break;
     case "user-enum": method = m(d.method) ?? (d.where === "query" ? "GET" : "POST"); break;
     case "priv-escalation": method = m(d.method) ?? "PUT"; break;
     case "account-takeover": method = m(d.method) ?? "PUT"; break;
@@ -833,16 +836,18 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
 }
 
 /** What a claim's foothold (detail.via) adds to its proof: URLs to clear, the write it sends, requests to reserve. Null when it is malformed. */
-export function footholdRequests(d: Record<string, unknown>, base?: string): { urls: string[]; write: string | null; cost: number } | null {
-  if (d.via === undefined) return { urls: [], write: null, cost: 0 };
+export function footholdRequests(d: Record<string, unknown>, base?: string): { urls: string[]; requests: { method: string; url: string }[]; write: string | null; cost: number } | null {
+  if (d.via === undefined) return { urls: [], requests: [], write: null, cost: 0 };
   if (!d.via || typeof d.via !== "object" || Array.isArray(d.via)) return null;
-  const via = d.via as { forge?: { url?: unknown }; write?: { url?: unknown; method?: unknown }; undo?: { url?: unknown } };
+  const via = d.via as { forge?: { url?: unknown }; write?: { url?: unknown; method?: unknown }; undo?: { url?: unknown; method?: unknown } };
   const abs = (x: unknown) => (typeof x === "string" ? resolveExploreUrl(x, base) : null);
-  if (via.forge && typeof via.forge === "object") { const u = abs(via.forge.url); return u ? { urls: [u], write: null, cost: 56 } : null; }
+  if (via.forge && typeof via.forge === "object") { const u = abs(via.forge.url); return u ? { urls: [u], requests: [{ method: "GET", url: u }], write: null, cost: 56 } : null; }
   if (via.write && typeof via.write === "object" && via.undo && typeof via.undo === "object") {
     const w = abs(via.write.url), u = abs(via.undo.url);
     const m = typeof via.write.method === "string" ? via.write.method.toUpperCase() : "";
-    return w && u && m && m !== "GET" && m !== "HEAD" ? { urls: [w, u], write: m, cost: 4 } : null;
+    const um = typeof via.undo.method === "string" ? via.undo.method.toUpperCase() : "";
+    // Each request is shown to the gate with its own method: the write and its undo are both writes.
+    return w && u && m && um && m !== "GET" && m !== "HEAD" && um !== "GET" && um !== "HEAD" ? { urls: [w, u], requests: [{ method: m, url: w }, { method: um, url: u }], write: m, cost: 4 } : null;
   }
   return null;
 }
@@ -865,6 +870,11 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
   }
   const raw = (cls === "cross-actor" || cls === "injection" || cls === "ssrf" || cls === "dom-xss" || cls === "lfi" || cls === "mass-assignment" || cls === "cors" || cls === "reuse" || cls === "redirect" || cls === "graphql" || cls === "user-enum" || cls === "data-exposure" || cls === "bfla" || cls === "account-takeover") ? d.url : (cls === "jwt-none" || cls === "jwt-forge") ? d.url : (d.request as { url?: unknown } | undefined)?.url;
   if (cls === "cross-actor-write") {
+    // An object that already exists: the write (first, it is the one gated as a write) and the owner's read.
+    if (d.createUrl === undefined && typeof d.readUrl === "string") {
+      const pair = [d.objectUrl, d.readUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
+      return pair.length === 2 ? pair : null;
+    }
     const urls = [d.createUrl, d.objectUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
     return urls.length === 2 ? urls : null;
   }

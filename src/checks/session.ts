@@ -142,6 +142,7 @@ export function nested(fields: Record<string, string>): Record<string, unknown> 
   const out: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(fields)) {
     const parts = name.split(".").filter(Boolean);
+    if (parts.some((x) => x === "__proto__" || x === "constructor" || x === "prototype")) { Object.defineProperty(out, name, { value, enumerable: true, writable: true, configurable: true }); continue; }
     let at = out;
     for (const part of parts.slice(0, -1)) { const next = at[part]; at = (next && typeof next === "object" ? next : (at[part] = {})) as Record<string, unknown>; }
     at[parts[parts.length - 1] ?? name] = value;

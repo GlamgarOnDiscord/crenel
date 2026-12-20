@@ -139,6 +139,9 @@ test("distinct contexts: identical tokens, or JWTs with the same sub, are refuse
   const kind = (username: string) => `x.${Buffer.from(JSON.stringify({ sub: "access", username })).toString("base64url")}.y`;
   assert.equal(sameIdentity(kind("ana"), kind("ben")), null);
   assert.match(sameIdentity(kind("ana"), kind("ana") + "z")!, /sub=access/);
+  // A per-login `id` does not make two tokens of one account two tenants.
+  const sess = (id: string) => `x.${Buffer.from(JSON.stringify({ sub: "u1", id })).toString("base64url")}.y`;
+  assert.match(sameIdentity(sess("s1"), sess("s2"))!, /sub=u1/);
 });
 
 test("distinct contexts: accounts that share the same custom auth headers are refused, not proven", async () => {

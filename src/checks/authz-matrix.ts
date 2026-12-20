@@ -490,7 +490,8 @@ export function sameIdentity(a?: string, b?: string): string | null {
   if (!shared.length || shared.some((k) => String(ca[k]) !== String(cb[k]))) return null;
   return `carry the same ${shared[0] === "sub" ? "subject" : "identity"} (${shared[0]}=${String(ca[shared[0]!])})`;
 }
-const IDENTITY_CLAIMS = ["sub", "user_id", "userId", "uid", "id", "username", "preferred_username", "email", "login"] as const;
+// `id` is left out: issuers also use it for the token or the session, which differs between two logins of one account.
+const IDENTITY_CLAIMS = ["sub", "user_id", "userId", "account_id", "accountId", "uid", "username", "preferred_username", "email", "login"] as const;
 const isScalar = (v: unknown): v is string | number => (typeof v === "string" && v !== "") || typeof v === "number";
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi;
 

@@ -40,3 +40,16 @@ test("untested: an operation counts as reached only by its own method on an inst
   assert.equal(matchesTemplate("/a.b/{id}", "/aXb/7"), false);
   assert.equal(matchesTemplate("/a/{id}", "/a/"), false);
 });
+
+test("apiOperations: YAML, a server prefix, an empty security alternative, and a schema that refers to itself", () => {
+  const yaml = 'openapi: 3.0.0\nservers:\n  - url: https://api.example/v1\nsecurity:\n  - bearer: []\npaths:\n  /me:\n    get:\n      security:\n        - {}\n        - bearer: []\n  /things:\n    post:\n      requestBody:\n        content:\n          application/json:\n            schema:\n              $ref: "#/components/schemas/Node"\ncomponents:\n  schemas:\n    Node:\n      allOf:\n        - $ref: "#/components/schemas/Node"\n        - properties:\n            name: {}\n';
+  const ops = apiOperations(yaml)!;
+  assert.deepEqual(ops.map((o) => `${o.method} ${o.path} ${o.secured}`), ["GET /v1/me false", "POST /v1/things true"]);
+  assert.deepEqual(ops[1]!.body, ["name"]);
+});
+
+test("untested: a path the description names exactly does not also cover the templated one", () => {
+  const ops = apiOperations(JSON.stringify({ openapi: "3.0.0", paths: { "/users/me": { get: {} }, "/users/{id}": { get: {} } } }))!;
+  assert.deepEqual(untested(ops, [{ method: "GET", url: "http://t/users/me" }]).map((o) => o.path), ["/users/{id}"]);
+  assert.deepEqual(untested(ops, [{ method: "GET", url: "http://t/users/7" }]).map((o) => o.path), ["/users/me"]);
+});

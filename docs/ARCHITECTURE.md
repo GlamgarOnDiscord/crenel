@@ -188,14 +188,14 @@ Options for the classes above, under `options.explore`:
   not private, put it behind a TLS reverse proxy and give an `https` URL. Both sides share `CRENEL_COLLECTOR_KEY` (16 characters
   or more); without the key the collector refuses to start and Crenel sends nothing.
 - `targetWaitMs`: how long a target that stopped answering is waited for
+  (default 180 s). After a request with no answer or a proof that did not
+  conclude, the exploration reads the staging URL once; if that fails too it
+  waits, then tells the model which request hung the target, or stops.
 - `scope.authScheme`: the word the target expects in front of a token in `Authorization` when it is not `Bearer` (`Token`, `JWT`); every token Crenel sends under the scope then carries it
 
 A proof can start from a foothold. `detail.via` on an injection, SSRF, file-read or stored-XSS claim names a door another flaw opens, and the validator takes it itself before the ordinary proof, which still decides alone: `via.forge` replaces the account's token, for that proof only, by one forged from it that the target accepts while its corrupted copy is refused; `via.write` sends the account's own write (active mode, the declared origin), renews its session, and sends `via.undo` afterwards whatever the verdict. The verdict says how the flaw was reached. No other class takes a foothold: in front of an access-control proof it would count the foothold twice.
 
 An API description the target serves is read as a map: its operations, parameters and body fields are shown to the model whole, instead of the first kilobytes of the document. When the model says it is done with budget to spare, it is told, twice at most, which documented operations it never sent and which claims a validator turned down.
-  (default 180 s). After a request with no answer or a proof that did not
-  conclude, the exploration reads the staging URL once; if that fails too it
-  waits, then tells the model which request hung the target, or stops.
 - `domXssPlaywright` and `domXssBrowser`: path to Playwright's entry and to a
   Chromium executable. The environment variables `CRENEL_PLAYWRIGHT` and
   `CRENEL_BROWSER` work too.

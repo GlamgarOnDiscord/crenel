@@ -94,7 +94,8 @@ export function massAssignOracle(input: {
 /** Set a value in a JSON object by name; a dotted name ("user.admin") nests, keeping what is already there. */
 export function setPath(obj: Record<string, unknown>, name: string, value: unknown): Record<string, unknown> {
   const parts = name.split(".").filter(Boolean);
-  if (parts.length < 2) { obj[name] = value; return obj; }
+  // A name that would reach the prototype chain is a plain key, never a path.
+  if (parts.length < 2 || parts.some((x) => x === "__proto__" || x === "constructor" || x === "prototype")) { Object.defineProperty(obj, name, { value, enumerable: true, writable: true, configurable: true }); return obj; }
   let at = obj;
   for (const part of parts.slice(0, -1)) { const next = at[part]; at = (next && typeof next === "object" && !Array.isArray(next) ? next : (at[part] = {})) as Record<string, unknown>; }
   at[parts[parts.length - 1]!] = value;

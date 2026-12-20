@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { Scope } from "../core/scope.js";
 import { injectParam, templateText, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 import { buildBody, fieldRaw, setPath, withoutField } from "./massassign.js";
-import { footholdRequests } from "./explore.js";
+import { claimWriteMethod, footholdRequests } from "./explore.js";
 
 // A small application with two doors in front of one reflected parameter:
 //   GET /staff/greet?name=   reflects `name` unescaped, for a "staff" role only
@@ -149,10 +149,12 @@ test("foothold: a refused write, a missing undo, passive mode and an access-cont
 });
 
 test("footholdRequests: the URLs, the write and the requests a foothold adds; a malformed one is refused before anything is sent", () => {
-  assert.deepEqual(footholdRequests({}, "http://t"), { urls: [], write: null, cost: 0 });
-  assert.deepEqual(footholdRequests({ via: { as: "a", forge: { url: "/whoami" } } }, "http://t"), { urls: ["http://t/whoami"], write: null, cost: 56 });
-  assert.deepEqual(footholdRequests({ via: { as: "a", write: { method: "put", url: "/me" }, undo: { url: "/me" } } }, "http://t"), { urls: ["http://t/me", "http://t/me"], write: "PUT", cost: 4 });
-  assert.equal(footholdRequests({ via: { as: "a", write: { method: "GET", url: "/me" }, undo: { url: "/me" } } }, "http://t"), null);
+  assert.deepEqual(footholdRequests({}, "http://t"), { urls: [], requests: [], write: null, cost: 0 });
+  assert.deepEqual(footholdRequests({ via: { as: "a", forge: { url: "/whoami" } } }, "http://t"), { urls: ["http://t/whoami"], requests: [{ method: "GET", url: "http://t/whoami" }], write: null, cost: 56 });
+  assert.deepEqual(footholdRequests({ via: { as: "a", write: { method: "put", url: "/me" }, undo: { method: "PATCH", url: "/me2" } } }, "http://t"),
+    { urls: ["http://t/me", "http://t/me2"], requests: [{ method: "PUT", url: "http://t/me" }, { method: "PATCH", url: "http://t/me2" }], write: "PUT", cost: 4 });
+  assert.equal(footholdRequests({ via: { as: "a", write: { method: "GET", url: "/me" }, undo: { method: "PUT", url: "/me" } } }, "http://t"), null);
+  assert.equal(footholdRequests({ via: { as: "a", write: { method: "PUT", url: "/me" }, undo: { url: "/me" } } }, "http://t"), null);
   assert.equal(footholdRequests({ via: "forge" }, "http://t"), null);
   assert.equal(footholdRequests({ via: { as: "a" } }, "http://t"), null);
 });
@@ -199,10 +201,19 @@ test("wrapped JSON bodies: a dotted name nests when written, and is found when r
   assert.equal(JSON.parse(injectParam({ url: "/d", body: '{"body":{"keep":1}}' }, "body.command", "v", "json").body!).body.command, "v");
   assert.equal(templateText({ body: { command: "__INJECT__" } }), '{"body":{"command":"__INJECT__"}}');
   assert.equal(templateText(7), null);
+  // A name that would reach the prototype chain stays a plain key.
+  setPath({}, "__proto__.polluted", true);
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
 });
 
 test("withoutField: a base update that already sets the field loses it, and its place is kept", () => {
   assert.deepEqual(withoutField({ user: { bio: "x", admin: true } }, "admin"), { base: { user: { bio: "x" } }, path: "user.admin" });
   assert.deepEqual(withoutField({ bio: "x" }, "admin"), { base: { bio: "x" }, path: undefined });
   assert.deepEqual(withoutField({ admin: 1, bio: "x" }, "user.admin"), { base: { bio: "x" }, path: "admin" });
+});
+
+test("claimWriteMethod: a write on an object that exists is gated with its own method", () => {
+  assert.equal(claimWriteMethod("cross-actor-write", { readUrl: "/profile", objectUrl: "/profile", method: "patch" }), "PATCH");
+  assert.equal(claimWriteMethod("cross-actor-write", { readUrl: "/profile", objectUrl: "/profile" }), "PUT");
+  assert.equal(claimWriteMethod("cross-actor-write", { createUrl: "/notes", objectUrl: "/notes/:id" }), "POST");
 });

@@ -3,6 +3,7 @@
 // routes; the operations, their parameters and their body fields fit in a few
 // lines each. Pure functions: nothing here sends a request, and what a
 // description says is a map to explore, never a finding.
+import { parse as parseYaml } from "yaml";
 
 export interface ApiOperation { method: string; path: string; params: string[]; body: string[]; secured: boolean }
 
@@ -25,24 +26,30 @@ function deref(doc: Obj, node: unknown, hops = 4): Obj | undefined {
   return cur;
 }
 
-function fieldsOf(doc: Obj, schema: unknown): string[] {
-  const s = deref(doc, schema);
+function fieldsOf(doc: Obj, schema: unknown, depth = 0): string[] {
+  const s = depth > 6 ? undefined : deref(doc, schema);
   if (!s) return [];
   const out = new Set<string>(Object.keys(obj(s.properties) ?? {}));
-  for (const key of ["allOf", "anyOf", "oneOf"]) if (Array.isArray(s[key])) for (const part of s[key] as unknown[]) for (const f of fieldsOf(doc, part)) out.add(f);
-  if (s.items) for (const f of fieldsOf(doc, s.items)) out.add(f);
+  for (const key of ["allOf", "anyOf", "oneOf"]) if (Array.isArray(s[key])) for (const part of s[key] as unknown[]) for (const f of fieldsOf(doc, part, depth + 1)) out.add(f);
+  if (s.items) for (const f of fieldsOf(doc, s.items, depth + 1)) out.add(f);
   return [...out].slice(0, 24);
 }
 
 /** The operations a served API description declares, or null when the text is not one. */
 export function apiOperations(text: string): ApiOperation[] | null {
-  if (!/"paths"\s*:/.test(text) || !/"(openapi|swagger)"\s*:/.test(text)) return null;
+  if (text.length > 4 * 1024 * 1024 || !/paths"?\s*:/.test(text) || !/(openapi|swagger)"?\s*:/.test(text)) return null;
   let doc: Obj | undefined;
-  try { doc = obj(JSON.parse(text)); } catch { return null; }
+  try { doc = obj(JSON.parse(text)); } catch { try { doc = obj(parseYaml(text)); } catch { return null; } }
   const paths = obj(doc?.paths);
   if (!doc || !paths) return null;
-  const prefix = typeof doc.basePath === "string" && doc.basePath !== "/" ? doc.basePath.replace(/\/$/, "") : "";
-  const globalSecurity = Array.isArray(doc.security) && doc.security.length > 0;
+  // Swagger 2 has a basePath; OpenAPI 3 has servers, whose first URL may carry a path ("/api/v1", "https://host/api").
+  const server = obj(Array.isArray(doc.servers) ? doc.servers[0] : undefined)?.url;
+  let serverPath = "";
+  if (typeof server === "string") { try { serverPath = new URL(server, "http://x").pathname; } catch { serverPath = ""; } }
+  const prefix = (typeof doc.basePath === "string" ? doc.basePath : serverPath).replace(/\/$/, "");
+  // A requirement list protects only when none of its alternatives is the empty one ({} means: no credentials needed).
+  const requires = (x: unknown) => Array.isArray(x) && x.length > 0 && x.every((alt) => Object.keys(obj(alt) ?? {}).length > 0);
+  const globalSecurity = requires(doc.security);
   const ops: ApiOperation[] = [];
   for (const [path, item] of Object.entries(paths)) {
     const it = obj(item);
@@ -57,7 +64,7 @@ export function apiOperations(text: string): ApiOperation[] | null {
       const content = obj(deref(doc, op.requestBody)?.content);
       const schemas = [bodyParam?.schema, ...Object.values(content ?? {}).map((c) => obj(c)?.schema)];
       const body = [...new Set(schemas.flatMap((s) => fieldsOf(doc!, s)))].slice(0, 24);
-      const secured = Array.isArray(op.security) ? op.security.length > 0 : globalSecurity;
+      const secured = Array.isArray(op.security) ? requires(op.security) : globalSecurity;
       ops.push({ method: m.toUpperCase(), path: `${prefix}${path}`, params: [...new Set(names)].slice(0, 16), body, secured });
       if (ops.length >= MAX_OPERATIONS) return ops;
     }
@@ -81,5 +88,8 @@ export function matchesTemplate(template: string, pathname: string): boolean {
 /** The operations no sent request reached, given what was sent (method and URL). */
 export function untested(ops: ApiOperation[], sent: { method: string; url: string }[]): ApiOperation[] {
   const seen = sent.map((s) => { try { return { method: s.method.toUpperCase(), path: new URL(s.url).pathname }; } catch { return null; } }).filter((x): x is { method: string; path: string } => !!x);
-  return ops.filter((o) => !seen.some((s) => s.method === o.method && matchesTemplate(o.path, s.path)));
+  const norm = (p: string) => (p.length > 1 ? p.replace(/\/+$/, "") : p);
+  // A path the description names exactly ("/users/me") is that operation's alone: it does not also cover "/users/{id}".
+  const exact = (s: { method: string; path: string }) => ops.some((o) => o.method === s.method && norm(o.path) === norm(s.path));
+  return ops.filter((o) => !seen.some((s) => s.method === o.method && (norm(o.path) === norm(s.path) || (!exact(s) && matchesTemplate(o.path, s.path)))));
 }
