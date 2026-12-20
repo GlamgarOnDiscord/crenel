@@ -35,7 +35,7 @@ import { userEnumOracle } from "./userenum.js";
 import { timingOracle } from "./timing.js";
 import { privEscOracle } from "./privesc.js";
 import { bflaOracle } from "./bfla.js";
-import { massAssignOracle, buildBody, fieldRaw, fieldValue, createdId, createAssignOracle } from "./massassign.js";
+import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle } from "./massassign.js";
 import { corsOracle } from "./cors.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
@@ -528,6 +528,13 @@ export function namesObject(url: string, id?: string): boolean {
 const reqLine = (method: string, url: string, actor?: Actor) => `${method} ${url}\nauthorization: ${!actor || actor === "anon" ? "(none)" : `Bearer <${actor.toUpperCase()}_TOKEN>`}`;
 const parseActor = (x: unknown): Actor | undefined => (ACTORS as readonly unknown[]).includes(x) ? (x as Actor) : undefined;
 
+/** A JSON body template as text, whether the claim gave it as a string or as the object itself. */
+export function templateText(x: unknown): string | null {
+  if (typeof x === "string") return x;
+  if (x && typeof x === "object") { try { return JSON.stringify(x); } catch { return null; } }
+  return null;
+}
+
 function parseRequest(x: unknown): ExploreRequest | null {
   if (!x || typeof x !== "object") return null;
   const r = x as Record<string, unknown>;
@@ -535,7 +542,7 @@ function parseRequest(x: unknown): ExploreRequest | null {
   return {
     url: r.url, method: typeof r.method === "string" ? r.method : undefined, as: parseActor(r.as),
     headers: r.headers && typeof r.headers === "object" ? (r.headers as Record<string, string>) : undefined,
-    body: typeof r.body === "string" ? r.body : undefined,
+    body: typeof r.body === "string" ? r.body : r.body && typeof r.body === "object" ? JSON.stringify(r.body) : undefined,
   };
 }
 
@@ -833,7 +840,7 @@ export function injectParam(base: ExploreRequest, param: string, value: string, 
   if (where === "json") {
     let obj: Record<string, unknown> = {};
     if (base.body) { try { const p = JSON.parse(base.body); if (p && typeof p === "object" && !Array.isArray(p)) obj = p as Record<string, unknown>; } catch { /* non-JSON base body: start fresh */ } }
-    obj[param] = value;
+    setPath(obj, param, value);
     return { ...base, method: base.method ?? "POST", body: JSON.stringify(obj), headers: { "content-type": "application/json", ...(base.headers ?? {}) } };
   }
   if (where === "body") {
@@ -866,7 +873,8 @@ const exploreInjectionValidator: Validator = {
     const no = (reason: string, ev?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence: ev });
     const gql = typeof d.gql === "string" && d.gql.includes("__INJECT__") ? d.gql : null;
     const hasParam = typeof d.param === "string" && d.param.length > 0;
-    const template = typeof d.bodyTemplate === "string" && d.bodyTemplate.includes('"__INJECT__"') ? d.bodyTemplate : null;
+    const tpl = templateText(d.bodyTemplate);
+    const template = tpl && tpl.includes('"__INJECT__"') ? tpl : null;
     if (typeof d.url !== "string") return no("need detail.url");
     if (!gql && !hasParam && !template && !d.url.split("?")[0]!.includes("__INJECT__")) return no("need detail.param (REST), detail.gql with __INJECT__ (GraphQL) or detail.bodyTemplate with \"__INJECT__\" (JSON)");
     const url0 = resolveExploreUrl(d.url, env.stagingUrl);
@@ -1308,7 +1316,10 @@ const exploreMassAssignValidator: Validator = {
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
     if (!["POST", "PUT", "PATCH"].includes(method)) return no(`method ${method}: an update is POST, PUT or PATCH`);
     const bodyType: "json" | "form" = d.bodyType === "form" ? "form" : "json";
-    const base = d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {};
+    // The update the model gave may already set the field: the control must not, and the field goes back where it was.
+    const stripped = withoutField(d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {}, d.field);
+    const base = stripped.base;
+    const setAs = bodyType === "json" && !d.field.includes(".") && stripped.path ? stripped.path : d.field;
     const readBack = async () => { const r = await sendAs({ url: readUrl, method: "GET", as: actor }, actor, env, readUrl); return { status: r.status, body: r.body }; };
     const writeThen = async (extra: Record<string, unknown> | null) => {
       const { body, contentType } = buildBody(base, extra, bodyType);
@@ -1328,11 +1339,11 @@ const exploreMassAssignValidator: Validator = {
       if (v0 === undefined) return no(`field "${d.field}" is not in the actor's own read: cannot prove persistence, nothing written`);
       await writeThen(null);
       control = await readBack();
-      await writeThen({ [d.field]: d.value });
+      await writeThen({ [setAs]: d.value });
       injectedRead = await readBack();
       // Put the field back as it was (best effort; the result says if it did not stick).
       try {
-        await writeThen({ [d.field]: v0 });
+        await writeThen({ [setAs]: v0 });
         const after = await readBack();
         restore = fieldValue(after.body, d.field) === String(v0) ? `; "${d.field}" restored to ${String(v0)}` : `; WARNING: "${d.field}" could not be restored to ${String(v0)}, reset it by hand`;
       } catch (e) { restore = `; WARNING: restoring "${d.field}" failed (${(e as Error).message}), reset it to ${String(v0)} by hand`; }
@@ -1600,7 +1611,8 @@ const exploreUserEnumValidator: Validator = {
     const url0 = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url0)) return no("off-scope host");
-    const template = typeof d.bodyTemplate === "string" && d.bodyTemplate.includes("__USER__") ? d.bodyTemplate : null;
+    const tplU = templateText(d.bodyTemplate);
+    const template = tplU && tplU.includes("__USER__") ? tplU : null;
     const field = typeof d.field === "string" ? d.field : undefined;
     if (!template && !field) return no('need detail.field (the username field) or detail.bodyTemplate with "__USER__"');
     const where: "query" | "body" | "json" = d.where === "query" ? "query" : d.where === "body" ? "body" : "json";
@@ -1616,7 +1628,9 @@ const exploreUserEnumValidator: Validator = {
       const pass = typeof d.password === "string" ? d.password : `crenel-wrong-${nonce("pw")}`;
       if (where === "query") { const u = new URL(url0); u.searchParams.set(field!, user); return { url: u.toString(), method }; }
       if (where === "body") { const b = new URLSearchParams(); b.set(field!, user); if (typeof d.password === "string" || method !== "GET") b.set("password", pass); return { url: d.url as string, method, headers: { "content-type": "application/x-www-form-urlencoded" }, body: b.toString() }; }
-      return { url: d.url as string, method, headers: { "content-type": "application/json" }, body: JSON.stringify({ [field!]: user, password: pass }) };
+      // A dotted field ("user.email") nests, and the password goes next to it.
+      const dot = field!.lastIndexOf(".");
+      return { url: d.url as string, method, headers: { "content-type": "application/json" }, body: JSON.stringify(setPath(setPath({}, field!, user), dot > 0 ? `${field!.slice(0, dot)}.password` : "password", pass)) };
     };
     const send = async (user: string) => { const r = await sendAs(build(user), "anon", env, resolveExploreUrl(build(user).url, env.stagingUrl) ?? url0); return { status: r.status, body: r.body }; };
     let rE, rA1, rA2;

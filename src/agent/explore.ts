@@ -705,7 +705,8 @@ export class Explorer {
     if (this.resumed >= MAX_RESUMES || b.maxCalls - turn < 2 || b.maxRequests - this.requests < 20 || this.overBudget()) return null;
     const sent = this.log.filter((l) => l.status !== undefined).map((l) => ({ method: l.method, url: l.url }));
     const left = untested(this.documented, sent).filter((o) => this.d.mode === "full" || o.method === "GET");
-    const turnedDown = this.found.filter((x) => x.f.state !== "proven" && x.v && x.v.validator !== null).slice(-6).map((x) => `${one(x.f.title, 90)}: ${one(x.v!.reason, 160)}`);
+    // Turned-down claims are recalled once: a second reminder is only about ground never covered.
+    const turnedDown = this.resumed > 0 ? [] : this.found.filter((x) => x.f.state !== "proven" && x.v && x.v.validator !== null).slice(-6).map((x) => `${one(x.f.title, 90)}: ${one(x.v!.reason, 160)}`);
     if (!left.length && !turnedDown.length) return null;
     this.resumed++;
     this.d.emit("explore.resumed", { turn, untested: left.length, turnedDown: turnedDown.length });

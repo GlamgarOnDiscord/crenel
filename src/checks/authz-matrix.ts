@@ -481,10 +481,17 @@ async function stableLeak(replay: () => Promise<{ status: number; body: string }
 export function sameIdentity(a?: string, b?: string): string | null {
   if (!a || !b) return null;
   if (a === b) return "are identical";
-  const sub = (t: string) => { try { return (JSON.parse(Buffer.from(t.split(".")[1] ?? "", "base64url").toString("utf8")) as { sub?: string }).sub ?? null; } catch { return null; } };
-  const sa = sub(a), sb = sub(b);
-  return sa && sa === sb ? `carry the same subject (sub=${sa})` : null;
+  const claims = (t: string) => { try { const p = JSON.parse(Buffer.from(t.split(".")[1] ?? "", "base64url").toString("utf8")) as unknown; return p && typeof p === "object" ? (p as Record<string, unknown>) : null; } catch { return null; } };
+  const ca = claims(a), cb = claims(b);
+  if (!ca || !cb) return null;
+  // Some issuers put the same word in `sub` for everybody (the token's kind) and the account elsewhere:
+  // two tokens are one identity only when no identity claim they both carry differs.
+  const shared = IDENTITY_CLAIMS.filter((k) => isScalar(ca[k]) && isScalar(cb[k]));
+  if (!shared.length || shared.some((k) => String(ca[k]) !== String(cb[k]))) return null;
+  return `carry the same ${shared[0] === "sub" ? "subject" : "identity"} (${shared[0]}=${String(ca[shared[0]!])})`;
 }
+const IDENTITY_CLAIMS = ["sub", "user_id", "userId", "uid", "id", "username", "preferred_username", "email", "login"] as const;
+const isScalar = (v: unknown): v is string | number => (typeof v === "string" && v !== "") || typeof v === "number";
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi;
 
 /**

@@ -4,7 +4,8 @@ import { createHmac } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Scope } from "../core/scope.js";
-import { validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+import { injectParam, templateText, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+import { buildBody, fieldRaw, setPath, withoutField } from "./massassign.js";
 import { footholdRequests } from "./explore.js";
 
 // A small application with two doors in front of one reflected parameter:
@@ -183,4 +184,25 @@ test("cross-actor-write on an existing object: a field the owner cannot read, a 
     assert.match(v.reason, /needs allowActiveTesting/);
     assert.equal(a.seen.length, 0);
   }, false);
+});
+
+test("wrapped JSON bodies: a dotted name nests when written, and is found when read back", () => {
+  assert.deepEqual(setPath({ user: { bio: "x" } }, "user.admin", true), { user: { bio: "x", admin: true } });
+  assert.deepEqual(setPath({}, "admin", true), { admin: true });
+  assert.equal(buildBody({ user: { bio: "x" } }, { "user.admin": true }, "json").body, '{"user":{"bio":"x","admin":true}}');
+  assert.equal(buildBody({ a: "1" }, { "user.admin": true }, "form").body, "a=1&user.admin=true");
+  const base = { user: { bio: "x" } };
+  buildBody(base, { "user.bio": "y" }, "json");
+  assert.equal(base.user.bio, "x", "the claim's own body is not changed");
+  assert.equal(fieldRaw('{"user":{"admin":false},"admin":true}', "user.admin"), false);
+  assert.equal(fieldRaw('{"profile":{"admin":true}}', "user.admin"), true);
+  assert.equal(JSON.parse(injectParam({ url: "/d", body: '{"body":{"keep":1}}' }, "body.command", "v", "json").body!).body.command, "v");
+  assert.equal(templateText({ body: { command: "__INJECT__" } }), '{"body":{"command":"__INJECT__"}}');
+  assert.equal(templateText(7), null);
+});
+
+test("withoutField: a base update that already sets the field loses it, and its place is kept", () => {
+  assert.deepEqual(withoutField({ user: { bio: "x", admin: true } }, "admin"), { base: { user: { bio: "x" } }, path: "user.admin" });
+  assert.deepEqual(withoutField({ bio: "x" }, "admin"), { base: { bio: "x" }, path: undefined });
+  assert.deepEqual(withoutField({ admin: 1, bio: "x" }, "user.admin"), { base: { bio: "x" }, path: "admin" });
 });

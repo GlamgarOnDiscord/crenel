@@ -135,6 +135,10 @@ test("distinct contexts: identical tokens, or JWTs with the same sub, are refuse
   assert.equal(sameIdentity("t", "t"), "are identical");
   assert.match(sameIdentity(jwt("u1", "a"), jwt("u1", "b"))!, /sub=u1/);
   assert.equal(sameIdentity(jwt("u1", "a"), jwt("u2", "a")), null);
+  // An issuer that writes the token's kind in `sub` for everybody: the accounts differ by another identity claim.
+  const kind = (username: string) => `x.${Buffer.from(JSON.stringify({ sub: "access", username })).toString("base64url")}.y`;
+  assert.equal(sameIdentity(kind("ana"), kind("ben")), null);
+  assert.match(sameIdentity(kind("ana"), kind("ana") + "z")!, /sub=access/);
 });
 
 test("distinct contexts: accounts that share the same custom auth headers are refused, not proven", async () => {
