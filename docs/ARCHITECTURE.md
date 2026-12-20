@@ -129,7 +129,7 @@ stays a lead.
 
 **Sessions behind a login.** A test account of `authz-matrix` may declare a
 `login` (`url`, `username` or `usernameEnv`, `passwordEnv`, optional
-`usernameField`, `passwordField`, `format: json|form`, `tokenPath`) instead of a
+`usernameField`, `passwordField` (a dotted name such as `user.email` nests in a JSON body), `format: json|form`, `tokenPath`) instead of a
 pre-obtained `token` or `cookie`: the check logs in at the start of the run
 (`src/checks/session.ts`), so short-lived tokens and cookie sessions are reached.
 The token is the declared path, else a JWT anywhere in the JSON answer, else a
@@ -188,6 +188,7 @@ Options for the classes above, under `options.explore`:
   not private, put it behind a TLS reverse proxy and give an `https` URL. Both sides share `CRENEL_COLLECTOR_KEY` (16 characters
   or more); without the key the collector refuses to start and Crenel sends nothing.
 - `targetWaitMs`: how long a target that stopped answering is waited for
+- `scope.authScheme`: the word the target expects in front of a token in `Authorization` when it is not `Bearer` (`Token`, `JWT`); every token Crenel sends under the scope then carries it
 
 A proof can start from a foothold. `detail.via` on an injection, SSRF, file-read or stored-XSS claim names a door another flaw opens, and the validator takes it itself before the ordinary proof, which still decides alone: `via.forge` replaces the account's token, for that proof only, by one forged from it that the target accepts while its corrupted copy is refused; `via.write` sends the account's own write (active mode, the declared origin), renews its session, and sends `via.undo` afterwards whatever the verdict. The verdict says how the flaw was reached. No other class takes a foothold: in front of an access-control proof it would count the foothold twice.
 

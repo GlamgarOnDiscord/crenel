@@ -137,10 +137,22 @@ export function loginUrl(ctx: Pick<CheckContext, "stagingUrl">, spec: LoginSpec)
 }
 
 /** One login request with the given credentials: its status, the session it opened (or null), and any Retry-After. */
+/** A JSON body from field names: a dotted name ("user.email") nests, as the logins that wrap their fields expect. Pure. */
+export function nested(fields: Record<string, string>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(fields)) {
+    const parts = name.split(".").filter(Boolean);
+    let at = out;
+    for (const part of parts.slice(0, -1)) { const next = at[part]; at = (next && typeof next === "object" ? next : (at[part] = {})) as Record<string, unknown>; }
+    at[parts[parts.length - 1] ?? name] = value;
+  }
+  return out;
+}
+
 export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number }> {
   const fields = { [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
   const form = spec.format === "form";
-  const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(fields);
+  const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(nested(fields));
   const t0 = Date.now();
   const res = await safeFetch(loginUrl(ctx, spec), ctx.scope, { method: "POST", body, followRedirects: false, headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*" } });
   return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0 };

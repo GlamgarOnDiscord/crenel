@@ -23,6 +23,8 @@ export const ConfigSchema = z.object({
     allowedHosts: z.array(z.string().trim().min(1, "un hôte ne peut pas être vide")).default([]),
     allowActiveTesting: z.boolean().default(false),
     allowPrivate: z.boolean().default(false),
+    // What the target expects in front of a token in Authorization ("Token", "JWT"); "Bearer" when absent.
+    authScheme: z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,31}$/, "un seul mot, comme Token ou JWT").optional(),
     stagingUrl: z.string().url().optional(),
     // Cloudflare Access service tokens, per exact declared host. Only the NAMES
     // of the environment variables: the schema has no field for a value, so a
@@ -102,6 +104,7 @@ export function scopeSettings(s: Config["scope"]) {
     allowedHosts: s.allowedHosts,
     allowActiveTesting: s.allowActiveTesting,
     allowPrivate: s.allowPrivate,
+    authScheme: s.authScheme,
     stagingUrl: s.stagingUrl,
     access: s.access,
     ratePerSec: s.ratePerSec,

@@ -207,7 +207,7 @@ export class Explorer {
     if (d.signal.aborted) onAbort(); else d.signal.addEventListener("abort", onAbort, { once: true });
     const s = d.config.scope;
     this.scope = new Scope({
-      allowedHosts: s.allowedHosts, allowActiveTesting: s.allowActiveTesting, allowPrivate: s.allowPrivate, stagingUrl: s.stagingUrl,
+      allowedHosts: s.allowedHosts, allowActiveTesting: s.allowActiveTesting, allowPrivate: s.allowPrivate, authScheme: s.authScheme, stagingUrl: s.stagingUrl,
       access: s.access, ratePerSec: s.ratePerSec,
       // The scope is the backstop of the request budget; the explorer refuses first.
       maxRequests: Math.min(d.budget.maxRequests, s.maxRequests ?? Infinity),

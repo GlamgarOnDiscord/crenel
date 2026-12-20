@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { extractSession, isJwt, jwtSub, listedIds, mentions, sessionHeaders, sessionReplayHeaders } from "./session.js";
+import { nested, extractSession, isJwt, jwtSub, listedIds, mentions, sessionHeaders, sessionReplayHeaders } from "./session.js";
 import { authzMatrix } from "./authz-matrix.js";
 import { Scope } from "../core/scope.js";
 import type { CheckContext } from "../core/types.js";
@@ -205,4 +205,10 @@ test("nested-authz, authz-write, mass-assignment and data-exposure send the sess
       assert.ok(subs.includes("alice"), `${name}: a request carried A's fresh session (saw ${JSON.stringify(subs)})`);
     }
   } finally { delete process.env.CRENEL_TEST_PW_ALICE; delete process.env.CRENEL_TEST_PW_BOBBIE; srv.close(); }
+});
+
+test("nested: a dotted field name nests in the login body, a plain one does not", () => {
+  assert.deepEqual(nested({ username: "u", password: "p" }), { username: "u", password: "p" });
+  assert.deepEqual(nested({ "user.email": "e", "user.password": "p" }), { user: { email: "e", password: "p" } });
+  assert.deepEqual(nested({ "a.b.c": "1", "a.d": "2" }), { a: { b: { c: "1" }, d: "2" } });
 });
