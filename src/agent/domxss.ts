@@ -51,6 +51,14 @@ export async function proveDomXss(url: string, nonce: string, opts?: { playwrigh
   }
 }
 
+/** Whether a browser can be driven at all (Playwright importable), without launching one. */
+export async function browserAvailable(opts?: { playwrightPath?: string }): Promise<boolean> {
+  try {
+    const mod = (await import(opts?.playwrightPath ?? process.env.CRENEL_PLAYWRIGHT ?? "playwright")) as { chromium?: unknown; default?: { chromium?: unknown } };
+    return !!(mod.chromium ?? mod.default?.chromium);
+  } catch { return false; }
+}
+
 /** The payload to inject so a DOM sink executes alert(nonce). Kept broad but generic. */
 export function domXssPayload(nonce: string): string {
   return `"><img src=x onerror="alert('${nonce}')">`;

@@ -126,14 +126,24 @@ export async function login(ctx: CheckContext, spec: LoginSpec, env: NodeJS.Proc
   const username = spec.usernameEnv ? env[spec.usernameEnv] : spec.username;
   if (!password) throw new Error(`${spec.passwordEnv} is not set`);
   if (!username) throw new Error(spec.usernameEnv ? `${spec.usernameEnv} is not set` : "login needs `username` or `usernameEnv`");
-  const url = /^https?:\/\//i.test(spec.url) ? spec.url : (ctx.stagingUrl ?? "").replace(/\/$/, "") + "/" + spec.url.replace(/^\//, "");
+  const a = await loginAttempt(ctx, spec, username, password);
+  if (!a.session) throw new Error(`login at ${new URL(loginUrl(ctx, spec)).pathname} answered ${a.status} with no token or session cookie`);
+  return a.session;
+}
+
+/** The absolute URL of a login flow. */
+export function loginUrl(ctx: Pick<CheckContext, "stagingUrl">, spec: LoginSpec): string {
+  return /^https?:\/\//i.test(spec.url) ? spec.url : (ctx.stagingUrl ?? "").replace(/\/$/, "") + "/" + spec.url.replace(/^\//, "");
+}
+
+/** One login request with the given credentials: its status, the session it opened (or null), and any Retry-After. */
+export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number }> {
   const fields = { [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
   const form = spec.format === "form";
   const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(fields);
-  const res = await safeFetch(url, ctx.scope, { method: "POST", body, followRedirects: false, headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*" } });
-  const s = extractSession(res, spec.tokenPath);
-  if (!s) throw new Error(`login at ${new URL(url).pathname} answered ${res.status} with no token or session cookie`);
-  return s;
+  const t0 = Date.now();
+  const res = await safeFetch(loginUrl(ctx, spec), ctx.scope, { method: "POST", body, followRedirects: false, headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*" } });
+  return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0 };
 }
 
 /**

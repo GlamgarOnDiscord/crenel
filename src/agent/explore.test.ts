@@ -334,3 +334,31 @@ test("explore: without declared markers, each account's marker is derived from i
     assert.equal(f.state, "proven", f.verdict ?? f.description);
   } finally { t.close(); }
 });
+
+test("explore: a target that stops answering ends the exploration instead of burning the budget", async () => {
+  const many = Array.from({ length: 6 }, (_, i) => ({ tool: "http.request", args: { url: `/rpc/billing.getPlan?i=${i}` } }));
+  const t = await setup({ options: { explore: { targetWaitMs: 50 } }, script: [turn(many), turn(many)] });
+  try {
+    await new Promise<void>((r) => t.srv.close(() => r()));
+    await t.run.start();
+    assert.equal(t.run.status, "done");
+    assert.ok(events(t.run, "explore.stop").some((e) => String(e.reason).includes("the target stopped answering")));
+    assert.equal(t.llm.prompts.length, 1, "no second model call to a dead target");
+  } finally { t.close(); }
+});
+
+test("explore: one failed request to a live target stops nothing", async () => {
+  // A port that was listening and is closed: the request to it fails for sure.
+  const gone = createServer(() => {});
+  await new Promise<void>((r) => gone.listen(0, "127.0.0.1", r));
+  const closed = (gone.address() as AddressInfo).port;
+  await new Promise<void>((r) => gone.close(() => r()));
+  const t = await setup({ options: { explore: { targetWaitMs: 50 } }, script: [turn([{ tool: "http.request", args: { url: `http://127.0.0.1:${closed}/closed` } }, { tool: "http.request", args: { url: "/rpc/billing.getPlan" } }], true)] });
+  try {
+    await t.run.start();
+    assert.equal(events(t.run, "explore.tool").length, 2);
+    assert.ok(!/^\d{3}\b/.test(String(events(t.run, "explore.tool")[0]!.result)), "the first request got no HTTP answer");
+    assert.equal(events(t.run, "explore.stop").length, 0);
+    assert.equal(t.hits.filter((h) => String(h).includes("billing.getPlan")).length, 1);
+  } finally { t.close(); }
+});

@@ -26,7 +26,7 @@ import type { Config } from "../core/config.js";
 import { safeFetch, type SafeResponse } from "../core/net.js";
 import { deriveMarkers, WHOAMI_PATHS } from "./markers.js";
 import { ensureSessions, sessionCookie } from "./sessions.js";
-import { Scope, type NetEvent } from "../core/scope.js";
+import { Scope, ScopeError, type NetEvent } from "../core/scope.js";
 import type { Check, Finding, Severity } from "../core/types.js";
 import { relative, walkFiles } from "../core/walk.js";
 import { crawlLiveBundle, extractEndpoints, type ServedFile } from "../checks/live-bundle.js";
@@ -54,10 +54,14 @@ export const ExploreOptions = z.object({
   maxToolRuns: z.number().int().min(0).max(10).optional(),
   /** secret-in-response: one read-only call to the key's own provider (its host must be declared). */
   secretLiveness: z.boolean().default(false),
+  /** How long a target that stopped answering is waited for before the exploration stops (default 180 s). */
+  targetWaitMs: z.number().int().min(0).max(600_000).optional(),
   /** explore.ssrf: address the TARGET can reach back for the out-of-band callback (e.g. the host bridge IP for a container target). Default 127.0.0.1. */
   ssrfCallbackHost: z.string().max(255).optional(),
   /** explore.ssrf: a fixed callback port to advertise, so the model can compose structured SSRF (host/port/path split). Default: an ephemeral port (single-URL SSRF only). */
   ssrfCallbackPort: z.number().int().min(1).max(65535).optional(),
+  /** explore.ssrf: where Crenel reads the hits of a `crenel collector` that listens at ssrfCallbackHost:ssrfCallbackPort, for a target that cannot reach this machine. Its host must be in scope.allowedHosts; the key is CRENEL_COLLECTOR_KEY. */
+  ssrfCollectorUrl: z.string().url().max(500).optional(),
   /** explore.dom-xss: path to Playwright's entry (index.mjs) and to a chromium executable, to prove DOM XSS in a real browser. Optional; absent, DOM XSS stays a lead. */
   domXssPlaywright: z.string().max(1024).optional(),
   domXssBrowser: z.string().max(1024).optional(),
@@ -102,7 +106,7 @@ const requestOrLine = z.preprocess((v) => {
   return m ? { method: m[1]!.toUpperCase(), url: m[2]! } : { url: v.trim() };
 }, requestShape);
 const severity = z.enum(["info", "low", "medium", "high", "critical"]);
-const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag" } as const;
+const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "no-rate-limit": "explore.no-rate-limit", "weak-credential": "explore.weak-credential", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag" } as const;
 const TOOL_ARGS = {
   "http.request": requestShape,
   "code.search": z.object({ pattern: z.string().min(1).max(200), glob: z.string().max(100).optional(), ignoreCase: z.boolean().optional() }),
@@ -218,6 +222,34 @@ export class Explorer {
     this.ac.abort(new Error(reason));
   }
 
+  /**
+   * After a request that got no answer, or a proof that did not conclude: is the target still there? One read
+   * of the staging URL; if it does not answer either, wait for it (up to TARGET_WAIT_MS), then say so to the
+   * model, or stop the exploration: every further request to a hung target is budget spent on nothing.
+   * Returns a note for the model, or "" when the target answers.
+   */
+  private async targetDown(after: string): Promise<string> {
+    const base = this.d.config.scope.stagingUrl;
+    if (!base || this.ac.signal.aborted) return "";
+    // A refusal of our own (request budget, scope) is not a dead target: only a request that went out and got no answer is.
+    if (this.budgetLeft()) return "";
+    const alive = async () => { try { await safeFetch(base, this.scope, { method: "GET", maxBytes: 1024 }); return true; } catch (e) { return e instanceof ScopeError && !/cannot resolve/i.test(e.message); } };
+    if (await alive()) return "";
+    const t0 = Date.now();
+    const wait = (this.d.config.options.explore as { targetWaitMs?: number } | undefined)?.targetWaitMs ?? TARGET_WAIT_MS;
+    this.d.emit("log", { m: `exploration: the target stopped answering after ${after}; waiting for it` });
+    while (Date.now() - t0 < wait && !this.ac.signal.aborted) {
+      await new Promise((r) => setTimeout(r, Math.min(5000, wait)));
+      if (await alive()) {
+        const s = Math.round((Date.now() - t0) / 1000);
+        this.d.emit("log", { m: `exploration: the target answers again after ${s} s` });
+        return `La cible n'a plus répondu pendant environ ${s} s après ${after}: ne répète pas cette requête telle quelle, elle bloque le serveur.`;
+      }
+    }
+    this.halt(`the target stopped answering after ${after}`);
+    return `La cible ne répond plus depuis ${after}: exploration arrêtée.`;
+  }
+
   private overBudget(): string | null {
     const b = this.d.budget;
     if (Date.now() - this.started > b.maxMs) return `wall time over ${Math.round(b.maxMs / 1000)} s`;
@@ -328,7 +360,9 @@ export class Explorer {
         `   file-match: {file, text, line?}. Prouvé si le texte cité (12 caractères min.) est dans le fichier.\n` +
         `   injection: {url, param, where?:"query"|"body"|"json", value?, method?, as?, timing?:true pour une SQLi aveugle temporelle (dernier recours quand aucun différentiel booléen/erreur n'apparaît)} pour un point REST (where:"json" place le paramètre dans un corps JSON pour les API JSON), OU {url, gql:"{ champ(arg:\\"__INJECT__\\"){...} }"} pour GraphQL (mets __INJECT__ là où la charge entre), OU {url:"/users/__INJECT__", value:"une valeur valide du segment"} quand le paramètre est un SEGMENT DE CHEMIN (mets __INJECT__ à la place du segment; value est la valeur normale, qui sert de référence). Le validateur génère LUI-MÊME ses charges et prouve par oracle générique: SQLi (une condition VRAIE répond comme la base, une FAUSSE diverge; ou une erreur SQL), XSS réfléchi (balise injectée renvoyée non échappée), injection de template/commande (un calcul 7*7=49 que le serveur a évalué), NoSQL (opérateurs $ne/$eq en query bracket, body JSON, ou body multi-champ via bodyTemplate avec "__INJECT__" au champ ciblé, ex. login {user, pass:"__INJECT__"}: toujours-vrai répond comme la base, toujours-faux diverge). Un paramètre ignoré n'est jamais prouvé.`,
         `   ssrf: {url, param (ou gql), where?, method?, as?}. Prouvé hors-bande : un écouteur reçoit la requête que le serveur a faite vers l'URL de rappel injectée (l'adresse de rappel vient de la config, jamais de la claim). En GraphQL, écris __CALLBACK_URL__ là où va une URL, ou __CALLBACK_HOST__, __CALLBACK_PORT__ (sans guillemets si Int) et "/__INJECT__" pour un hôte, un port et un chemin séparés: le validateur les remplit.${ssrfCb}`,
-        `   stored-xss: {storeUrl, storeParam (ou storeGql avec __INJECT__), storeWhere?, retrieveUrl, retrieveGql?}. Pour une XSS STOCKÉE: le validateur stocke un marqueur <svg> via la 1re requête puis vérifie qu'il est servi NON échappé par la 2e (retrieveUrl).`,
+        `   stored-xss: {storeUrl, storeParam (ou storeGql avec __INJECT__), storeWhere?, retrieveUrl, retrieveGql?, renderUrl?}. Pour une XSS STOCKÉE: le validateur stocke un marqueur <svg> via la 1re requête puis vérifie qu'il est servi NON échappé par la 2e (retrieveUrl). Si la valeur revient dans du JSON (API, GraphQL), ajoute renderUrl: la PAGE HTML du front qui affiche cet enregistrement; le validateur la charge dans un vrai navigateur et prouve l'exécution.`,
+        `   no-rate-limit: {as:"a"|"b"}. Absence de limitation de débit et de verrouillage sur le login DÉCLARÉ de ce compte: le validateur envoie une rafale de mauvais mots de passe puis le vrai. Rien d'autre à fournir. Soumets-la en fin d'exploration (une cible qui verrouille le compte le rend inutilisable ensuite), de préférence sur un compte dont tu n'as plus besoin.`,
+        `   weak-credential: {username}. Mot de passe devinable: un identifiant de compte que tu as VU dans une réponse (liste d'utilisateurs, fuite, page), jamais un compte de test déclaré. Le validateur essaie lui-même une courte liste fixe de mots de passe courants sur le login déclaré, avec un témoin; tu ne fournis aucun mot de passe. Vise d'abord les comptes à privilèges (admin, support).`,
         `   dom-xss: {url, param, where?}. Pour une XSS DOM (reflétée par le JS de la page, pas dans le HTML brut): le validateur charge l'URL dans un vrai navigateur et prouve si le script injecté s'exécute (alert avec nonce).`,
         `   lfi: {url, param, where?}. Path traversal / LFI: le validateur fait lire un fichier système connu via ../ (plusieurs encodages) et prouve par le contenu du fichier (ex. root:x:0:0 de /etc/passwd).`,
         `   jwt-none: {url, as?, override?}. Le validateur prend le JWT du compte configuré (as, défaut "a"), forge une version non signée (alg:none, claims modifiables via override) et prouve si le serveur l'accepte là où l'anonyme est refusé. (jwt-forge couvre aussi confusion et secret faible.)`,
@@ -464,7 +498,8 @@ export class Explorer {
       res = await safeFetch(url, this.scope, { method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, maxBytes: 256 * 1024 });
     } catch (err) {
       this.log.push({ method, url, as, refused: (err as Error).message });
-      return refuse(one((err as Error).message, 200));
+      const down = await this.targetDown(`${method} ${pathOf(url)}`);
+      return refuse(one((err as Error).message, 200) + (down ? `. ${down}` : ""));
     }
     this.log.push({ method, url, as, status: res.status, sha256: sha(res.body) });
     const keep = ["content-type", "location", "server", "x-powered-by", "access-control-allow-origin", "access-control-allow-credentials", "www-authenticate", "cache-control"];
@@ -658,7 +693,9 @@ export class Explorer {
     this.claimed.add(key);
     // Only the detail goes to the validator; any "state" or "proven" the model writes is ignored.
     const claim: Claim = { id: `claim:${key}`, class: cls, source: "llm", detail: a.detail };
-    const urls = claimUrls(a.class, a.detail, this.d.config.scope.stagingUrl);
+    const accts = ((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { login?: { url?: string } } | undefined> | undefined;
+    const loginOf = (actor: unknown) => (typeof actor === "string" ? accts?.[actor] : ["a", "b", "c"].map((k) => accts?.[k]).find((x) => x?.login?.url))?.login?.url;
+    const urls = claimUrls(a.class, a.detail, this.d.config.scope.stagingUrl, loginOf);
     const writes = claimWriteMethod(a.class, a.detail);
     let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks };
     let verdict: ClaimVerdict;
@@ -673,6 +710,11 @@ export class Explorer {
     else {
       if (!urls.length) env = { ...env, scope: offline };
       verdict = await validateClaim(claim, env);
+      // A proof can leave the target hung (a server-side fetch that never returns, a blocked worker): find out now.
+      if (urls.length && verdict.state !== "proven") {
+        const down = await this.targetDown(`la preuve ${a.class}`);
+        if (down) verdict = { ...verdict, reason: `${verdict.reason}. ${down}` };
+      }
     }
     this.d.emit("verdict", { claim, verdict, source: "explore" });
     const proven = verdict.state === "proven";
@@ -722,8 +764,11 @@ export function lossStage(v: ClaimVerdict): string {
   return "detail";
 }
 
+/** How long a hung target is waited for before the exploration stops. */
+const TARGET_WAIT_MS = 180_000;
+
 /** Most requests a claim's validator can send, reserved before it runs so a proof is never cut halfway. */
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 24, "weak-credential": 27 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {
@@ -737,6 +782,7 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
     case "user-enum": method = m(d.method) ?? (d.where === "query" ? "GET" : "POST"); break;
     case "priv-escalation": method = m(d.method) ?? "PUT"; break;
     case "account-takeover": method = m(d.method) ?? "PUT"; break;
+    case "no-rate-limit": case "weak-credential": method = "POST"; break;
     case "bfla": method = m(d.method) ?? "GET"; break;
     case "stored-xss": method = m(d.storeMethod) ?? "POST"; break;
     case "injection": case "ssrf": case "lfi":
@@ -748,13 +794,19 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
 }
 
 /** The URLs a claim's validator will request (null: nothing to replay; [] for a file). */
-function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, base?: string): string[] | null {
+function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, base?: string, loginOf?: (actor: unknown) => string | undefined): string[] | null {
   if (cls === "file-match") return typeof d.file === "string" ? [] : null;
+  // These two proofs talk to a login the config declares, never to a URL of the claim.
+  if (cls === "no-rate-limit" || cls === "weak-credential") {
+    const u = loginOf?.(cls === "no-rate-limit" ? d.as : undefined);
+    const abs = u ? resolveExploreUrl(u, base) : null;
+    return abs ? [abs] : null;
+  }
   // Stored XSS mutates storeUrl then reads retrieveUrl: BOTH must clear the scope
   // and the gate before the write, so an off-scope retrieval cannot be discovered
   // only after the mutation.
   if (cls === "stored-xss") {
-    const urls = [d.storeUrl, d.retrieveUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
+    const urls = [d.storeUrl, d.retrieveUrl, d.renderUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
     return urls.length ? urls : null;
   }
   const raw = (cls === "cross-actor" || cls === "injection" || cls === "ssrf" || cls === "dom-xss" || cls === "lfi" || cls === "mass-assignment" || cls === "cors" || cls === "reuse" || cls === "redirect" || cls === "graphql" || cls === "user-enum" || cls === "data-exposure" || cls === "bfla" || cls === "account-takeover") ? d.url : (cls === "jwt-none" || cls === "jwt-forge") ? d.url : (d.request as { url?: unknown } | undefined)?.url;
