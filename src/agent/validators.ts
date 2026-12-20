@@ -1567,7 +1567,9 @@ const exploreCrossWriteValidator: Validator = {
     let objUrl = "";
     try {
       const created = await sendAs({ url: createUrl, method: "POST", headers: json, body }, owner, env, createUrl);
-      const id = ok2xx(created.status) ? createdId(created.body) : undefined;
+      // An object addressed by something other than an id (a slug, a name): detail.idField names it in the create answer.
+      const named = typeof (d as { idField?: unknown }).idField === "string" ? fieldRaw(created.body, (d as { idField: string }).idField) : undefined;
+      const id = !ok2xx(created.status) ? undefined : named !== undefined && named !== null ? String(named) : createdId(created.body);
       if (!id) return no(`the owner's create answered HTTP ${created.status} with no new id: nothing to attack`);
       objUrl = resolveExploreUrl(d.objectUrl.replace(":id", encodeURIComponent(id)), env.stagingUrl) ?? "";
       if (!objUrl || new URL(objUrl).origin !== new URL(createUrl).origin) return no("detail.objectUrl must be on the same origin");
