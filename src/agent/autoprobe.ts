@@ -11,7 +11,7 @@
 // autoClaims is pure (tested without a network); runAutoProbe validates each claim.
 
 import type { Claim, ClaimVerdict, ValidatorEnv } from "./validators.js";
-import { validateClaim, actorToken } from "./validators.js";
+import { validateClaim, actorToken, actorCred } from "./validators.js";
 import { safeFetch } from "../core/net.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import type { SourceRouteHint } from "./source-routes.js";
@@ -107,7 +107,7 @@ export interface AutoProbeResult { proven: ClaimVerdict[]; tried: number }
 /** Validate every auto-generated claim and keep the proven ones. The validators
  * enforce scope, controls and no-false-positive; this only drives them. */
 export async function runAutoProbe(env: ValidatorEnv, input: { endpoints: Endpoint[]; origin?: string }, opts: { maxClaims?: number; idScan?: number } = {}): Promise<AutoProbeResult> {
-  const accounts = (["a", "b", "c"] as const).filter((a) => actorToken(env.options, a));
+  const accounts = (["a", "b", "c"] as const).filter((a) => actorCred(env.options, a));
   const identities = [...new Set((["a", "b", "c"] as const).flatMap((k) => tokenIdentity(actorToken(env.options, k))))];
   const claims = autoClaims({ endpoints: input.endpoints, accounts, origin: input.origin, ownerIds: tokenIdentity(actorToken(env.options, "b")), identities }).slice(0, opts.maxClaims ?? 120);
   // The owner's own objects behind each object route: small ids read as B, kept when the object's owner field holds

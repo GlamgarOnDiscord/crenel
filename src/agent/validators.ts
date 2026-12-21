@@ -39,7 +39,7 @@ import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValu
 import { corsOracle } from "./cors.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
-import { ensureSessions, forgetSession, sessionCookie, sessionToken } from "./sessions.js";
+import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
 import { login, loginAttempt, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
@@ -440,6 +440,12 @@ export function cleanHeaders(h: Record<string, string> | undefined): Record<stri
 }
 
 /** Bearer token of a configured account, from options.authz-matrix.accounts (never from a model). */
+/** The account's session, bearer or cookie, for "is there one" and "are these two the same" (never sent as is). */
+export function actorCred(options: Record<string, unknown>, actor: Actor | undefined): string | undefined {
+  if (!actor || actor === "anon") return undefined;
+  return sessionCredential(((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]);
+}
+
 export function actorToken(options: Record<string, unknown>, actor: Actor | undefined): string | undefined {
   if (!actor || actor === "anon") return undefined;
   return sessionToken(((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]) || undefined;
@@ -484,7 +490,7 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   // An account that declares a login flow is logged in (again) when its token is missing or about to expire.
   if (actor && actor !== "anon") await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl);
   const token = actorToken(env.options, actor);
-  if (actor && actor !== "anon" && !token) throw new Error(`no token configured for account ${actor.toUpperCase()}`);
+  if (actor && actor !== "anon" && !actorCred(env.options, actor)) throw new Error(`no session for account ${actor.toUpperCase()}`);
   // A login that set a cookie next to its bearer needs both: the same session carries them together.
   const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]) : undefined;
   const headers = { ...cleanHeaders(req.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
@@ -595,7 +601,7 @@ const exploreReplayValidator: Validator = {
     }
     // A replay proves a fact (who obtains what). It is a flaw only when a deterministic oracle says so:
     // the marker of an account other than the requester in the body is that account's data.
-    const foreign = (["a", "b", "c"] as const).filter((k) => k !== actor).map((k) => [k, actorMarker(env.options, k)] as const).find(([, m]) => m && includes.includes(m) && res.body.includes(m));
+    const foreign = (["a", "b", "c"] as const).filter((k) => k !== actor).map((k) => [k, actorMarker(env.options, k)] as const).find(([, m]) => m && includes.some((x) => x.includes(m)) && res.body.includes(m));
     const fact = `${actor === "anon" ? "without credentials" : `as account ${actor.toUpperCase()}`}, ${method} ${pathOnly(url)} returns ${includes.map((s) => `"${s.slice(0, 40)}"`).join(", ")}; ${controls.map((c) => c.label).join(" and ")} do not`;
     if (!foreign) {
       // Another account's password (clear or unsalted digest) in the body is that account's credential: a proof on its own.
@@ -627,11 +633,11 @@ const exploreCrossActorValidator: Validator = {
     if (owner === "anon") return no("the owner must be a configured account");
     if (owner === attacker) return no("owner and attacker are the same account");
     const opts = (env.options["authz-matrix"] ?? {}) as AuthzOptions;
-    const ownerToken = actorToken(env.options, owner);
-    if (!ownerToken) return no(`no token for account ${owner.toUpperCase()}: the owner's own read is the baseline`);
+    const ownerToken = actorCred(env.options, owner);
+    if (!ownerToken) return no(`no session for account ${owner.toUpperCase()}: the owner's own read is the baseline`);
     if (attacker !== "anon") {
-      const t = actorToken(env.options, attacker);
-      if (!t) return no(`no token for account ${attacker.toUpperCase()}`);
+      const t = actorCred(env.options, attacker);
+      if (!t) return no(`no session for account ${attacker.toUpperCase()}`);
       const same = sameIdentity(t, ownerToken);
       if (same) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} ${same}: not two tenants`);
     }
@@ -1335,7 +1341,7 @@ const exploreMassAssignValidator: Validator = {
     if (origin(readUrl) !== origin(upUrl)) return no("detail.readUrl must be on the same origin as the update endpoint");
     const actor = parseActor(d.as);
     if (!actor || actor === "anon") return no("need detail.as: a configured account whose own object is updated");
-    if (!actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
+    if (!actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
     if (!["POST", "PUT", "PATCH"].includes(method)) return no(`method ${method}: an update is POST, PUT or PATCH`);
     const bodyType: "json" | "form" = d.bodyType === "form" ? "form" : "json";
@@ -1409,7 +1415,7 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   const url = resolveExploreUrl(d.url, env.stagingUrl);
   if (!url || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("create mode writes only to the declared stagingUrl's origin");
   const actor = parseActor(d.as);
-  if (actor && actor !== "anon" && !actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
+  if (actor && actor !== "anon" && !actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
   const base = d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {};
   const fresh = (u: string) => JSON.parse(JSON.stringify(base).replace(/__UNIQUE__/g, listing ? () => u : () => nonce("u"))) as Record<string, unknown>;
   const create = async (extra: Record<string, unknown> | null) => {
@@ -1463,7 +1469,7 @@ const exploreTakeoverValidator: Validator = {
     const old = declaredPassword(env.options, victim);
     const name = spec ? (spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username) : undefined;
     if (!spec || !old || !name) return no(`account ${victim.toUpperCase()} needs a declared login flow (username and passwordEnv): its own login is the proof, and its password is restored from it`);
-    if (attacker !== "anon" && !actorToken(env.options, attacker)) return no(`no token for account ${attacker.toUpperCase()}`);
+    if (attacker !== "anon" && !actorCred(env.options, attacker)) return no(`no session for account ${attacker.toUpperCase()}`);
     const at = (who: string) => resolveExploreUrl((d.url as string).replace(/:victim/g, encodeURIComponent(who)), env.stagingUrl);
     const url = at(name), ctl = at(`crenel-nonexistent-${randomBytes(6).toString("hex")}`);
     if (!url || !ctl || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the write goes only to the declared stagingUrl's origin");
@@ -1527,7 +1533,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
   if (method !== "PUT" && method !== "PATCH" && method !== "POST") return no(`method ${method}: PUT, PATCH or POST (an object that already exists is never deleted)`);
   const owner = parseActor(d.owner) ?? "b", attacker = parseActor(d.attacker) ?? "a";
   if (owner === "anon" || attacker === "anon" || owner === attacker) return no("owner and attacker must be two configured accounts");
-  const ownerTok = actorToken(env.options, owner), attTok = actorToken(env.options, attacker);
+  const ownerTok = actorCred(env.options, owner), attTok = actorCred(env.options, attacker);
   if (!ownerTok || !attTok) return no(`tokens for accounts ${owner.toUpperCase()} and ${attacker.toUpperCase()} are needed`);
   const same = sameIdentity(attTok, ownerTok);
   if (same) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} ${same}: not two tenants`);
@@ -1576,7 +1582,7 @@ const exploreCrossWriteValidator: Validator = {
     if (method !== "DELETE" && method !== "PUT" && method !== "PATCH") return no(`method ${method}: DELETE, PUT or PATCH`);
     const owner = parseActor(d.owner) ?? "b", attacker = parseActor(d.attacker) ?? "a";
     if (owner === "anon" || attacker === "anon" || owner === attacker) return no("owner and attacker must be two configured accounts");
-    const ownerTok = actorToken(env.options, owner), attTok = actorToken(env.options, attacker);
+    const ownerTok = actorCred(env.options, owner), attTok = actorCred(env.options, attacker);
     if (!ownerTok || !attTok) return no(`tokens for accounts ${owner.toUpperCase()} and ${attacker.toUpperCase()} are needed`);
     const same = sameIdentity(attTok, ownerTok);
     if (same) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} ${same}: not two tenants`);
@@ -1689,7 +1695,7 @@ const exploreePrivEscValidator: Validator = {
     if (!env.scope.isHostAllowed(gate)) return no("off-scope gate host");
     const actor = parseActor(d.as);
     if (!actor || actor === "anon") return no("need detail.as: the account that escalates its own privilege");
-    if (!actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
+    if (!actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
     if (!["POST", "PUT", "PATCH"].includes(method)) return no(`method ${method}: a self-update is POST, PUT or PATCH`);
     const bodyType: "json" | "form" = d.bodyType === "form" ? "form" : "json";
@@ -1748,7 +1754,7 @@ const exploreDataExposureValidator: Validator = {
     if (!url) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url)) return no("off-scope host");
     const actor = parseActor(d.as) ?? "a";
-    if (actor !== "anon" && !actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
+    if (actor !== "anon" && !actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
     // Markers of every account OTHER than the reader (declared, or derived at run time).
     const others = (["a", "b", "c"] as const).filter((k) => k !== actor).map((k) => [k, actorMarker(env.options, k)] as const).filter((x): x is readonly ["a" | "b" | "c", string] => !!x[1]);
     if (others.length < 2) return no("fewer than two other accounts have a marker: declare or derive accounts.<x>.marker so aggregate exposure can be told from a single shared object");
@@ -1802,7 +1808,7 @@ const exploreBflaValidator: Validator = {
     if (!P) return no("no account is flagged accounts.<x>.privileged in the config: declare which account the function is meant for");
     if (P === normal) return no("the privileged and normal accounts are the same");
     if (normal === "anon") return no("the normal account must be a configured account (anonymous is the boundary control)");
-    if (!actorToken(env.options, P) || !actorToken(env.options, normal)) return no(`tokens for ${P.toUpperCase()} and ${normal.toUpperCase()} are needed`);
+    if (!actorCred(env.options, P) || !actorCred(env.options, normal)) return no(`tokens for ${P.toUpperCase()} and ${normal.toUpperCase()} are needed`);
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "GET";
     const isRead = method === "GET" || method === "HEAD";
     if (!isRead && !env.scope.allowActiveTesting) return no(`a ${method} function call changes state: needs allowActiveTesting`);

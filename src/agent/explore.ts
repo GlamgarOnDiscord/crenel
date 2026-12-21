@@ -37,7 +37,7 @@ import { estimateTokens, type Llm } from "./llm.js";
 import { discoverSourceRoutes } from "./source-routes.js";
 import { fence, untrusted, UNTRUSTED_PREAMBLE } from "./untrusted.js";
 import {
-  ACTORS, actorMarker, actorToken, cleanHeaders, insideProject, resolveExploreUrl, validateClaim,
+  ACTORS, actorMarker, actorToken, actorCred, cleanHeaders, insideProject, resolveExploreUrl, validateClaim,
   type Actor, type AuthzOptions, type Claim, type ClaimVerdict, type ExploreRequest, type ValidatorEnv,
 } from "./validators.js";
 import { backendFor, type Backend } from "../toolbox/backend.js";
@@ -355,7 +355,7 @@ export class Explorer {
     const ssrfCb = exOpts.ssrfCallbackHost && exOpts.ssrfCallbackPort
       ? ` Un écouteur hors-bande est configuré (${exOpts.ssrfCallbackHost}:${exOpts.ssrfCallbackPort}): le validateur compose lui-même l'URL de rappel avec un nonce, ne la mets pas dans detail.`
       : "";
-    const accounts = (["a", "b", "c"] as const).filter((k) => actorToken(cfg.options, k)).map((k) => `${k}${actorMarker(this.options, k) ? ` (marqueur présent seulement dans ses objets: ${actorMarker(this.options, k)})` : ""}`);
+    const accounts = (["a", "b", "c"] as const).filter((k) => actorCred(cfg.options, k)).map((k) => `${k}${actorMarker(this.options, k) ? ` (marqueur présent seulement dans ses objets: ${actorMarker(this.options, k)})` : ""}`);
     const b = this.d.budget;
     const tools = [
       `http.request {method?, url, as?, headers?, body?, fresh?}: une requête vers un hôte déclaré (url absolue ou chemin relatif à la cible). as = "a" | "b" | "c" | "anon" (le jeton du compte est ajouté par l'outil; tu ne le vois jamais). Une lecture strictement identique est évitée; mets fresh:true seulement quand une seconde observation est volontaire (stabilité/temps). GET/HEAD seulement${this.d.mode === "full" ? "; une écriture (POST, PUT, PATCH, DELETE) passe par la porte et allowActiveTesting, et l'utilisateur est sollicité à chaque fois" : ""}.`,
@@ -490,7 +490,7 @@ export class Explorer {
     const read = method === "GET" || method === "HEAD";
     const as = r.as ?? "anon";
     if (as !== "anon") await this.sessions();
-    if (as !== "anon" && !actorToken(this.d.config.options, as)) return refuse(`aucun jeton configuré pour le compte ${as.toUpperCase()}`);
+    if (as !== "anon" && !actorCred(this.d.config.options, as)) return refuse(`aucun jeton configuré pour le compte ${as.toUpperCase()}`);
     if (!read) {
       if (this.d.mode !== "full") return refuse(`${method} modifie l'état: seulement en exploration "full"`);
       if (!this.scope.allowActiveTesting) return refuse(`${method} modifie l'état et allowActiveTesting est coupé dans la config`);
@@ -664,18 +664,19 @@ export class Explorer {
    */
   private async deriveAccountMarkers(): Promise<void> {
     const base = this.d.config.scope.stagingUrl;
-    const missing = (["a", "b", "c"] as const).filter((k) => actorToken(this.options, k) && !actorMarker(this.options, k));
+    const missing = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k) && !actorMarker(this.options, k));
     if (!base || !missing.length || this.d.budget.maxRequests < 40) return;
     const am = (this.options["authz-matrix"] ?? {}) as AuthzOptions & { whoami?: unknown };
     const paths = [...new Set([...(typeof am.whoami === "string" ? [am.whoami] : []), ...WHOAMI_PATHS])].slice(0, 6);
-    const withToken = (["a", "b", "c"] as const).filter((k) => actorToken(this.options, k));
+    const withToken = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k));
     const urls = paths.map((p) => resolveExploreUrl(p, base)).filter((u): u is string => !!u && this.scope.isHostAllowed(u));
     if (!urls.length || !(await this.gateFor("explore.http", urls.map((url) => ({ method: "GET", url }))))) return;
     for (const url of urls) {
       if (this.ac.signal.aborted) return;
       const read = async (k: "a" | "b" | "c" | "anon") => {
         const token = k === "anon" ? undefined : actorToken(this.options, k);
-        try { const r = await safeFetch(url, this.scope, { headers: { accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, maxBytes: 64 * 1024 }); return { status: r.status, body: r.body }; }
+        const cookie = k === "anon" ? undefined : sessionCookie(((this.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[k]);
+        try { const r = await safeFetch(url, this.scope, { headers: { accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, maxBytes: 64 * 1024 }); return { status: r.status, body: r.body }; }
         catch { return { status: 0, body: "" }; }
       };
       const reads: Partial<Record<"a" | "b" | "c", { status: number; body: string }>> = {};

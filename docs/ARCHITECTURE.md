@@ -147,8 +147,9 @@ The exploration layer uses the same `login`: an account without a token is
 logged in at the start of a run and again when its JWT is about to expire, so
 its validators reach an API whose tokens live a minute. The session stays in
 memory, held per login declaration of the loaded config, so another run or
-target never reuses it; a cookie the login sets next to its bearer is sent
-with it, and a cookie-only session is not carried there.
+target never reuses it; whatever the login gives is carried: a bearer, a
+session cookie, or both. A cookie-only session has no token to read an
+identity from, and a write behind a CSRF token is not handled.
 
 Several personal emails plus an anonymous denial are not, by themselves, a PII
 proof: a gated member directory can be legitimate. `data-exposure.pii: true`
