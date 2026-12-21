@@ -157,3 +157,14 @@ export function createAssignOracle(input: { field: string; injected: unknown; co
   if (vI === injected) return { verdict: "set", reason: `an object created with "${field}": ${injected} reads back ${vI}, while one created without it reads back ${v0 ?? "(absent)"}: the server stored a field from the request body` };
   return { verdict: "denied", reason: `"${field}" was not taken from the body (read back ${vI}, injected ${injected})` };
 }
+
+/**
+ * Does a field name read as a right, a role, an owner or a balance? A generic
+ * vocabulary, used only to cap severity: an accepted write to an ordinary field
+ * (a title, a note) is proven the same way but is not a flaw by itself.
+ */
+export function privilegeField(name: string): boolean {
+  const last = name.split(".").filter(Boolean).pop() ?? name;
+  const n = last.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return /^(is)?(admin|superuser|staff|root|moderator|owner)$/.test(n) || /(role|permission|privilege|scope|verified|approved|credit|balance|plan|tier|quota|tenant)/.test(n) || /^(owner|user|account|org|organization|tenant)(id)?$/.test(n);
+}

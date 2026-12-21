@@ -27,7 +27,7 @@ import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce } from "./inj
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
-import { traversalPayloads, lfiOracle } from "./lfi.js";
+import { traversalPayloads, pathTraversalPayloads, lfiOracle } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import { crossWriteOracle } from "./xwrite.js";
@@ -35,7 +35,7 @@ import { userEnumOracle } from "./userenum.js";
 import { timingOracle } from "./timing.js";
 import { privEscOracle } from "./privesc.js";
 import { bflaOracle } from "./bfla.js";
-import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle } from "./massassign.js";
+import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
@@ -1232,6 +1232,29 @@ const exploreLfiValidator: Validator = {
   async validate(claim, env) {
     const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
+    // A file named by a path segment: detail.url carries __INJECT__ where the name goes.
+    if (typeof d.url === "string" && d.where === "path") {
+      if (!d.url.includes("__INJECT__")) return no('where:"path" needs __INJECT__ in detail.url where the file name goes');
+      const actor = parseActor(d.as);
+      const at = (seg: string) => resolveExploreUrl(d.url as string, env.stagingUrl)?.replace(/__INJECT__/g, seg);
+      const shown = pathOnly(at("…") ?? d.url);
+      const leads: string[] = [];
+      for (const { payload, marker, what } of pathTraversalPayloads()) {
+        try {
+          const u = at(payload);
+          if (!u) return no("not an http(s) URL");
+          const res = await sendAs({ url: u, method: "GET", as: actor }, actor, env, u);
+          if (lfiOracle({ body: res.body, marker }).verdict !== "proven") continue;
+          // Control: a name that cannot exist, at the same place, must not bring the file's content.
+          const c = at(`crenel-${nonce("lfi")}`)!;
+          const ctl = await sendAs({ url: c, method: "GET", as: actor }, actor, env, c);
+          const r = lfiOracle({ body: res.body, marker, baseline: ctl.body });
+          if (r.verdict !== "proven") { leads.push(r.reason); continue; }
+          return { claimId: claim.id, state: "proven", validator: this.name, reason: `Path traversal in the path of ${shown}: served ${what}${actor === "anon" ? " without credentials" : ""}`, evidence: { request: `GET ${pathOnly(u)}`, response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body), control: `a name that cannot exist -> HTTP ${ctl.status}, no file content` }, ceiling: "high" };
+        } catch (e) { leads.push((e as Error).message); }
+      }
+      return no(leads.length ? `not proven: ${leads.slice(0, 2).join("; ")}` : "no system-file content returned by any traversal payload");
+    }
     if (typeof d.url !== "string" || typeof d.param !== "string") return no("need detail.url and detail.param (the file parameter)");
     const url0 = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
@@ -1349,7 +1372,7 @@ const exploreMassAssignValidator: Validator = {
       } catch (e) { restore = `; WARNING: restoring "${d.field}" failed (${(e as Error).message}), reset it to ${String(v0)} by hand`; }
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     const r = massAssignOracle({ field: d.field, injected: d.value, baseline, control, injectedRead });
-    if (r.verdict === "set") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Mass-assignment at ${pathOnly(upUrl)}: ${r.reason} (whether "${d.field}" should be client-settable is the model's reading)${restore}`, evidence: { request: `${method} ${pathOnly(upUrl)} with {"${d.field}": ${JSON.stringify(d.value)}}, verified by GET ${pathOnly(readUrl)} as ${actor.toUpperCase()}`, response: r.reason }, ceiling: "medium" };
+    if (r.verdict === "set") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Mass-assignment at ${pathOnly(upUrl)}: ${r.reason} (${privilegeField(String(d.field)) ? `whether "${d.field}" should be client-settable is the model's reading` : `"${d.field}" does not name a right, a role or a balance: a field its owner may write is not a flaw by itself`})${restore}`, evidence: { request: `${method} ${pathOnly(upUrl)} with {"${d.field}": ${JSON.stringify(d.value)}}, verified by GET ${pathOnly(readUrl)} as ${actor.toUpperCase()}`, response: r.reason }, ceiling: privilegeField(String(d.field)) ? "medium" : "low" };
     return no(r.reason + restore);
   },
 };
@@ -1412,7 +1435,7 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   if (!control.id || !injected.id) return no(listing ? `a created record was not found in the listing at ${String(d.readUrl)} by its unique value (HTTP ${control.status} / ${injected.status}): nothing to read back` : `the create endpoint did not return a new object's id (HTTP ${control.status}): nothing to read back. If a listing returns the created records, give it as readUrl (without ":id")`);
   const r = createAssignOracle({ field: d.field, injected: d.value, controlRead: control, injectedRead: injected });
   const left = `; two objects were created (ids ${control.id} and ${injected.id}) and left in place: delete them`;
-  if (r.verdict === "set") return { claimId: claim.id, state: "proven", validator: name, reason: `Mass-assignment on create at ${pathOnly(url)}: ${r.reason} (whether "${d.field}" should be client-settable is the model's reading)${left}`, evidence: { request: `POST ${pathOnly(url)} with {"${d.field}": ${JSON.stringify(d.value)}}, read back at ${String(d.readUrl).replace(":id", injected.id)}`, response: `HTTP ${injected.status}\n${excerpt(injected.body)}`, sha256: sha(injected.body), control: `created without the field: id ${control.id}, read back HTTP ${control.status}` }, ceiling: "high" };
+  if (r.verdict === "set") return { claimId: claim.id, state: "proven", validator: name, reason: `Mass-assignment on create at ${pathOnly(url)}: ${r.reason} (${privilegeField(String(d.field)) ? `whether "${d.field}" should be client-settable is the model's reading` : `"${d.field}" does not name a right, a role or a balance: a field its owner may write is not a flaw by itself`})${left}`, evidence: { request: `POST ${pathOnly(url)} with {"${d.field}": ${JSON.stringify(d.value)}}, read back at ${String(d.readUrl).replace(":id", injected.id)}`, response: `HTTP ${injected.status}\n${excerpt(injected.body)}`, sha256: sha(injected.body), control: `created without the field: id ${control.id}, read back HTTP ${control.status}` }, ceiling: privilegeField(String(d.field)) ? "high" : "low" };
   return no(r.reason + left);
 }
 
