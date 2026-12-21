@@ -26,6 +26,8 @@ export function crossWriteOracle(input: {
   afterAnon: Observed;
   attacker: Observed;
   after: Observed;
+  /** A unique value the owner's create carried: an application that answers 200 with its shell page for an object that is gone no longer returns it. */
+  unique?: string;
 }): { verdict: "written" | "anon-written" | "lead" | "denied"; reason: string } {
   const { method, field, before, afterAnon, attacker, after } = input;
   if (!ok2xx(before.status)) return { verdict: "lead", reason: `the owner cannot read its own new object (HTTP ${before.status}): nothing to compare` };
@@ -34,6 +36,10 @@ export function crossWriteOracle(input: {
     if (!ok2xx(afterAnon.status)) return { verdict: "lead", reason: `the owner's read failed after the anonymous control (HTTP ${afterAnon.status}): inconclusive` };
     if (gone(after.status) && ok2xx(attacker.status)) return { verdict: "written", reason: `the object the owner had just created and could read was deleted by the attacker's DELETE (HTTP ${attacker.status}); the owner now gets ${after.status}, while an anonymous DELETE had left it in place` };
     if (gone(after.status)) return { verdict: "lead", reason: `the object is gone but the attacker's DELETE answered HTTP ${attacker.status}: review by hand` };
+    // No 404 for a missing object (a single-page application answers 200 with its shell): the object is gone when
+    // the unique value its owner wrote, still served after the anonymous attempt, is no longer in the owner's read.
+    const u = input.unique;
+    if (u && ok2xx(attacker.status) && before.body.includes(u) && afterAnon.body.includes(u) && !after.body.includes(u)) return { verdict: "written", reason: `the object the owner had just created was deleted by the attacker's DELETE (HTTP ${attacker.status}); the owner's read (HTTP ${after.status}) no longer returns what it had written, while an anonymous DELETE had left it in place` };
     return { verdict: "denied", reason: `the owner still reads its object (HTTP ${after.status}) after the attacker's DELETE (HTTP ${attacker.status})` };
   }
   if (!field) return { verdict: "lead", reason: "a PUT/PATCH needs detail.field: the value the write sets" };

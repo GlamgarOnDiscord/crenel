@@ -1589,8 +1589,11 @@ const exploreCrossWriteValidator: Validator = {
     const createUrl = resolveExploreUrl(d.createUrl, env.stagingUrl);
     if (!createUrl || !env.stagingUrl || new URL(createUrl).origin !== new URL(env.stagingUrl).origin) return no("writes go only to the declared stagingUrl's origin");
     const obj = d.createBody && typeof d.createBody === "object" && !Array.isArray(d.createBody) ? d.createBody : {};
-    const body = JSON.stringify(obj).replace(/__UNIQUE__/g, () => nonce("u"));
+    const unique = JSON.stringify(obj).includes("__UNIQUE__") ? nonce("u") : undefined;
+    const body = JSON.stringify(obj).replace(/__UNIQUE__/g, () => unique ?? "");
     const field = typeof d.field === "string" ? d.field : undefined;
+    // A field named with no value: the write sets a fresh one (JSON drops an undefined value, and nothing would change).
+    if (field && d.value === undefined) (d as { value?: unknown }).value = nonce("w");
     const writeBody = method === "DELETE" ? undefined : JSON.stringify({ ...(d.body && typeof d.body === "object" && !Array.isArray(d.body) ? d.body : {}), ...(field ? { [field]: d.value } : {}) });
     const json = { "content-type": "application/json" };
     let objUrl = "";
@@ -1609,10 +1612,10 @@ const exploreCrossWriteValidator: Validator = {
       const afterAnon = await read();
       const att = await write(attacker);
       const after = await read();
-      const v = crossWriteOracle({ method: method as "DELETE" | "PUT" | "PATCH", field, value: d.value, before, afterAnon, attacker: att, after });
+      const v = crossWriteOracle({ method: method as "DELETE" | "PUT" | "PATCH", field, value: d.value, before, afterAnon, attacker: att, after, unique });
       // Leave nothing behind that the proof created: the owner deletes its object when it still exists.
       let left = "";
-      if (ok2xx(after.status)) {
+      if (ok2xx(after.status) && !(method === "DELETE" && v.verdict === "written")) {
         try { const del = await sendAs({ url: objUrl, method: "DELETE" }, owner, env, objUrl); left = ok2xx(del.status) ? "; the owner then deleted the test object" : `; the test object ${pathOnly(objUrl)} is left in place (owner's DELETE answered ${del.status})`; } catch { left = `; the test object ${pathOnly(objUrl)} is left in place`; }
       }
       const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}${writeBody ? `\n${writeBody.slice(0, 300)}` : ""}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `created by ${owner.toUpperCase()} (HTTP ${created.status}); ${owner.toUpperCase()} read HTTP ${before.status}; anonymous ${method} then ${owner.toUpperCase()} read HTTP ${afterAnon.status}; after ${attacker.toUpperCase()}'s ${method}, ${owner.toUpperCase()} reads HTTP ${after.status}` };

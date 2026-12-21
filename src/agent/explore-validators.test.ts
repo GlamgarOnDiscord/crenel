@@ -1138,3 +1138,29 @@ test("cross-actor-write: an object addressed by a slug is attacked through detai
     assert.equal(v.state, "proven", v.reason);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("cross-actor-write: a field named with no value still gets one, so a PATCH with no owner check is proven", async () => {
+  const notes = new Map<string, { owner: string; content: string }>(); let n = 0;
+  const srv = createServer((req, res) => {
+    const m = /^\/memo\/(\d+)$/.exec(req.url ?? ""); const who = req.headers.authorization;
+    let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+      const J = (st: number, b: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+      if (!who) return J(401, {});
+      if (req.url === "/memo" && req.method === "POST") { const id = String(++n); notes.set(id, { owner: who, content: (JSON.parse(c || "{}") as { content?: string }).content ?? "" }); return J(200, { data: { id: n } }); }
+      const note = m ? notes.get(m[1]!) : undefined;
+      if (!note) return J(404, {});
+      if (req.method === "PATCH") { const b = JSON.parse(c || "{}") as { content?: string }; if (typeof b.content === "string") note.content = b.content; return J(200, { data: note }); } // no owner check
+      if (req.method === "DELETE") { notes.delete(m![1]!); return J(200, true); }
+      return note.owner === who ? J(200, { data: { content: note.content } }) : J(403, {});
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-noval-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: { a: { token: "ta" }, b: { token: "tb" } } } } };
+    const v = await validateClaim(claim("explore.cross-actor-write", { createUrl: "/memo", createBody: { content: "__UNIQUE__" }, objectUrl: "/memo/:id", method: "PATCH", field: "content", owner: "b", attacker: "a" }), env);
+    assert.equal(v.state, "proven", v.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
