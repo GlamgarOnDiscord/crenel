@@ -988,6 +988,12 @@ export function claimSubject(cls: string, detail: Record<string, unknown>, anony
     const at = /"([^"]{1,60})"\s*:\s*"__[A-Z]+__"/.exec(typeof d.bodyTemplate === "string" ? d.bodyTemplate : JSON.stringify(d.bodyTemplate))?.[1];
     if (at && (at === d.param || at === d.field)) delete d.bodyTemplate; else if (at) d.bodyTemplate = `@${at}`;
   }
+  // A GraphQL document is about the argument its marker sits in ("pastes.filter"), whatever else it selects.
+  for (const k of Object.keys(d)) if (/gql$/i.test(k) && typeof d[k] === "string") {
+    const doc = (d[k] as string).replace(/\s+/g, " ").trim();
+    const at = /([A-Za-z_]\w*)\s*\([^()]*?([A-Za-z_]\w*)\s*:\s*"?__[A-Z_]+__/.exec(doc);
+    d[k] = at ? `@${at[1]}.${at[2]}` : doc;
+  }
   // The same claim made without credentials: what is proven for anyone need not be proven again for an account.
   if (anonymous) {
     if (typeof d.as === "string") d.as = "anon";
