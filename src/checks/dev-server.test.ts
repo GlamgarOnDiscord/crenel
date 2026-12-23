@@ -57,3 +57,18 @@ test("dev-server: a page that merely mentions debugging, without the debugger ma
   const found = await run(server);
   assert.ok(!found.some((f) => /Werkzeug/.test(f.title)), "a prose mention of debug is not the debugger");
 });
+
+test("dev-server: a debug error page on a missing path is proven; a plain 404 is not", async () => {
+  const django = `<h1>Page not found <span>(404)</span></h1><p>Using the URLconf defined in <code>shop.urls</code>, Django tried these URL patterns</p><div id="explanation"><p>You're seeing this error because you have <code>DEBUG = True</code> in your Django settings file.</p></div>`;
+  const rails = `<h1>Routing Error</h1><pre>/srv/app/vendor/bundle/ruby/3.2.0/gems/actionpack-7.1.2/lib/action_dispatch/middleware/debug_exceptions.rb:31:in 'call'\n/srv/app/vendor/bundle/ruby/3.2.0/gems/railties-7.1.2/lib/rails/rack/logger.rb:37:in 'call_app'</pre>`;
+  for (const [body, what] of [[django, /Django debug mode/], [rails, /Ruby stack trace/]] as const) {
+    const found = await run(serve((url) => (url === "/" ? { status: 200, body: "home" } : { status: 404, body })));
+    assert.equal(found.length, 1);
+    assert.match(found[0]!.title, what);
+    assert.equal(found[0]!.severity, "medium");
+    assert.equal(found[0]!.state, "proven");
+  }
+  assert.equal((await run(serve((url) => (url === "/" ? { status: 200, body: "home" } : { status: 404, body: "<h1>Not Found</h1><p>The requested URL was not found on this server.</p>" })))).length, 0);
+  // A site that answers every path with its application shell (HTTP 200) is not an error page.
+  assert.equal((await run(serve(() => ({ status: 200, body: django })))).length, 0);
+});

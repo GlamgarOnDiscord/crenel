@@ -7,6 +7,7 @@
 import { randomBytes } from "node:crypto";
 import type { Check, CheckContext, Finding } from "../core/types.js";
 import { safeFetch } from "../core/net.js";
+import { stackTrace } from "../agent/trace.js";
 
 const DEV_FIX = "Serve the production build (vite build / next build && next start), never the dev server, and bind dev servers to localhost.";
 const PROBES: { path: string; what: string; signature: RegExp; headers?: Record<string, string>; risk?: string; fix?: string }[] = [
@@ -24,6 +25,19 @@ const PROBES: { path: string; what: string; signature: RegExp; headers?: Record<
     risk: "Every unhandled error renders a traceback with source and local variables, and with evalex on (Flask's default under debug=True) a PIN-protected Python console; a leaked or derived PIN is code execution.",
     fix: "Run with debug off in production (FLASK_DEBUG=0, app.run(debug=False) or a WSGI server such as gunicorn), and never wrap the app in Werkzeug's DebuggedApplication outside local development." },
 ];
+
+// A framework's debug error page: what it answers to a path that does not exist.
+// The page of a debug build names itself (Django) or carries the stack trace of
+// the routing failure (Rails, Symfony, Spring with traces on); a production 404
+// carries neither.
+const DEBUG_PAGES: { what: string; signature: RegExp; fix: string }[] = [
+  { what: "Django debug mode", signature: /You're seeing this error because you have <code>DEBUG = True<\/code>/, fix: "Set DEBUG = False in the deployed settings and set ALLOWED_HOSTS; errors then answer with a plain 404/500 page." },
+];
+export function debugPage(body: string): { what: string; evidence: string; fix: string } | null {
+  for (const d of DEBUG_PAGES) if (d.signature.test(body)) return { what: d.what, evidence: `${d.what} error page`, fix: d.fix };
+  const t = stackTrace(body);
+  return t ? { what: `${t.runtime} stack trace on a missing page`, evidence: `${t.frames} frame(s), e.g. ${t.sample}`, fix: "Turn the framework's debug or development mode off in the deployed build, so an error answers with a plain page and the trace goes to the logs." } : null;
+}
 
 export const devServer: Check = {
   name: "dev-server",
@@ -49,6 +63,19 @@ export const devServer: Check = {
         regressionHint: `After deploy, ${p.path} must return 404.`,
       });
     }
+    const missing = `/crenel-${randomBytes(5).toString("hex")}`;
+    try {
+      const res = await safeFetch(base + missing, ctx.scope, { maxBytes: 256 * 1024 });
+      const page = res.status >= 400 ? debugPage(res.body) : null;
+      if (page) out.push({
+        id: "dev-server:debug-error-page", check: "dev-server", title: `${page.what} on ${new URL(base).host}: error pages show the application's internals`, severity: "medium", state: "proven",
+        location: base + missing,
+        description: `A path that does not exist answers HTTP ${res.status} with a debug error page (${page.evidence}). Such a page lists routes, file paths, versions and, on an unhandled error, source lines and settings.`,
+        remediation: page.fix,
+        proof: { method: "GET of a random path that cannot exist; the debug page is recognised by what only a debug build prints", replay: `curl -s '${base}${missing}' | head -c 600`, evidence: `HTTP ${res.status}, ${page.evidence}` },
+        regressionHint: "After deploy, a missing path must answer with a plain 404 page.",
+      });
+    } catch { /* host down */ }
     ctx.log(`dev-server: ${out.length} finding(s)`);
     return out;
   },

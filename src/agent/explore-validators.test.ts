@@ -474,6 +474,36 @@ test("cors: a server reflecting any origin with credentials is proven; a fixed a
   }
 });
 
+test("error-disclosure: a read that answers with its stack trace is proven; an error message, an echo, or a page that always prints one is not", async () => {
+  const trace = `Traceback (most recent call last):\n  File "/srv/app/shop/views.py", line 32, in detail\n    item = Item.objects.get(sku=sku)\nshop.models.DoesNotExist: Item matching query does not exist.`;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://x");
+    const send = (status: number, body: string) => { res.writeHead(status, { "content-type": "application/json" }); res.end(body); };
+    if (u.pathname === "/items/A1/" || u.pathname === "/") return send(200, JSON.stringify({ sku: "A1" }));
+    if (u.pathname.startsWith("/items/")) return send(200, JSON.stringify(trace.split("\n")));          // the trace, served with HTTP 200
+    if (u.pathname.startsWith("/orders/")) return send(500, JSON.stringify({ error: "Internal Server Error" })); // a message, no trace
+    if (u.pathname === "/echo") return send(500, u.searchParams.get("q") ?? "");                                 // an echo
+    if (u.pathname.startsWith("/docs/")) return send(200, `how to read a trace:\n${trace}`);                    // content
+    if (u.pathname === "/crash") return send(500, trace);
+    send(404, "{}");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-trace-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const run = (detail: Record<string, unknown>) => validateClaim(claim("explore.error-disclosure", detail), env);
+    const ok = await run({ url: "/items/zz/", control: "/items/A1/" });
+    assert.equal(ok.state, "proven", ok.reason); assert.equal(ok.ceiling, "low");
+    assert.equal((await run({ url: "/crash" })).state, "proven", "an error status needs no control on the same route");
+    assert.match((await run({ url: "/items/zz/" })).reason, /SAME route/, "HTTP 200 without a same-route control");
+    assert.match((await run({ url: "/items/zz/", control: "/" })).reason, /SAME route/);
+    assert.match((await run({ url: "/orders/zz/", control: "/orders/1/" })).reason, /no stack trace/);
+    assert.match((await run({ url: `/echo?q=${encodeURIComponent(trace)}` })).reason, /echo/);
+    assert.match((await run({ url: "/docs/a/", control: "/docs/b/" })).reason, /whatever is asked/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("redirect: a route that redirects to the ?next= value is proven; one that ignores it is not", async () => {
   for (const vulnerable of [true, false]) {
     const srv = createServer((req, res) => {

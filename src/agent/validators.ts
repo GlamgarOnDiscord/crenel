@@ -37,6 +37,7 @@ import { privEscOracle } from "./privesc.js";
 import { bflaOracle } from "./bfla.js";
 import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
+import { traceOracle } from "./trace.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
@@ -1925,6 +1926,37 @@ const exploreCorsValidator: Validator = {
   },
 };
 
+/* ---------------- explore.error-disclosure ---------------- */
+// A stack trace served in an error response. The validator replays the read
+// that fails and a request that does not (detail.control, else the site root);
+// traceOracle proves it from the shape of the frames, with the request's own
+// text and the control as negatives. Read-only. See trace.test.ts.
+const exploreErrorDisclosureValidator: Validator = {
+  class: "explore.error-disclosure",
+  name: "stack trace in an error response",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; control?: unknown; as?: unknown };
+    const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
+    if (typeof d.url !== "string") return no("need detail.url (the read that fails)");
+    const url = resolveExploreUrl(d.url, env.stagingUrl);
+    const control = resolveExploreUrl(typeof d.control === "string" ? d.control : "/", env.stagingUrl);
+    if (!url || !control) return no("not an http(s) URL");
+    if (!env.scope.isHostAllowed(url) || !env.scope.isHostAllowed(control)) return no("off-scope host");
+    if (url === control) return no("detail.control must be another request: one that does not fail");
+    const actor = (typeof d.as === "string" ? d.as : "anon") as Actor;
+    const read = async (u: string) => { const r = await sendAs({ method: "GET", url: u }, actor, env, u); return { status: r.status, body: r.body }; };
+    let probe, ctl = null;
+    try { probe = await read(url); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    try { ctl = await read(control); } catch { /* the oracle refuses without a control */ }
+    // Same route: same path with another query, or a sibling under the same parent (/items/1 and /items/zz).
+    const parent = (u: string) => { const x = new URL(u); return x.origin + x.pathname.replace(/\/+$/, "").replace(/\/[^/]*$/, "/"); };
+    const sameRoute = typeof d.control === "string" && parent(url) === parent(control) && parent(url) !== new URL(url).origin + "/";
+    const v = traceOracle({ probe, control: ctl, sent: `GET ${url}\n${(() => { try { return decodeURIComponent(url); } catch { return ""; } })()}`, sameRoute });
+    if (v.verdict !== "proven") return no(v.reason);
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stack trace disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(url)} (control: GET ${pathOnly(control)})`, response: v.hit!.sample }, ceiling: "low" };
+  },
+};
+
 /* ---------------- explore.reuse ---------------- */
 // Business logic: a single-use artifact (coupon, credit, invite) applied more
 // than once. The validator replays the SAME application twice and an invalid one
@@ -2249,7 +2281,7 @@ const exploreWeakCredentialValidator: Validator = {
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 
