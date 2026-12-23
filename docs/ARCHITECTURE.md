@@ -186,8 +186,9 @@ write that answers 2xx and changes nothing, or a probe that found no signal is
 not a refusal: it stays a lead. An unproven claim on the route of a proven
 finding of the same class (or a read claim next to a proven read: `replay`,
 `cross-actor`, `data-exposure`) is a repeat and is only counted
-(`superseded`). A lead the model noted is never dropped. None of this touches
-what is proven. What a run left on the target and could not take back (a test
+(`superseded`). A lead the model noted is never dropped. A proof is never
+dropped either; the same proof made twice (same class, same route, the
+validator's same words) is one finding, the more severe kept. What a run left on the target and could not take back (a test
 object the model created, an account a sign-up probe made) is neither: it is
 listed under `residue`, for whoever cleans the staging box.
 

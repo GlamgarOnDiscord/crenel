@@ -140,7 +140,7 @@ export interface ExploreResult {
   found: ExploreItem[];
   /** Negative results: tested, the application held. */
   refuted: RefutedClaim[];
-  /** Unproven items dropped because a proven finding covers the same route and kind. */
+  /** Items counted once: an unproven one a proven finding covers (same route and kind), and a proof made twice. */
   superseded: number;
   /** What the exploration left on the target (test objects, accounts): to clean up, never a finding. */
   residue: string[];
@@ -839,10 +839,19 @@ export function triageLeads(found: ExploreItem[]): { kept: ExploreItem[]; refute
   const proven = found.filter((x) => x.f.state === "proven").map((x) => ({ route: routeOf(x.f.location), kind: kindOf(x.f.id) }));
   const kept: ExploreItem[] = [], refuted: RefutedClaim[] = [];
   const tested = new Set<string>();
+  const provenOnce = new Map<string, number>();
   let superseded = 0;
   for (const x of found) {
-    if (x.f.state === "proven") { kept.push(x); continue; }
     const route = routeOf(x.f.location), kind = kindOf(x.f.id);
+    if (x.f.state === "proven") {
+      // The same proof twice (same class, same route, the validator's same words) is one finding: the more severe is kept.
+      const same = x.v?.reason ? `${kind} ${route} ${x.v.reason}` : null;
+      const first = same ? provenOnce.get(same) : undefined;
+      if (first === undefined) { if (same) provenOnce.set(same, kept.length); kept.push(x); continue; }
+      if (SEV_RANK[x.f.severity] > SEV_RANK[kept[first]!.f.severity]) kept[first] = x;
+      superseded++;
+      continue;
+    }
     if (x.v?.refuted) { refuted.push({ title: x.f.title, location: x.f.location, reason: one(x.v.reason, 300) }); continue; }
     if (proven.some((p) => p.route === route && (p.kind === kind || (READ_KINDS.has(p.kind) && READ_KINDS.has(kind))))) { superseded++; continue; }
     // The same claim tested twice with the same verdict is one thing to read.

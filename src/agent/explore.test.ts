@@ -430,6 +430,21 @@ test("explore: \"done\" ends the exploration when nothing documented is left and
   } finally { t.close(); }
 });
 
+test("triageLeads: the same proof made twice is one finding, the more severe kept; another route or another verdict is another finding", () => {
+  const item = (id: string, severity: "low" | "high", location: string, reason?: string) => ({ f: { id, check: "explore", title: id, severity, state: "proven" as const, location, description: "", remediation: "" }, ...(reason ? { v: { claimId: id, state: "proven" as const, reason, validator: "v" } } : {}) });
+  const r = triageLeads([
+    item("explore:user-enum:1", "low", "POST /login", "the endpoint answers an existing username differently"),
+    item("explore:user-enum:2", "high", "POST /login", "the endpoint answers an existing username differently"),
+    item("explore:user-enum:3", "low", "POST /reset", "the endpoint answers an existing username differently"),
+    item("explore:injection:4", "high", "GET /items?q=1", "SQL injection in query q"),
+    item("explore:injection:5", "high", "GET /items?q=1", "SQL injection in query sort"),
+    item("explore:replay:6", "high", "GET /a"),
+    item("explore:replay:7", "high", "GET /a"), // no verdict to compare: never merged
+  ]);
+  assert.deepEqual(r.kept.map((x) => x.f.id), ["explore:user-enum:2", "explore:user-enum:3", "explore:injection:4", "explore:injection:5", "explore:replay:6", "explore:replay:7"]);
+  assert.equal(r.superseded, 1);
+});
+
 test("triageLeads: a refuted claim and a repeat of a proven finding are not leads; what could not be tested stays one", () => {
   const item = (id: string, state: "proven" | "unproven", location: string, v?: { refuted?: true; reason?: string }) => ({ f: { id, check: "explore", title: id, severity: "medium" as const, state, location, description: "", remediation: "" }, v: v ? { claimId: id, state, validator: "x", reason: v.reason ?? "r", refuted: v.refuted } : undefined });
   const r = triageLeads([
