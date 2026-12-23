@@ -9,7 +9,7 @@ import { ConfigSchema } from "../core/config.js";
 import { AgentRun } from "./run.js";
 import { StateStore } from "./state.js";
 import { estimateTokens, scriptedLlm } from "./llm.js";
-import { claimWriteMethod, parseTurn, resolveExploreMode, triageLeads } from "./explore.js";
+import { claimSubject, claimWriteMethod, parseTurn, resolveExploreMode, triageLeads } from "./explore.js";
 import type { Backend } from "../toolbox/backend.js";
 
 // A small multi-tenant API whose flaw no check's schema describes: an export
@@ -428,6 +428,34 @@ test("explore: \"done\" ends the exploration when nothing documented is left and
     assert.equal(t.llm.prompts.length, 1);
     assert.equal(events(t.run, "explore.resumed").length, 0);
   } finally { t.close(); }
+});
+
+test("explore: a claim already proven is not replayed when only its sample values change", async () => {
+  const claim = (expect: string[]) => ({ tool: "claim.submit", args: { class: "replay", title: "A reads B's billing statement", severity: "critical", reasoning: "query-param id", detail: { request: { url: "/rpc/billing.getStatement?statement=stm_b_19", as: "a" }, expect: { status: 200, bodyIncludes: expect }, id: "stm_b_19" } } });
+  const t = await setup({ script: [turn([claim(["acct_b_marker"])]), turn([claim(["acct_b"])], true)] });
+  try {
+    await t.run.start();
+    assert.equal(t.store.findings().items.filter((x) => x.check === "explore").length, 1);
+    assert.deepEqual(events(t.run, "explore.tool").map((e) => e.result), ["replay -> proven", "already proven"]);
+    assert.equal(t.hits.filter((h) => h === "GET /rpc/billing.getStatement?statement=stm_b_19 anon").length, 1, "the negative control went out once");
+  } finally { t.close(); }
+});
+
+test("claimSubject: sample values do not make another claim; another route, parameter, account or unknown field does", () => {
+  const same = (cls: string, a: Record<string, unknown>, b: Record<string, unknown>) => assert.equal(claimSubject(cls, a), claimSubject(cls, b));
+  const other = (cls: string, a: Record<string, unknown>, b: Record<string, unknown>) => assert.notEqual(claimSubject(cls, a), claimSubject(cls, b));
+  same("injection", { url: "/search", param: "q", where: "query", value: "apple", method: "get" }, { method: "GET", url: "/search", param: "q", where: "query", value: "pear", as: "anon" });
+  same("user-enum", { url: "/login", method: "POST", existing: "ann", field: "username", password: "x", where: "json" }, { url: "/login", method: "POST", existing: "bob", field: "username", password: "y", where: "json" });
+  same("mass-assignment", { mode: "create", url: "/users", update: { email: "a@x.test" }, field: "role", value: "admin", as: "a" }, { mode: "create", url: "/users", update: { email: "b@x.test" }, field: "role", value: "owner", as: "a" });
+  same("jwt-forge", { url: "/me" }, { url: "/me", as: "a", override: { sub: "admin" } });
+  other("jwt-forge", { url: "/me" }, { url: "/me", as: "anon" });
+  other("injection", { url: "/search", param: "q" }, { url: "/search", param: "sort" });
+  other("injection", { url: "/search", param: "q" }, { url: "/find", param: "q" });
+  other("injection", { url: "/search", param: "q" }, { url: "/search", param: "q", as: "a" });
+  other("injection", { url: "/graphql", gql: "{ a(x:\"__INJECT__\") }" }, { url: "/graphql", gql: "{ b(y:\"__INJECT__\") }" });
+  other("weak-credential", { url: "/login", username: "admin" }, { url: "/login", username: "ops" });
+  other("file-match", { file: "a.js", line: 3 }, { file: "b.js", line: 3 });
+  other("cross-actor", { url: "/notes/1", attacker: "a", owner: "b" }, { url: "/notes/1", attacker: "anon", owner: "b" });
 });
 
 test("triageLeads: the same proof made twice is one finding, the more severe kept; another route or another verdict is another finding", () => {

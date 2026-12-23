@@ -207,6 +207,8 @@ export class Explorer {
   private readonly funnel: Record<string, { submitted: number; proven: number; lost: Record<string, number> }> = {};
   private notedLeads = 0;
   private residue: string[] = [];
+  private provenSubjects = new Set<string>();
+  private repeatedProofs = 0;
   private duplicateReads = 0;
   private readonly readCache = new Map<string, string>();
   // The config's options, with account markers derived at run time where none is declared.
@@ -349,6 +351,7 @@ export class Explorer {
       `${proven} prouvé(s) par un validateur générique, ${this.found.length - proven} piste(s) gardée(s)`,
       ...(triage.refuted.length || triage.superseded ? [`${triage.refuted.length} affirmation(s) testée(s) et réfutée(s) (l'application a tenu), ${triage.superseded} doublon(s) d'un constat prouvé écarté(s)`] : []),
       ...(this.duplicateReads ? [`${this.duplicateReads} lecture(s) identique(s) évitée(s), budget conservé`] : []),
+      ...(this.repeatedProofs ? [`${this.repeatedProofs} affirmation(s) déjà prouvée(s) non rejouée(s)`] : []),
       ...(this.residue.length ? [`${this.residue.length} élément(s) laissé(s) sur la cible, à nettoyer: ${this.residue.slice(0, 6).join(" · ")}`] : []),
       ...(funnelLine ? [`entonnoir: ${funnelLine}${this.notedLeads ? ` · ${this.notedLeads} piste(s) notée(s) sans claim` : ""}`] : this.notedLeads ? [`entonnoir: aucune claim, ${this.notedLeads} piste(s) notée(s)`] : []),
       ...(this.stopped ? [`arrêt: ${this.stopped}`] : []),
@@ -752,6 +755,9 @@ export class Explorer {
     const cls = CLAIM_CLASSES[a.class];
     const key = `explore:${a.class}:${sha(JSON.stringify(canonical(a.detail))).slice(0, 12)}`;
     if (this.claimed.has(key)) return { text: "affirmation déjà soumise", summary: "duplicate claim" };
+    // The same claim with other sample values, already proven: nothing to replay, and it does not count.
+    const subject = claimSubject(a.class, a.detail);
+    if (this.provenSubjects.has(subject)) { this.repeatedProofs++; return { text: "déjà prouvé: même classe, même cible, même point d'entrée, seules les valeurs d'exemple changent. Rien n'a été rejoué et l'affirmation n'est pas comptée; passe à autre chose.", summary: "already proven" }; }
     if (this.claimed.size >= MAX_CLAIMS) return refuse(`au plus ${MAX_CLAIMS} affirmations par exploration`);
     this.claimed.add(key);
     // Only the detail goes to the validator; any "state" or "proven" the model writes is ignored.
@@ -785,6 +791,7 @@ export class Explorer {
     this.d.emit("verdict", { claim, verdict, source: "explore" });
     if (verdict.left) this.leave(verdict.left);
     const proven = verdict.state === "proven";
+    if (proven) this.provenSubjects.add(subject);
     const fc = (this.funnel[a.class] ??= { submitted: 0, proven: 0, lost: {} });
     fc.submitted++;
     if (proven) fc.proven++;
@@ -954,6 +961,23 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
   // Mass-assignment reads the object back (with the actor's token): that URL is checked too.
   const read = cls === "mass-assignment" && typeof d.readUrl === "string" ? resolveExploreUrl(d.readUrl, base) : null;
   return read && read !== u ? [u, read] : [u];
+}
+
+/** The keys of a claim's detail that only carry sample values: the baseline a probe starts from, the known name
+ * an enumeration compares with, the body a create is sent with, what the answer is expected to hold. */
+const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "override", "expect", "control", "timing"]);
+/** The classes whose validator acts as account A when the claim names no account; the others act without credentials. */
+const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure"]);
+
+/** What a claim is about, apart from its sample values: its class and every other field of its detail, with the
+ * account it acts as written out. Two claims with one subject ask a validator for the same proof. Pure. Any field
+ * this does not know keeps two claims apart, so a claim is never mistaken for another one. */
+export function claimSubject(cls: string, detail: Record<string, unknown>): string {
+  const d: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(detail)) if (!SAMPLE_KEYS.has(k)) d[k] = v;
+  if (typeof d.as !== "string" && d.request === undefined && d.attacker === undefined) d.as = ACTS_AS_A.has(cls) ? "a" : "anon";
+  if (typeof d.method === "string") d.method = d.method.toUpperCase();
+  return `${cls} ${JSON.stringify(canonical(d))}`;
 }
 
 function canonical(x: unknown): unknown {

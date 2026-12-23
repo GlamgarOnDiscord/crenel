@@ -192,6 +192,12 @@ validator's same words) is one finding, the more severe kept. What a run left on
 object the model created, an account a sign-up probe made) is neither: it is
 listed under `residue`, for whoever cleans the staging box.
 
+A claim already proven is not replayed when only its sample values change (the
+baseline value of a probe, the known name an enumeration compares with, the
+body a create is sent with): it costs no request and does not count towards the
+thirty claims of an exploration. Any other difference in the detail (route,
+parameter, account, a field this rule does not know) makes it another claim.
+
 The injection validator stops probing a parameter the target no longer answers:
 when its first request times out, or after two timeouts in a row. A probe left
 unanswered stays queued on the target, and a server that handles one request at
