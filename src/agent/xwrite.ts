@@ -42,7 +42,7 @@ export function crossWriteOracle(input: {
     if (u && ok2xx(attacker.status) && ok2xx(after.status) && before.body.includes(u) && afterAnon.body.includes(u) && !after.body.includes(u)) return { verdict: "written", reason: `the object the owner had just created was deleted by the attacker's DELETE (HTTP ${attacker.status}); the owner's read (HTTP ${after.status}) no longer returns what it had written, while an anonymous DELETE had left it in place` };
     return { verdict: "denied", reason: `the owner still reads its object (HTTP ${after.status}) after the attacker's DELETE (HTTP ${attacker.status})` };
   }
-  if (!field) return { verdict: "lead", reason: "a PUT/PATCH needs detail.field: the value the write sets" };
+  if (!field) return { verdict: "lead", reason: "a PUT, PATCH or POST needs detail.field: the value the write sets" };
   const want = canonical(input.value);
   const v0 = fieldValue(before.body, field);
   if (v0 === undefined) return { verdict: "lead", reason: `"${field}" is not in the owner's read: cannot see a change` };

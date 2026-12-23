@@ -171,12 +171,16 @@ without a claim and the model's requests per account. A low recall shows there
 where it is lost.
 
 **Leads are what a human should read.** An unproven claim whose validator ran
-its test to the end and saw the application hold (the attacker was refused,
-nothing was written, nothing was reflected) is a negative result: it leaves the
-findings and is listed in `explore.end` under `refuted`, with the validator's
-reason. An unproven item on the route of a proven finding of the same kind is a
-repeat and is only counted (`superseded`). A claim that could not be tested, or
-whose answer was ambiguous, stays a lead. None of this touches what is proven.
+its test to the end and saw an explicit refusal (401, 403 or 404 to the
+attacker, the same answer for a known and an unknown name, no secret in the
+served file) is a negative result: it leaves the findings and is listed in
+`explore.end` under `refuted`, with the validator's reason. A server error, a
+write that answers 2xx and changes nothing, or a probe that found no signal is
+not a refusal: it stays a lead. An unproven claim on the route of a proven
+finding of the same class (or a read claim next to a proven read: `replay`,
+`cross-actor`, `data-exposure`) is a repeat and is only counted
+(`superseded`). A lead the model noted is never dropped. None of this touches
+what is proven.
 
 A claim whose validator writes (mass-assignment, reuse, stored XSS, an injection
 or SSRF in a body) is gated as a write with its real method: only in `full`

@@ -74,8 +74,9 @@ export interface ClaimVerdict {
   evidence?: Evidence;
   /** The highest severity this proof supports (generic validators): a model's severity is capped to it. */
   ceiling?: Severity;
-  /** Unproven because the test ran to its end and the application held (the attacker was refused, nothing was
-   * written, nothing came back): a negative result, not a lead. Never set when the test could not be run. */
+  /** Unproven because the test ran to its end and the application explicitly refused (401, 403 or 404 to the
+   * attacker, the same answer for a known and an unknown name, no secret in a served file): a negative result,
+   * not a lead. Never set when the test could not be run, nor on a server error or an ambiguous answer. */
   refuted?: true;
 }
 
@@ -676,7 +677,7 @@ const exploreCrossActorValidator: Validator = {
       request: reqLine("GET", url, attacker), response: `HTTP ${attackerRes.status}\n${excerpt(attackerRes.body)}`, sha256: sha(attackerRes.body),
       control: `GET ${ctl} -> HTTP ${controlRes.status}; owner (${owner.toUpperCase()}) -> HTTP ${ownerRes.status}, sha256 ${sha(ownerRes.body).slice(0, 12)}`,
     };
-    if (o.verdict !== "leak") return refute(no(o.reason, o.verdict === "lead" ? evidence : undefined), o.verdict === "denied");
+    if (o.verdict !== "leak") return refute(no(o.reason, o.verdict === "lead" ? evidence : undefined), o.verdict === "denied" && DENY.has(attackerRes.status));
     // Without a marker the leak rests on "same body as the owner". That holds only for a URL that names one object:
     // on a collection or a "my …" route every caller gets their own scope, and two empty or default scopes are equal.
     if (!(marker && attackerRes.body.includes(marker))) {
@@ -1049,7 +1050,7 @@ const exploreInjectionValidator: Validator = {
         } catch (e) { leads.push(`timing probe failed: ${(e as Error).message}`); }
       }
     }
-    return refute(no(leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)", ev(leads.slice(0, 2).join(" | "))), !leads.length);
+    return no(leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)", ev(leads.slice(0, 2).join(" | ")));
   },
 };
 
@@ -1184,7 +1185,7 @@ const exploreStoredXssValidator: Validator = {
     // The probe stays stored: it is inert (onload=1 runs no code), and the result says where to delete it.
     const left = `; the inert probe "${payload}" stays in the record stored via ${pathOnly(sUrl)}: delete it, or point storeUrl at a disposable record`;
     if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stored XSS: markup stored via ${pathOnly(sUrl)} is served unescaped at ${pathOnly(rUrl)}${left}`, evidence: { request: `store ${pathOnly(sUrl)} → serve ${pathOnly(rUrl)}`, response: r.reason }, ceiling: "high" };
-    return refute(no((r.verdict === "lead" ? `${r.reason} (stored but check escaping/context)` : "the stored marker is not served unescaped") + left), r.verdict !== "lead");
+    return no((r.verdict === "lead" ? `${r.reason} (stored but check escaping/context)` : "the stored marker is not served unescaped") + left);
   },
 };
 
@@ -1573,7 +1574,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}\n${sent.slice(0, 300)}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `${owner.toUpperCase()} read ${pathOnly(readUrl)} before: HTTP ${before.status}; after the same write with no credentials: HTTP ${afterAnon.status}; after the attacker's: HTTP ${after.status}` };
     if (v.verdict === "written") return { claimId: claim.id, state: "proven", validator: name, reason: `Account ${attacker.toUpperCase()} changes ${owner.toUpperCase()}'s existing object (${owner.toUpperCase()} reads it at ${pathOnly(readUrl)}) through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "high" };
     if (v.verdict === "anon-written") return { claimId: claim.id, state: "proven", validator: name, reason: `No credentials at all change ${owner.toUpperCase()}'s existing object through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "critical" };
-    return refute(no(v.reason + left, evidence), v.verdict === "denied");
+    return refute(no(v.reason + left, evidence), v.verdict === "denied" && DENY.has(att.status) && ok2xx(after.status));
   } catch (e) { return no(`request failed: ${(e as Error).message}`); }
 }
 
@@ -1590,6 +1591,8 @@ const exploreCrossWriteValidator: Validator = {
     if (method !== "DELETE" && method !== "PUT" && method !== "PATCH" && method !== "POST") return no(`method ${method}: DELETE, PUT, PATCH or POST`);
     // Some APIs create with PUT and update with POST: the claim says so, the proof is the same.
     const createMethod = typeof (d as { createMethod?: unknown }).createMethod === "string" && (d as { createMethod: string }).createMethod.toUpperCase() === "PUT" ? "PUT" : "POST";
+    const cm = (d as { createMethod?: unknown }).createMethod;
+    if (cm !== undefined && (typeof cm !== "string" || !/^(post|put)$/i.test(cm))) return no("detail.createMethod: POST or PUT");
     const owner = parseActor(d.owner) ?? "b", attacker = parseActor(d.attacker) ?? "a";
     if (owner === "anon" || attacker === "anon" || owner === attacker) return no("owner and attacker must be two configured accounts");
     const ownerTok = actorCred(env.options, owner), attTok = actorCred(env.options, attacker);
@@ -1631,7 +1634,7 @@ const exploreCrossWriteValidator: Validator = {
       const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}${writeBody ? `\n${writeBody.slice(0, 300)}` : ""}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `created by ${owner.toUpperCase()} (HTTP ${created.status}); ${owner.toUpperCase()} read HTTP ${before.status}; anonymous ${method} then ${owner.toUpperCase()} read HTTP ${afterAnon.status}; after ${attacker.toUpperCase()}'s ${method}, ${owner.toUpperCase()} reads HTTP ${after.status}` };
       if (v.verdict === "written") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Account ${attacker.toUpperCase()} ${method === "DELETE" ? "deletes" : "changes"} ${owner.toUpperCase()}'s object at ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "high" };
       if (v.verdict === "anon-written") return { claimId: claim.id, state: "proven", validator: this.name, reason: `No credentials at all ${method === "DELETE" ? "delete" : "change"} ${owner.toUpperCase()}'s object at ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "critical" };
-      return refute(no(v.reason + left, evidence), v.verdict === "denied");
+      return refute(no(v.reason + left, evidence), v.verdict === "denied" && DENY.has(att.status) && ok2xx(after.status));
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }
   },
 };
@@ -1682,7 +1685,7 @@ const exploreUserEnumValidator: Validator = {
     const r = userEnumOracle({ existingName: existing, absentName1: a1, absentName2: a2, existing: rE, absent1: rA1, absent2: rA2 });
     const evidence: Evidence = { request: `${method} ${pathOnly(url0)} with an existing vs two non-existing usernames`, response: r.reason, control: `existing "${existing}" -> HTTP ${rE.status}; non-existing -> HTTP ${rA1.status} and ${rA2.status} (identical)` };
     if (r.verdict === "enum") return { claimId: claim.id, state: "proven", validator: this.name, reason: `User enumeration at ${pathOnly(url0)}: ${r.reason}`, evidence, ceiling: "low" };
-    return refute(no(r.reason, evidence), r.verdict === "denied");
+    return refute(no(r.reason, evidence), r.verdict === "denied" && [rE, rA1, rA2].every((x) => x.status < 500 && x.status !== 429));
   },
 };
 
@@ -1865,7 +1868,7 @@ const exploreCorsValidator: Validator = {
     try { r1 = await probe(o1); r2 = await probe(o2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     const v = corsOracle({ o1, r1, o2, r2 });
     if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `CORS misconfiguration at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(url)} with Origin: ${o1} (and ${o2})`, response: v.reason }, ceiling: v.ceiling };
-    return refute(no(v.reason), v.verdict === "denied");
+    return no(v.reason);
   },
 };
 
@@ -1939,7 +1942,7 @@ const exploreRedirectValidator: Validator = {
     try { r1 = await probe(u1); r2 = await probe(u2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     const v = redirectOracle({ reqUrl: u1, s1, r1, s2, r2 });
     if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(u1)} (redirect read, not followed)`, response: v.reason }, ceiling: v.ceiling };
-    return refute(no(v.reason), v.verdict === "denied");
+    return no(v.reason);
   },
 };
 
@@ -2058,7 +2061,7 @@ const exploreJwtForgeValidator: Validator = {
     if ("token" in got) return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT forgery (${got.how}) at ${pathOnly(url)}: ${got.reason}`, evidence: { request: `GET ${pathOnly(url)} with a ${got.how} token`, response: got.reason }, ceiling: "critical" };
     if (got.none) return no("no forgery candidate (need an RSA token for confusion, an HS token for weak-secret, or any for alg:none)");
     const leads = got.leads;
-    return refute(no(leads.length ? `not proven; leads: ${leads.slice(0, 2).join("; ")}` : "no forged token was accepted"), !leads.length);
+    return no(leads.length ? `not proven; leads: ${leads.slice(0, 2).join("; ")}` : "no forged token was accepted");
   },
 };
 

@@ -26,5 +26,5 @@ export function privEscOracle(input: {
   if (gateBefore1.status !== gateBefore2.status) return { verdict: "lead", reason: `the gate's denial is unstable before the write (HTTP ${gateBefore1.status} then ${gateBefore2.status}): review by hand` };
   // After the account's own write, the gate must answer it.
   if (ok2xx(gateAfter.status)) return { verdict: "escalated", reason: `the account was denied the gate (HTTP ${gateBefore1.status}, twice) and reaches it (HTTP ${gateAfter.status}) only after its own write: it gained access it did not have` };
-  return { verdict: "denied", held: true, reason: `the gate still denies the account after the write (HTTP ${gateAfter.status})` };
+  return { verdict: "denied", held: denied(gateAfter.status) || undefined, reason: `the gate still denies the account after the write (HTTP ${gateAfter.status})` };
 }

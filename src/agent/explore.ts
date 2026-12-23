@@ -807,15 +807,15 @@ function readCacheKey(tool: ExploreTool, data: unknown): string | null {
     ? `${tool}:${JSON.stringify(canonical(data))}` : null;
 }
 
-const READ_KINDS = new Set(["replay", "cross-actor", "data-exposure", "lead"]);
+const READ_KINDS = new Set(["replay", "cross-actor", "data-exposure"]);
 const kindOf = (id: string) => id.split(":")[1] ?? "";
 const routeOf = (location: string) => location.replace(/^[A-Z]+ /, "").split("?")[0]!;
 
 /**
  * What is left for a human to read. Pure. Proven findings are kept as they are. Among the unproven:
- * a claim its validator refuted (the test ran, the application held) is a negative result, and an
- * item on the route of a proven finding of the same kind (or a read next to a proven read) repeats it.
- * Everything a validator could not test, or found ambiguous, stays a lead.
+ * a claim its validator refuted (the test ran, the application explicitly refused) is a negative result,
+ * and a claim on the route of a proven finding of the same kind (or a read claim next to a proven read)
+ * repeats it. A lead the model noted, and everything a validator could not test or found ambiguous, stays.
  */
 export function triageLeads(found: ExploreItem[]): { kept: ExploreItem[]; refuted: RefutedClaim[]; superseded: number } {
   const proven = found.filter((x) => x.f.state === "proven").map((x) => ({ route: routeOf(x.f.location), kind: kindOf(x.f.id) }));
@@ -824,8 +824,8 @@ export function triageLeads(found: ExploreItem[]): { kept: ExploreItem[]; refute
   for (const x of found) {
     if (x.f.state === "proven") { kept.push(x); continue; }
     const route = routeOf(x.f.location), kind = kindOf(x.f.id);
-    if (proven.some((p) => p.route === route && (p.kind === kind || (READ_KINDS.has(p.kind) && READ_KINDS.has(kind))))) { superseded++; continue; }
     if (x.v?.refuted) { refuted.push({ title: x.f.title, location: x.f.location, reason: one(x.v.reason, 300) }); continue; }
+    if (proven.some((p) => p.route === route && (p.kind === kind || (READ_KINDS.has(p.kind) && READ_KINDS.has(kind))))) { superseded++; continue; }
     kept.push(x);
   }
   return { kept, refuted, superseded };

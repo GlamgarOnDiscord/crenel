@@ -395,13 +395,13 @@ test("triageLeads: a refuted claim and a repeat of a proven finding are not lead
   const r = triageLeads([
     item("explore:cross-actor:1", "proven", "GET /notes/2"),
     item("explore:replay:2", "unproven", "GET /notes/2?x=1", {}), // the same read, already proven
-    item("explore:lead:3", "unproven", "/notes/2"), // a noted lead on the proven route
+    item("explore:lead:3", "unproven", "/notes/2"), // a noted lead is never dropped
     item("explore:injection:4", "unproven", "GET /notes/2", { refuted: true }), // another kind on that route, tested and held
     item("explore:cross-actor:5", "unproven", "GET /files/9", { refuted: true, reason: "HTTP 403" }),
     item("explore:cross-actor-write:6", "unproven", "POST /files", { reason: "the owner's create answered HTTP 400" }), // could not be tested
     item("explore:lead:7", "unproven", "/admin"),
   ]);
-  assert.deepEqual(r.kept.map((x) => x.f.id), ["explore:cross-actor:1", "explore:cross-actor-write:6", "explore:lead:7"]);
-  assert.equal(r.superseded, 2);
+  assert.deepEqual(r.kept.map((x) => x.f.id), ["explore:cross-actor:1", "explore:lead:3", "explore:cross-actor-write:6", "explore:lead:7"]);
+  assert.equal(r.superseded, 1);
   assert.deepEqual(r.refuted.map((x) => x.location), ["GET /notes/2", "GET /files/9"]);
 });
