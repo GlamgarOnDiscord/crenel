@@ -21,12 +21,21 @@ import type { ApiOperation } from "./apidoc.js";
 // Login routes by their usual names (the same in any API), not by a target's path.
 const LOGIN_PATH = /(^|\/)(login|signin|sign-in|log-in|authenticate)(\/|$)/i;
 
-export interface Endpoint { url: string; params?: string[]; graphql?: boolean; /** The route with ":id" where the object id goes. */ template?: string }
+export interface Endpoint {
+  url: string; params?: string[]; graphql?: boolean;
+  /** The route with ":id" where the object id goes. */
+  template?: string;
+  /** The target's own API description protects other operations and declares this one open to anyone: reading it is not crossing a boundary. */
+  open?: boolean;
+}
 
 // GET endpoints whose names conventionally trigger a state change. Keep this in
 // sync with the gate's deterministic denylist: source reconnaissance must never
 // turn a route literal into a logout/reset/delete request.
 const RISKY_SOURCE_PATH = /\/(?:[^/?]*[-_])?(logout|log-out|signout|sign-out|delete|destroy|remove|reset|unsubscribe|revoke|deactivate|cancel|purge|drop)(?:[-_][^/?]*)?(\/|$|\?)/i;
+// A served API description lists every GET, including the ones that act: a segment that starts with a verb of
+// change ("createdb", "reset-all", "db_init") is never requested by the deterministic path, which has no one to ask.
+const ACTING_GET = /\/(?:[^/?]*[-_.])?(create|init|setup|install|seed|migrat|populate|flush|clear|wipe|truncat|restart|shutdown|reboot|kill|rebuild|regenerat|rotat|restore|import|exec|run|trigger|send|reset|delete|destroy|remove|drop|purge|logout|signout|revoke|cancel|deactivat|unsubscribe)[a-z]*(?:[-_.][^/?]*)?(\/|$|\?)/i;
 const SOURCE_PARAM = /:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
 /** Convert source hints into the narrow, read-only object-route subset autoprobe
@@ -67,17 +76,19 @@ export function sourceRoutesToEndpoints(hints: SourceRouteHint[], base: string):
 /** The endpoints an API description the target serves declares, as autoprobe can drive them. Pure. Reads only:
  * GET operations become endpoints (query parameters kept, a single path parameter becomes the object id, a
  * route with several is left to the model), and a POST on a login route is kept for the login probes, which
- * send it themselves. A description is a map: every request and every proof still goes through the validators. */
+ * send it themselves. A GET whose name announces an action is left out: nothing here can ask before sending it. A description is a map: every request and every proof still goes through the validators. */
 export function apiDocEndpoints(ops: ApiOperation[], base: string): Endpoint[] {
   let origin: URL;
   try { origin = new URL(base); } catch { return []; }
   const out: Endpoint[] = [];
   const seen = new Set<string>();
+  // "Open" means something only in a description that protects at least one operation: one that declares no security at all says nothing.
+  const declares = ops.some((o) => o.secured);
   for (const op of ops) {
     const rawPath = op.path.split("?", 1)[0]!;
     const login = op.method === "POST" && LOGIN_PATH.test(rawPath);
     if ((op.method !== "GET" && !login) || !rawPath.startsWith("/") || rawPath.startsWith("//") || rawPath.includes("\\") || rawPath.includes("*")) continue;
-    if (RISKY_SOURCE_PATH.test(rawPath)) continue;
+    if (RISKY_SOURCE_PATH.test(rawPath) || (!login && ACTING_GET.test(rawPath))) continue;
     const params = [...rawPath.matchAll(SOURCE_PARAM)];
     if (params.length > 1 || (login && params.length)) continue;
     const match = params[0];
@@ -90,7 +101,7 @@ export function apiDocEndpoints(ops: ApiOperation[], base: string): Endpoint[] {
     if (seen.has(key)) continue;
     seen.add(key);
     const query = login ? [] : op.params.filter((x) => x.endsWith("?")).map((x) => x.slice(0, -1)).filter((x) => /^[\w.[\]-]{1,64}$/.test(x));
-    out.push({ url: resolved.toString(), ...(query.length ? { params: query } : {}), ...(template ? { template } : {}) });
+    out.push({ url: resolved.toString(), ...(query.length ? { params: query } : {}), ...(template ? { template } : {}), ...(declares && !op.secured && !login ? { open: true } : {}) });
   }
   return out;
 }
@@ -110,8 +121,11 @@ export function autoClaims(input: { endpoints: Endpoint[]; accounts: string[]; /
 
   for (const ep of endpoints) {
     if (ep.graphql) add("explore.graphql", { url: ep.url });
-    // Broken-auth / BOLA: anonymous read, and a cross-tenant read as A of B's object.
-    if (has("b")) {
+    // A declared account's password in an answer is a leak whoever may read the route, open or not.
+    if (has("b") && !ep.graphql) add("explore.credential-exposure", { request: { url: ep.url, as: "anon" } });
+    // Broken-auth / BOLA: anonymous read, and a cross-tenant read as A of B's object. Not on a route the target's
+    // own description opens to anyone: a public list that names its authors is not a boundary crossed.
+    if (has("b") && !ep.open) {
       add("explore.cross-actor", { url: ep.url, attacker: "anon", owner: "b" });
       if (has("a")) add("explore.cross-actor", { url: ep.url, attacker: "a", owner: "b" });
       // The owner's own ids (from its token) in an object route: B's own record, read by A.
@@ -176,7 +190,8 @@ export async function runAutoProbe(env: ValidatorEnv, input: { endpoints: Endpoi
   }
   const proven: ClaimVerdict[] = [];
   for (const c of claims) {
-    try { const v = await validateClaim(c, env); if (v.state === "proven") proven.push(v); } catch { /* a probe that throws is not a proof */ }
+    // Two claims can reach the same proof (A's read escalates to the anonymous one already claimed): it counts once.
+    try { const v = await validateClaim(c, env); if (v.state === "proven" && !proven.some((p) => p.validator === v.validator && p.reason === v.reason)) proven.push(v); } catch { /* a probe that throws is not a proof */ }
   }
   return { proven, tried: claims.length };
 }
