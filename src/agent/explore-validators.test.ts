@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { controlUrl, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+import { controlUrl, probeBreaker, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -1236,4 +1236,31 @@ test("cross-actor-write: an API that creates with PUT and updates with POST is t
       assert.equal(store.size, 0, "the test objects were removed");
     } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+test("probeBreaker: probing stops when the first request times out, or after two timeouts in a row; an error that is not a timeout never stops it", async () => {
+  const timeout = () => Promise.reject(Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }));
+  const refused = () => Promise.reject(new Error("connect ECONNREFUSED"));
+  let sent = 0;
+  const ok = () => { sent++; return Promise.resolve(200); };
+
+  const first = probeBreaker("host");
+  await assert.rejects(first.run(timeout));
+  assert.match(first.halted() ?? "", /first request timed out/);
+  await assert.rejects(first.run(ok), /stopped answering/);
+  assert.equal(sent, 0, "nothing is sent once probing has stopped");
+
+  const later = probeBreaker("q");
+  assert.equal(await later.run(ok), 200);
+  await assert.rejects(later.run(timeout));
+  assert.equal(later.halted(), null, "one slow answer is not a hung target");
+  assert.equal(await later.run(ok), 200);
+  await assert.rejects(later.run(timeout));
+  await assert.rejects(later.run(refused));
+  await assert.rejects(later.run(timeout));
+  assert.match(later.halted() ?? "", /two timeouts in a row/);
+
+  const errors = probeBreaker("q");
+  for (let i = 0; i < 5; i++) await assert.rejects(errors.run(refused));
+  assert.equal(errors.halted(), null);
 });

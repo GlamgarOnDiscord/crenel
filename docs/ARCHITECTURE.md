@@ -192,6 +192,13 @@ validator's same words) is one finding, the more severe kept. What a run left on
 object the model created, an account a sign-up probe made) is neither: it is
 listed under `residue`, for whoever cleans the staging box.
 
+The injection validator stops probing a parameter the target no longer answers:
+when its first request times out, or after two timeouts in a row. A probe left
+unanswered stays queued on the target, and a server that handles one request at
+a time (a parameter passed to a command that waits on the network) was held for
+as long as the forty probes took. The claim stays unproven, "not tested to the
+end".
+
 A claim whose validator writes (mass-assignment, reuse, stored XSS, an injection
 or SSRF in a body) is gated as a write with its real method: only in `full`
 exploration, with `allowActiveTesting`, and the gate asks every time.

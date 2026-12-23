@@ -892,6 +892,28 @@ export function injectGraphql(url: string, gqlTemplate: string, value: string): 
   return { url, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query }) };
 }
 
+/** A request the target did not answer in time (the scoped client's timeout), as opposed to a refusal or a network error. */
+const isTimeout = (e: unknown): boolean => (e as Error)?.name === "TimeoutError" || /timed? ?out/i.test((e as Error)?.message ?? "");
+
+/** Stops a series of probes the target no longer answers. A probe left unanswered stays queued on the target: a
+ * server that handles one request at a time is then held for as long as every later probe takes. When the first
+ * request times out there is nothing to compare with, and after two timeouts in a row the parameter itself makes
+ * the server wait: nothing more is sent, and every later probe fails at once. */
+export function probeBreaker(name: string): { run<T>(send: () => Promise<T>): Promise<T>; halted(): string | null } {
+  let answered = 0, timeouts = 0, halted: string | null = null;
+  return {
+    halted: () => halted,
+    async run(send) {
+      if (halted) throw new Error(halted);
+      try { const res = await send(); answered++; timeouts = 0; return res; }
+      catch (e) {
+        if (isTimeout(e) && (++timeouts >= 2 || answered === 0)) halted = `the target stopped answering the probes of ${name} (${answered === 0 ? "the first request timed out" : "two timeouts in a row"}): probing stopped so as not to pile requests on it`;
+        throw e;
+      }
+    },
+  };
+}
+
 const exploreInjectionValidator: Validator = {
   class: "explore.injection",
   name: "injection (generic oracle: differential, reflection, computation)",
@@ -913,6 +935,8 @@ const exploreInjectionValidator: Validator = {
     const pname = hasParam ? d.param as string : gql ? "gql-arg" : inPath ? "path-segment" : (/"([^"]{1,60})"\s*:\s*"__INJECT__"/.exec(template ?? "")?.[1] ?? "__INJECT__");
     const actor = parseActor(d.as);
     const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "query" || where === "path" ? "GET" : "POST"), as: actor, body: where !== "query" && where !== "path" && typeof d.body === "string" ? d.body : undefined };
+    const breaker = probeBreaker(pname);
+    const send: typeof sendAs = (...args) => breaker.run(() => sendAs(...args));
     const imp0 = `crenel-${nonce(pname)}`;
     // A template-only claim: the value goes where "__INJECT__" is in the JSON body, as a string (SQL, XSS, template
     // and command probes) or as an operator object (NoSQL, below).
@@ -921,7 +945,7 @@ const exploreInjectionValidator: Validator = {
       const req = gql ? { ...injectGraphql(d.url as string, gql, value), as: actor }
         : tplOnly ? { url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: template!.replace('"__INJECT__"', JSON.stringify(value)), as: actor }
         : injectParam(base, inPath ? "path-segment" : d.param as string, value, where);
-      const res = await sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
+      const res = await send(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
       return { status: res.status, body: res.body, contentType: res.headers.get("content-type") ?? "" };
     };
     const ev = (what: string): Evidence => ({ request: `${tplOnly ? (typeof d.method === "string" ? d.method : "POST") : (base.method ?? "GET")} ${pathOnly(url0)} (${tplOnly ? template : `${pname}=…`})`, response: what });
@@ -933,7 +957,7 @@ const exploreInjectionValidator: Validator = {
     if (template) {
       try {
         const sub = (v: unknown) => template.replace('"__INJECT__"', JSON.stringify(v));
-        const jtSend = async (v: unknown) => { const res = await sendAs({ url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: sub(v), as: actor }, actor, env, url0); return { status: res.status, body: res.body }; };
+        const jtSend = async (v: unknown) => { const res = await send({ url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: sub(v), as: actor }, actor, env, url0); return { status: res.status, body: res.body }; };
         const r = nosqlOracle({ baseline: await jtSend(baseVal), truthy: await jtSend({ $ne: imp0 }), falsy: await jtSend({ $in: [] }) });
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (JSON body template, {$ne} vs {$in: []}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead") leads.push(`nosql template: ${r.reason}`);
@@ -1021,7 +1045,7 @@ const exploreInjectionValidator: Validator = {
     if (gql === null && hasParam && !inPath) {
       const imp = `crenel-${nonce(pname)}`;
       if (where !== "json") {
-        const opSend = async (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); const res = await sendAs({ ...req, as: actor }, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); return { status: res.status, body: res.body }; };
+        const opSend = async (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); const res = await send({ ...req, as: actor }, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); return { status: res.status, body: res.body }; };
         try {
           const r = nosqlOracle({ baseline: await fetchWith(baseVal), truthy: await opSend("$ne"), falsy: await opSend("$eq") });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (${where} operators ${pname}[$ne] vs ${pname}[$eq]=<fresh nonce>): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
@@ -1031,7 +1055,7 @@ const exploreInjectionValidator: Validator = {
         // Keep the other fields of the model's body; only the parameter becomes an operator object.
         let obj: Record<string, unknown> = {};
         if (typeof d.body === "string") { try { const p = JSON.parse(d.body); if (p && typeof p === "object" && !Array.isArray(p)) obj = p as Record<string, unknown>; } catch { /* fresh */ } }
-        const jSend = async (v: unknown) => { const res = await sendAs({ url: d.url as string, method: base.method, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...obj, [d.param as string]: v }), as: actor }, actor, env, url0); return { status: res.status, body: res.body }; };
+        const jSend = async (v: unknown) => { const res = await send({ url: d.url as string, method: base.method, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...obj, [d.param as string]: v }), as: actor }, actor, env, url0); return { status: res.status, body: res.body }; };
         try {
           const r = nosqlOracle({ baseline: await jSend(baseVal), truthy: await jSend({ $ne: imp }), falsy: await jSend({ $in: [] }) });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (JSON operators {$ne} vs {$in: []}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
@@ -1062,6 +1086,7 @@ const exploreInjectionValidator: Validator = {
         } catch (e) { leads.push(`timing probe failed: ${(e as Error).message}`); }
       }
     }
+    if (breaker.halted()) return no(`not tested to the end: ${breaker.halted()}`, ev(leads.slice(0, 2).join(" | ")));
     return no(leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)", ev(leads.slice(0, 2).join(" | ")));
   },
 };
