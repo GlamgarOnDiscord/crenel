@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { controlUrl, probeBreaker, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+import { controlUrl, isTimeout, probeBreaker, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -1239,7 +1239,12 @@ test("cross-actor-write: an API that creates with PUT and updates with POST is t
 });
 
 test("probeBreaker: probing stops when the first request times out, or after two timeouts in a row; an error that is not a timeout never stops it", async () => {
-  const timeout = () => Promise.reject(Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }));
+  // What the scoped client throws when a target does not answer: an AbortError whose cause is the timeout.
+  const timedOut = Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR", cause: Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }) });
+  assert.equal(isTimeout(timedOut), true);
+  assert.equal(isTimeout(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })), false, "the kill switch is not a timeout");
+  assert.equal(isTimeout(new Error("connect ECONNREFUSED")), false);
+  const timeout = () => Promise.reject(timedOut);
   const refused = () => Promise.reject(new Error("connect ECONNREFUSED"));
   let sent = 0;
   const ok = () => { sent++; return Promise.resolve(200); };

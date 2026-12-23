@@ -78,8 +78,11 @@ no authority to create a claim or a proof.
 usual OpenAPI and Swagger paths, or the document embedded in a Swagger UI): its
 GET operations become endpoints, with their query parameters and at most one
 path parameter, and a POST on a login route is kept for the login probes. A
-route with a state-changing name, several path parameters or any other write is
-left out. An API with no web front end is thus probed without a model.
+route with several path parameters or any other write is left out, and so is a
+GET whose name starts with a verb of change from a fixed list (create, reset,
+delete, run, send and the like). The list is a precaution, not a guarantee: a
+GET that changes state under a name it does not hold is still requested, as it
+is by any crawler. An API with no web front end is thus probed without a model.
 
 Every finding is proven by a **generic oracle**, never a target-specific
 signature: a differential, a reflection, a computation, an out-of-band callback,
@@ -186,9 +189,8 @@ write that answers 2xx and changes nothing, or a probe that found no signal is
 not a refusal: it stays a lead. An unproven claim on the route of a proven
 finding of the same class (or a read claim next to a proven read: `replay`,
 `cross-actor`, `data-exposure`) is a repeat and is only counted
-(`superseded`). A lead the model noted is never dropped. A proof is never
-dropped either; the same proof made twice (same class, same route, the
-validator's same words) is one finding, the more severe kept. What a run left on the target and could not take back (a test
+(`superseded`). A lead the model noted is never dropped. None of this touches
+what is proven. What a run left on the target and could not take back (a test
 object the model created, an account a sign-up probe made) is neither: it is
 listed under `residue`, for whoever cleans the staging box.
 

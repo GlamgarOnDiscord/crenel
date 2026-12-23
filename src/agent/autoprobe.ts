@@ -27,6 +27,8 @@ export interface Endpoint {
   template?: string;
   /** The target's own API description protects other operations and declares this one open to anyone: reading it is not crossing a boundary. */
   open?: boolean;
+  /** A route the description gives as a POST login only: it gets the login probes, never a read. */
+  login?: boolean;
 }
 
 // GET endpoints whose names conventionally trigger a state change. Keep this in
@@ -101,7 +103,7 @@ export function apiDocEndpoints(ops: ApiOperation[], base: string): Endpoint[] {
     if (seen.has(key)) continue;
     seen.add(key);
     const query = login ? [] : op.params.filter((x) => x.endsWith("?")).map((x) => x.slice(0, -1)).filter((x) => /^[\w.[\]-]{1,64}$/.test(x));
-    out.push({ url: resolved.toString(), ...(query.length ? { params: query } : {}), ...(template ? { template } : {}), ...(declares && !op.secured && !login ? { open: true } : {}) });
+    out.push({ url: resolved.toString(), ...(query.length ? { params: query } : {}), ...(template ? { template } : {}), ...(declares && !op.secured && !login ? { open: true } : {}), ...(login ? { login: true } : {}) });
   }
   return out;
 }
@@ -122,10 +124,10 @@ export function autoClaims(input: { endpoints: Endpoint[]; accounts: string[]; /
   for (const ep of endpoints) {
     if (ep.graphql) add("explore.graphql", { url: ep.url });
     // A declared account's password in an answer is a leak whoever may read the route, open or not.
-    if (has("b") && !ep.graphql) add("explore.credential-exposure", { request: { url: ep.url, as: "anon" } });
+    if (has("b") && !ep.graphql && !ep.login) add("explore.credential-exposure", { request: { url: ep.url, as: "anon" } });
     // Broken-auth / BOLA: anonymous read, and a cross-tenant read as A of B's object. Not on a route the target's
     // own description opens to anyone: a public list that names its authors is not a boundary crossed.
-    if (has("b") && !ep.open) {
+    if (has("b") && !ep.open && !ep.login) {
       add("explore.cross-actor", { url: ep.url, attacker: "anon", owner: "b" });
       if (has("a")) add("explore.cross-actor", { url: ep.url, attacker: "a", owner: "b" });
       // The owner's own ids (from its token) in an object route: B's own record, read by A.
@@ -134,7 +136,7 @@ export function autoClaims(input: { endpoints: Endpoint[]; accounts: string[]; /
       }
     }
     // JWT signature bypass against any endpoint that may be protected (needs an account token).
-    if ((input.tokenAccounts ?? accounts).includes("a")) add("explore.jwt-forge", { url: ep.url, as: "a" });
+    if (!ep.login && (input.tokenAccounts ?? accounts).includes("a")) add("explore.jwt-forge", { url: ep.url, as: "a" });
     // Injection on each discovered parameter (query).
     for (const p of (ep.params ?? []).slice(0, 8)) add("explore.injection", { url: ep.url, param: p, where: "query" });
     // A login route: the identifier of the usual JSON login body (SQL tautology or NoSQL operator bypass).

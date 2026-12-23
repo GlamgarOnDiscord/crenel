@@ -10,6 +10,7 @@
 
 import { parse as parseYaml } from "yaml";
 import type { Check, CheckContext, Finding } from "../core/types.js";
+import type { Scope } from "../core/scope.js";
 import { safeFetch } from "../core/net.js";
 import { resourcesFromOpenApi } from "../core/openapi.js";
 
@@ -54,6 +55,28 @@ export function parseSpec(body: string): Spec | null {
 
 const METHODS = new Set(["get", "put", "post", "delete", "patch", "head", "options"]);
 
+/** The API definition a base serves: the first of `paths` that answers one, a Swagger UI page giving the one in
+ * its init script. One definition per base (the same one is often served at several paths), and nothing more is
+ * asked of a target that does not answer. */
+export async function servedSpec(base: string, scope: Scope, paths: readonly string[] = SPEC_PATHS): Promise<{ text: string; path: string; served: string } | null> {
+  for (const path of paths) {
+    let res;
+    try { res = await safeFetch(base + path, scope, { maxBytes: 4 * 1024 * 1024 }); } catch { return null; }
+    if (res.status !== 200) continue;
+    if (parseSpec(res.body)) return { text: res.body, path, served: path };
+    // A Swagger UI page (swagger-ui-express and similar) carries the definition in its init script.
+    if (/<title>\s*Swagger UI/i.test(res.body)) {
+      const init = `${path.replace(/\/+$/, "")}/swagger-ui-init.js`;
+      try {
+        const r2 = await safeFetch(base + init, scope, { maxBytes: 4 * 1024 * 1024 });
+        const doc = r2.status === 200 ? embeddedSwaggerDoc(r2.body) : null;
+        if (doc && parseSpec(doc)) return { text: doc, path, served: init };
+      } catch { /* no init script */ }
+    }
+  }
+  return null;
+}
+
 export const apiDocs: Check = {
   name: "api-docs",
   title: "OpenAPI or Swagger definition served by the deployed API",
@@ -63,22 +86,11 @@ export const apiDocs: Check = {
     const bases = [...new Set([...(ctx.stagingUrl ? [ctx.stagingUrl] : []), ...(opts.urls ?? [])].map((u) => u.replace(/\/+$/, "")))].filter((u) => ctx.scope.isHostAllowed(u));
     const out: Finding[] = [];
     for (const base of bases) {
-      for (const path of opts.paths ?? SPEC_PATHS) {
-        let res;
-        try { res = await safeFetch(base + path, ctx.scope, { maxBytes: 4 * 1024 * 1024 }); } catch { break; }
-        if (res.status !== 200) continue;
-        let spec = parseSpec(res.body);
-        let served = path;
-        // A Swagger UI page (swagger-ui-express and similar) carries the definition in its init script.
-        if (!spec && /<title>\s*Swagger UI/i.test(res.body)) {
-          const init = `${path.replace(/\/+$/, "")}/swagger-ui-init.js`;
-          try {
-            const r2 = await safeFetch(base + init, ctx.scope, { maxBytes: 4 * 1024 * 1024 });
-            const doc = r2.status === 200 ? embeddedSwaggerDoc(r2.body) : null;
-            if (doc) { spec = parseSpec(doc); served = init; }
-          } catch { /* no init script */ }
-        }
-        if (!spec) continue;
+      const got = await servedSpec(base, ctx.scope, opts.paths ?? SPEC_PATHS);
+      if (!got) continue;
+      const spec = parseSpec(got.text)!;
+      const { path, served } = got;
+      {
         const routes = Object.keys(spec.paths!);
         const ops = routes.reduce((n, r) => n + Object.keys(spec.paths![r] ?? {}).filter((m) => METHODS.has(m)).length, 0);
         const sensitive = routes.filter((r) => SENSITIVE.test(r));
@@ -95,7 +107,6 @@ export const apiDocs: Check = {
           proof: { method: "GET on the declared host; the body parses as an OpenAPI/Swagger document with a version and a paths object", replay: `curl -s '${base}${served}' | head -c 300`, evidence: `HTTP 200, ${spec.openapi ? "openapi" : "swagger"} ${spec.openapi ?? spec.swagger}, ${routes.length} routes` },
           regressionHint: `If the API is private, ${path} must return 401, 403 or 404 in production.`,
         });
-        break; // one definition per base: the same spec is often served at several paths
       }
     }
     ctx.log(`api-docs: ${bases.length} base(s), ${out.length} definition(s) served`);

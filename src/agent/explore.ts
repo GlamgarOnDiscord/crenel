@@ -140,7 +140,7 @@ export interface ExploreResult {
   found: ExploreItem[];
   /** Negative results: tested, the application held. */
   refuted: RefutedClaim[];
-  /** Items counted once: an unproven one a proven finding covers (same route and kind), and a proof made twice. */
+  /** Unproven items dropped because a proven finding covers the same route and kind. */
   superseded: number;
   /** What the exploration left on the target (test objects, accounts): to clean up, never a finding. */
   residue: string[];
@@ -352,7 +352,7 @@ export class Explorer {
       ...(triage.refuted.length || triage.superseded ? [`${triage.refuted.length} affirmation(s) testée(s) et réfutée(s) (l'application a tenu), ${triage.superseded} doublon(s) d'un constat prouvé écarté(s)`] : []),
       ...(this.duplicateReads ? [`${this.duplicateReads} lecture(s) identique(s) évitée(s), budget conservé`] : []),
       ...(this.repeatedProofs ? [`${this.repeatedProofs} affirmation(s) déjà prouvée(s) non rejouée(s)`] : []),
-      ...(this.residue.length ? [`${this.residue.length} élément(s) laissé(s) sur la cible, à nettoyer: ${this.residue.slice(0, 6).join(" · ")}`] : []),
+      ...(this.residue.length ? [`${this.residue.length} élément(s) laissé(s) sur la cible, à nettoyer: ${this.residue.slice(0, 6).join(" · ")}${this.residue.length > 6 ? ` · et ${this.residue.length - 6} autre(s), tous dans explore.end` : ""}`] : []),
       ...(funnelLine ? [`entonnoir: ${funnelLine}${this.notedLeads ? ` · ${this.notedLeads} piste(s) notée(s) sans claim` : ""}`] : this.notedLeads ? [`entonnoir: aucune claim, ${this.notedLeads} piste(s) notée(s)`] : []),
       ...(this.stopped ? [`arrêt: ${this.stopped}`] : []),
     ];
@@ -663,7 +663,7 @@ export class Explorer {
   }
 
   /** Something left on the target: kept apart from the findings, once. */
-  private leave(what: string): void { if (!this.residue.includes(what) && this.residue.length < 50) this.residue.push(what); }
+  private leave(what: string): void { if (!this.residue.includes(what)) this.residue.push(what); }
 
   private noteLead(a: z.infer<(typeof TOOL_ARGS)["note.lead"]>) {
     const id = `explore:lead:${sha(`${a.title}|${a.location ?? ""}`).slice(0, 12)}`;
@@ -846,19 +846,10 @@ export function triageLeads(found: ExploreItem[]): { kept: ExploreItem[]; refute
   const proven = found.filter((x) => x.f.state === "proven").map((x) => ({ route: routeOf(x.f.location), kind: kindOf(x.f.id) }));
   const kept: ExploreItem[] = [], refuted: RefutedClaim[] = [];
   const tested = new Set<string>();
-  const provenOnce = new Map<string, number>();
   let superseded = 0;
   for (const x of found) {
+    if (x.f.state === "proven") { kept.push(x); continue; }
     const route = routeOf(x.f.location), kind = kindOf(x.f.id);
-    if (x.f.state === "proven") {
-      // The same proof twice (same class, same route, the validator's same words) is one finding: the more severe is kept.
-      const same = x.v?.reason ? `${kind} ${route} ${x.v.reason}` : null;
-      const first = same ? provenOnce.get(same) : undefined;
-      if (first === undefined) { if (same) provenOnce.set(same, kept.length); kept.push(x); continue; }
-      if (SEV_RANK[x.f.severity] > SEV_RANK[kept[first]!.f.severity]) kept[first] = x;
-      superseded++;
-      continue;
-    }
     if (x.v?.refuted) { refuted.push({ title: x.f.title, location: x.f.location, reason: one(x.v.reason, 300) }); continue; }
     if (proven.some((p) => p.route === route && (p.kind === kind || (READ_KINDS.has(p.kind) && READ_KINDS.has(kind))))) { superseded++; continue; }
     // The same claim tested twice with the same verdict is one thing to read.

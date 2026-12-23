@@ -892,8 +892,13 @@ export function injectGraphql(url: string, gqlTemplate: string, value: string): 
   return { url, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query }) };
 }
 
-/** A request the target did not answer in time (the scoped client's timeout), as opposed to a refusal or a network error. */
-const isTimeout = (e: unknown): boolean => (e as Error)?.name === "TimeoutError" || /timed? ?out/i.test((e as Error)?.message ?? "");
+/** A request the target did not answer in time, as opposed to a refusal, a network error or the kill switch. The
+ * scoped client's timeout surfaces as an AbortError whose cause is the TimeoutError. */
+export const isTimeout = (e: unknown): boolean => {
+  const x = e as { name?: unknown; message?: unknown; cause?: unknown } | null | undefined;
+  const says = (v: unknown) => /time(d)? ?out/i.test(typeof v === "string" ? v : "");
+  return !!x && (says(x.name) || says(x.message) || says((x.cause as { name?: unknown } | undefined)?.name) || says(String(x.cause ?? "")));
+};
 
 /** Stops a series of probes the target no longer answers. A probe left unanswered stays queued on the target: a
  * server that handles one request at a time is then held for as long as every later probe takes. When the first

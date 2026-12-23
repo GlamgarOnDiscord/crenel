@@ -38,19 +38,22 @@ test("apiDocEndpoints: a served API description gives read endpoints and the log
   assert.deepEqual(eps, [
     { url: "http://h:1/books", params: ["q"] },
     { url: "http://h:1/books/1", template: "/books/:id" },
-    { url: "http://h:1/users/login" },
+    { url: "http://h:1/users/login", login: true },
   ]);
   assert.deepEqual(apiDocEndpoints(apiOperations(doc)!, "not a url"), []);
   // A description that protects some operations and leaves one without security declares that one open:
   // no cross-account claim there, the password leak check stays.
   const mixed = JSON.stringify({ openapi: "3.0.0", paths: { "/books": { get: {} }, "/books/{id}": { get: { security: [{ bearer: [] }] } }, "/users/login": { post: {} } } });
   const eps2 = apiDocEndpoints(apiOperations(mixed)!, "http://h:1");
-  assert.deepEqual(eps2, [{ url: "http://h:1/books", open: true }, { url: "http://h:1/books/1", template: "/books/:id" }, { url: "http://h:1/users/login" }]);
+  assert.deepEqual(eps2, [{ url: "http://h:1/books", open: true }, { url: "http://h:1/books/1", template: "/books/:id" }, { url: "http://h:1/users/login", login: true }]);
   const claims = autoClaims({ endpoints: eps2, accounts: ["a", "b"] });
   const on = (u: string, cls: string) => claims.filter((c) => c.class === cls && (c.detail.url === u || (c.detail.request as { url?: string } | undefined)?.url === u)).length;
   assert.equal(on("http://h:1/books", "explore.cross-actor"), 0);
   assert.equal(on("http://h:1/books", "explore.credential-exposure"), 1);
   assert.ok(on("http://h:1/books/1", "explore.cross-actor") >= 2);
+  // The login route is a POST: it gets the login probes and no read.
+  assert.equal(on("http://h:1/users/login", "explore.cross-actor") + on("http://h:1/users/login", "explore.credential-exposure") + on("http://h:1/users/login", "explore.jwt-forge"), 0);
+  assert.ok(on("http://h:1/users/login", "explore.injection") >= 1);
 });
 
 test("sourceRoutesToEndpoints accepts only safe GET object routes and normalizes one id", () => {
