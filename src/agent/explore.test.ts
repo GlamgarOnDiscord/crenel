@@ -40,6 +40,9 @@ function app() {
     if (u.pathname === "/hello") return json(200, { msg: INJECTION });
     // An identity endpoint: each account's own id, which its objects carry as owner.
     if (u.pathname === "/api/me") return who ? json(200, { user: { id: who === "t_a" ? "acct_a_marker" : "acct_b_marker", plan: "pro" } }) : json(401, { error: "auth" });
+    // An account record (it names the account) and an object whose owner field holds an account's id.
+    if (u.pathname === "/api/users/me") return who ? json(200, { id: who === "t_a" ? 1 : 2, username: who === "t_a" ? "ana" : "bob" }) : json(401, { error: "auth" });
+    if (u.pathname === "/rpc/results.get") return !who ? json(401, { error: "auth" }) : u.searchParams.get("id") === "56" ? json(200, { exam: "Physics", user: 2, score: "75.00" }) : json(404, { error: "no result" });
     json(404, { error: "not found" });
   });
   return { srv, hits };
@@ -372,6 +375,21 @@ test("explore: without declared markers, each account's marker is derived from i
     await t.run.start();
     assert.deepEqual(events(t.run, "explore.markers")[0], { path: "/api/me", accounts: ["a", "b"] });
     assert.ok(t.hits.includes("GET /api/me anon"), "the anonymous control read was sent");
+    const f = t.store.findings().items.find((x) => x.check === "explore")!;
+    assert.equal(f.state, "proven", f.verdict ?? f.description);
+  } finally { t.close(); }
+});
+
+test("explore: with opaque tokens, the account record is read when a cross-account claim first needs it, and ties the object to its owner", async () => {
+  const t = await setup({ script: [
+    turn([{ tool: "http.request", args: { url: "/rpc/results.get?id=56", as: "a" } }]),
+    turn([{ tool: "claim.submit", args: { class: "cross-actor", title: "A reads B's exam result", severity: "high", reasoning: "sequential id", detail: { url: "/rpc/results.get?id=56", attacker: "a", owner: "b", id: "56" } } }], true),
+  ] });
+  try {
+    await t.run.start();
+    const firstMe = t.hits.findIndex((h) => h.startsWith("GET /api/users/me")), firstRead = t.hits.indexOf("GET /rpc/results.get?id=56 t_a");
+    assert.ok(firstRead >= 0 && firstMe > firstRead, "no identity read before a claim needs one");
+    assert.deepEqual(events(t.run, "explore.markers").at(-1), { path: "/api/users/me", accounts: [], ids: ["a", "b"] });
     const f = t.store.findings().items.find((x) => x.check === "explore")!;
     assert.equal(f.state, "proven", f.verdict ?? f.description);
   } finally { t.close(); }

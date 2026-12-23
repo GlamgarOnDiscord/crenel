@@ -491,6 +491,16 @@ export function foreignCredential(options: Record<string, unknown>, actor: Actor
   return null;
 }
 
+/** What identifies an account in the application: the identity its token carries, the id the config declares
+ *  (accounts.<x>.id), and the ids of its own account record read at the start of the run (markers.ts). */
+export function actorIds(options: Record<string, unknown>, actor: Actor): string[] {
+  if (actor === "anon") return [];
+  const a = ((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { id?: unknown; ids?: unknown } | undefined;
+  const declared = typeof a?.id === "string" || typeof a?.id === "number" ? [String(a.id)] : [];
+  const derived = Array.isArray(a?.ids) ? a.ids.filter((x): x is string => typeof x === "string") : [];
+  return [...new Set([...tokenIdentity(actorToken(options, actor)), ...declared, ...derived])].filter(Boolean);
+}
+
 export function actorMarker(options: Record<string, unknown>, actor: Actor): string | undefined {
   if (actor === "anon") return undefined;
   return ((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]?.marker || undefined;
@@ -697,11 +707,11 @@ const exploreCrossActorValidator: Validator = {
       // account may read (a catalog behind login) also gives the same body. Without a marker, the object's own
       // owner field (UserId, owner_id, …) must hold the owner's identity from its token, and not the attacker's.
       const owners = ownerFieldValues(ownerRes.body);
-      const ownerIds = tokenIdentity(ownerToken), attackerIds = attacker === "anon" ? [] : tokenIdentity(actorToken(env.options, attacker));
+      const ownerIds = actorIds(env.options, owner), attackerIds = actorIds(env.options, attacker);
       // The owner's own account record also counts: the URL names an id that is the owner's id in its token.
       const selfRecord = ownerIds.some((v) => namesObject(url, v) && new URL(url).pathname.split("/").includes(v)) && createdId(ownerRes.body) !== undefined && ownerIds.includes(createdId(ownerRes.body)!);
       if (!selfRecord && (!owners.some((v) => ownerIds.includes(v)) || owners.some((v) => attackerIds.includes(v)))) {
-        return no(`the attacker gets the same body as ${owner.toUpperCase()}, but nothing shows the object is ${owner.toUpperCase()}'s (no marker, and no owner field holding ${owner.toUpperCase()}'s id from its token): an object every account may read looks the same. Claim one of ${owner.toUpperCase()}'s own objects, or declare its marker`, evidence);
+        return no(`the attacker gets the same body as ${owner.toUpperCase()}, but nothing shows the object is ${owner.toUpperCase()}'s (no marker, and no owner field holding ${owner.toUpperCase()}'s id: the one in its token, in accounts.${owner}.id, or in its own account record): an object every account may read looks the same. Claim one of ${owner.toUpperCase()}'s own objects, or declare its marker`, evidence);
       }
     }
     // Content everyone gets is public, not a cross-tenant read: an anonymous read of the same object rules it out —

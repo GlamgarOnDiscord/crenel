@@ -26,7 +26,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { z } from "zod";
 import type { Config } from "../core/config.js";
 import { safeFetch, type SafeResponse } from "../core/net.js";
-import { deriveMarkers, WHOAMI_PATHS } from "./markers.js";
+import { deriveIds, deriveMarkers, tokenIdentity, WHOAMI_PATHS } from "./markers.js";
 import { ensureSessions, sessionCookie } from "./sessions.js";
 import { Scope, ScopeError, type NetEvent } from "../core/scope.js";
 import type { Check, Finding, Severity } from "../core/types.js";
@@ -212,6 +212,7 @@ export class Explorer {
   private residue: string[] = [];
   private provenSubjects = new Set<string>();
   private noted = new Set<string>();
+  private idsTried = false;
   private repeatedProofs = 0;
   private duplicateReads = 0;
   private readonly readCache = new Map<string, string>();
@@ -705,11 +706,15 @@ export class Explorer {
    * with one, the validators still apply all their controls. Read-only, gated, and
    * stops at the first path every account can read.
    */
-  private async deriveAccountMarkers(): Promise<void> {
+  private async deriveAccountMarkers(forIds = false): Promise<void> {
     const base = this.d.config.scope.stagingUrl;
     const missing = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k) && !actorMarker(this.options, k));
-    if (!base || !missing.length || this.d.budget.maxRequests < 40) return;
     const am = (this.options["authz-matrix"] ?? {}) as AuthzOptions & { whoami?: unknown };
+    // An account whose token carries no identity (an opaque token, a cookie session) and that declares no id:
+    // its own account record gives one, so an object's owner field can be tied to it.
+    const noId = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k) && !tokenIdentity(actorToken(this.options, k)).length && (am.accounts?.[k] as { id?: unknown } | undefined)?.id === undefined);
+    // At the start only a missing marker is worth the reads; the ids are read the first time a cross-account claim needs them.
+    if (!base || (forIds ? noId.length < 2 : !missing.length) || this.d.budget.maxRequests < 40) return;
     const paths = [...new Set([...(typeof am.whoami === "string" ? [am.whoami] : []), ...WHOAMI_PATHS])].slice(0, 6);
     const withToken = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k));
     const urls = paths.map((p) => resolveExploreUrl(p, base)).filter((u): u is string => !!u && this.scope.isHostAllowed(u));
@@ -725,14 +730,17 @@ export class Explorer {
       const reads: Partial<Record<"a" | "b" | "c", { status: number; body: string }>> = {};
       for (const k of withToken) reads[k] = await read(k);
       if (!withToken.every((k) => reads[k]!.status >= 200 && reads[k]!.status < 300)) continue;
-      const derived = deriveMarkers(reads, await read("anon"));
-      const got = missing.filter((k) => derived[k]);
-      if (!got.length) continue;
+      const anon = await read("anon");
+      const derived = deriveMarkers(reads, anon), ids = deriveIds(reads, anon);
+      const got = missing.filter((k) => derived[k]), gotIds = noId.filter((k) => ids[k]);
+      if (!got.length && !gotIds.length) continue;
       const accounts = { ...(am.accounts ?? {}) } as Record<string, Record<string, unknown>>;
       for (const k of got) accounts[k] = { ...(accounts[k] ?? {}), marker: derived[k] };
+      for (const k of gotIds) accounts[k] = { ...(accounts[k] ?? {}), ids: ids[k] };
       this.options = { ...this.options, "authz-matrix": { ...am, accounts } };
-      this.d.emit("explore.markers", { path: pathOf(url), accounts: got });
-      this.history.push(`[reconnaissance] marqueurs de compte tirés de ${pathOf(url)} (lecture de chaque compte, absent des autres et de l'anonyme): ${got.map((k) => `${k}`).join(", ")}. Ils servent aux validateurs cross-actor et replay.`);
+      this.d.emit("explore.markers", { path: pathOf(url), accounts: got, ...(gotIds.length ? { ids: gotIds } : {}) });
+      if (got.length) this.history.push(`[reconnaissance] marqueurs de compte tirés de ${pathOf(url)} (lecture de chaque compte, absent des autres et de l'anonyme): ${got.map((k) => `${k}`).join(", ")}. Ils servent aux validateurs cross-actor et replay.`);
+      if (gotIds.length) this.history.push(`[reconnaissance] identifiant de compte lu dans ${pathOf(url)} pour: ${gotIds.join(", ")}. Un objet dont le champ propriétaire (user, user_id, owner…) porte l'identifiant d'un AUTRE compte peut être soumis en cross-actor.`);
       return;
     }
   }
@@ -778,6 +786,8 @@ export class Explorer {
     this.claimed.add(key);
     // Only the detail goes to the validator; any "state" or "proven" the model writes is ignored.
     const claim: Claim = { id: `claim:${key}`, class: cls, source: "llm", detail: a.detail };
+    // Accounts whose token carries no identity: read their account record once, when a cross-account claim first needs it.
+    if (a.class === "cross-actor" && !this.idsTried) { this.idsTried = true; await this.deriveAccountMarkers(true); }
     const accts = ((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { login?: { url?: string } } | undefined> | undefined;
     const loginOf = (actor: unknown) => (typeof actor === "string" ? accts?.[actor] : ["a", "b", "c"].map((k) => accts?.[k]).find((x) => x?.login?.url))?.login?.url;
     const foothold = a.detail.via !== undefined && !FOOTHOLD_CLASSES.includes(cls as (typeof FOOTHOLD_CLASSES)[number]) ? null : footholdRequests(a.detail, this.d.config.scope.stagingUrl);

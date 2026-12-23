@@ -831,6 +831,36 @@ test("cross-actor: an object every account may read (a catalog behind login) is 
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("cross-actor: with opaque tokens, an object is tied to an account by the id the config declares or its account record gives", async () => {
+  const srv = createServer((req, res) => {
+    const who = req.headers.authorization === "Bearer opaque-token-a" ? 1 : req.headers.authorization === "Bearer opaque-token-b" ? 2 : 0;
+    const json = (st: number, b: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+    if (!who) return json(401, {});
+    if (req.url === "/api/results/56") return json(200, { exam: "Physics", user: 2, score: "75.00" }); // B's result, readable by A
+    if (req.url === "/api/results/57") return json(200, { exam: "Physics", user: 1, score: "70.00" }); // A's own result
+    if (req.url === "/api/lessons/3") return json(200, { title: "Optics", user: 9 });                  // someone else's, same for all
+    return json(404, {});
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-ids-"));
+  try {
+    const mk = (a: Record<string, unknown>, b: Record<string, unknown>): ValidatorEnv => ({
+      scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: { a: { token: "opaque-token-a", ...a }, b: { token: "opaque-token-b", ...b } } } },
+    });
+    const read = (url: string, env: ValidatorEnv) => validateClaim(claim("explore.cross-actor", { url, attacker: "a", owner: "b" }), env);
+    assert.match((await read("/api/results/56", mk({}, {}))).reason, /nothing shows the object is B's/, "no identity at all: a lead, as before");
+    const declared = await read("/api/results/56", mk({ id: 1 }, { id: 2 }));
+    assert.equal(declared.state, "proven", declared.reason);
+    const derived = await read("/api/results/56", mk({ ids: ["1"] }, { ids: ["2"] }));
+    assert.equal(derived.state, "proven", derived.reason);
+    // The attacker's own object, and an object owned by neither, prove nothing.
+    assert.equal((await read("/api/results/57", mk({ id: 1 }, { id: 2 }))).state, "unproven");
+    assert.equal((await read("/api/lessons/3", mk({ id: 1 }, { id: 2 }))).state, "unproven");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("cross-actor-write: A deleting the object B just created is proven; an owner check keeps it a denial", async () => {
   for (const vulnerable of [true, false]) {
     const items = new Map<string, { owner: string; qty: number }>();

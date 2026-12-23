@@ -135,9 +135,14 @@ declared marker always wins. Without either, those claims stay leads.
 attacker gets the owner's own body". That proves a cross-account read only for a
 URL that names one object (a collection or a "my …" route gives every caller their
 own scope) and for an object shown to be the owner's: an owner field (`UserId`,
-`owner_id`, `createdBy`, …) holding the owner's id from its token, or the owner's
-own account record. An object every account may read (a catalog behind login)
-stays a lead.
+`owner_id`, `createdBy`, a bare `user` or `owner`, …) holding the owner's id and
+not the attacker's, or the owner's own account record. The owner's id is the one
+its token carries, the one the config declares (`accounts.<x>.id`), or, for an
+opaque token or a cookie session, the id of the account record read on the
+identity endpoint at the start of the run: the object that names the account
+(email, username, login, handle), its own id fields only, kept when it differs
+between the accounts and is absent from the anonymous read. An object every
+account may read (a catalog behind login) stays a lead.
 
 **Sessions behind a login.** A test account of `authz-matrix` may declare a
 `login` (`url`, `username` or `usernameEnv`, `passwordEnv`, optional
