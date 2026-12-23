@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { nested, extractSession, isJwt, jwtSub, listedIds, mentions, sessionHeaders, sessionReplayHeaders } from "./session.js";
+import { nested, extraFields, login, extractSession, isJwt, jwtSub, listedIds, mentions, sessionHeaders, sessionReplayHeaders } from "./session.js";
 import { authzMatrix } from "./authz-matrix.js";
 import { Scope } from "../core/scope.js";
 import type { CheckContext } from "../core/types.js";
@@ -211,4 +211,27 @@ test("nested: a dotted field name nests in the login body, a plain one does not"
   assert.deepEqual(nested({ username: "u", password: "p" }), { username: "u", password: "p" });
   assert.deepEqual(nested({ "user.email": "e", "user.password": "p" }), { user: { email: "e", password: "p" } });
   assert.deepEqual(nested({ "a.b.c": "1", "a.d": "2" }), { a: { b: { c: "1" }, d: "2" } });
+});
+
+test("login: fixed extra fields are sent with the credentials, a secret one is read from its env var (OAuth password grant)", async () => {
+  let seen: URLSearchParams | undefined;
+  const server: Server = createServer((req, res) => {
+    let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => {
+      seen = new URLSearchParams(raw);
+      const ok = seen.get("grant_type") === "password" && seen.get("client_id") === "web" && seen.get("client_secret") === "s3cr3t-value" && seen.get("username") === "ana" && seen.get("password") === "pw-ana";
+      res.writeHead(ok ? 200 : 401, { "content-type": "application/json" }); res.end(ok ? JSON.stringify({ access_token: "opaque-token-0123456789", token_type: "Bearer" }) : "{}");
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const ctx = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: "/tmp", stagingUrl: base, options: {}, log: () => {} } as unknown as CheckContext;
+  const spec = { url: "/oauth/token/", username: "ana", passwordEnv: "T_PW", format: "form" as const, extra: { grant_type: "password", client_id: "web" }, extraEnv: { client_secret: "T_CLIENT_SECRET" } };
+  try {
+    const s = await login(ctx, spec, { T_PW: "pw-ana", T_CLIENT_SECRET: "s3cr3t-value" });
+    assert.equal(s.token, "opaque-token-0123456789");
+    await assert.rejects(login(ctx, spec, { T_PW: "pw-ana" }), /T_CLIENT_SECRET is not set/, "an unset secret is named, never guessed");
+    assert.throws(() => extraFields({ extraEnv: { client_secret: "not a name" } }, {}), /NAME of an env var/);
+    // The credentials win over an extra field of the same name.
+    assert.deepEqual(extraFields({ extra: { grant_type: "password" } }, {}), { grant_type: "password" });
+  } finally { await new Promise<void>((r) => server.close(() => r())); }
 });

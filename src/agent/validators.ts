@@ -38,6 +38,7 @@ import { bflaOracle } from "./bfla.js";
 import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
 import { traceOracle } from "./trace.js";
+import { ADDRESS_HEADERS, bypassOracle, throttled, type ThrottleResp } from "./throttle.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
@@ -496,7 +497,7 @@ export function actorMarker(options: Record<string, unknown>, actor: Actor): str
 }
 
 /** Send a model-described request as `actor`, through the scoped client. */
-export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl">, urlOverride?: string): Promise<SafeResponse> {
+export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl">, urlOverride?: string, own?: Record<string, string>): Promise<SafeResponse> {
   const url = urlOverride ?? resolveExploreUrl(req.url, env.stagingUrl);
   if (!url) throw new Error(`not an http(s) URL: ${String(req.url).slice(0, 120)}`);
   // An account that declares a login flow is logged in (again) when its token is missing or about to expire.
@@ -505,7 +506,8 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   if (actor && actor !== "anon" && !actorCred(env.options, actor)) throw new Error(`no session for account ${actor.toUpperCase()}`);
   // A login that set a cookie next to its bearer needs both: the same session carries them together.
   const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url) : undefined;
-  const headers = { ...cleanHeaders(req.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
+  // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
+  const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
   return safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024 });
 }
@@ -1957,6 +1959,46 @@ const exploreErrorDisclosureValidator: Validator = {
   },
 };
 
+/* ---------------- explore.throttle-bypass ---------------- */
+// A rate limit that counts by the address the request claims. The validator
+// repeats the request until the limit refuses it, then, for each header a proxy
+// passes the client address in, sends the sandwich bypassOracle reads: refused,
+// refused with an unrelated header, answered with another address, refused again.
+// The address headers are the validator's own: the model cannot send them.
+const THROTTLE_TRIES = 40;
+const exploreThrottleBypassValidator: Validator = {
+  class: "explore.throttle-bypass",
+  name: "rate limit reset by a client-supplied address header",
+  async validate(claim, env) {
+    const d = claim.detail as { request?: unknown };
+    const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
+    const req = d.request as ExploreRequest | undefined;
+    if (!req || typeof req.url !== "string") return no("need detail.request (the request the limit applies to; one that changes nothing when repeated)");
+    const url = resolveExploreUrl(req.url, env.stagingUrl);
+    if (!url) return no("not an http(s) URL");
+    if (!env.scope.isHostAllowed(url)) return no("off-scope host");
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && !env.scope.allowActiveTesting) return no(`repeating a ${method} needs allowActiveTesting`);
+    const actor = parseActor(req.as) ?? "anon";
+    const send = async (own?: Record<string, string>): Promise<ThrottleResp> => { const r = await sendAs(req, actor, env, url, own); return { status: r.status, retryAfter: r.headers.has("retry-after") }; };
+    try {
+      let sent = 0, hit = false;
+      while (sent < THROTTLE_TRIES && !hit) { hit = throttled(await send()); sent++; }
+      if (!hit) return no(`${THROTTLE_TRIES} requests in a row were all answered: no limit was reached, so there is none to bypass here`);
+      let last = "";
+      for (const h of ADDRESS_HEADERS) {
+        const ip = `203.0.113.${1 + randomBytes(1)[0]! % 254}`;
+        const before = await send(), inert = await send({ [`x-crenel-${nonce("h")}`]: ip }), spoofed = await send({ [h.name.toLowerCase()]: h.value(ip) }), after = await send();
+        const v = bypassOracle({ before, inert, spoofed, after, header: h.name });
+        if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Rate limit bypass at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)} with ${h.name}: ${h.value(ip)}`, response: `HTTP ${spoofed.status} (HTTP ${before.status} without the header, before and after)` }, ceiling: "medium" };
+        last = v.reason;
+        if (!throttled(before)) break;
+      }
+      return no(last || "the limit could not be held long enough to test");
+    } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+  },
+};
+
 /* ---------------- explore.reuse ---------------- */
 // Business logic: a single-use artifact (coupon, credit, invite) applied more
 // than once. The validator replays the SAME application twice and an invalid one
@@ -2281,7 +2323,7 @@ const exploreWeakCredentialValidator: Validator = {
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 

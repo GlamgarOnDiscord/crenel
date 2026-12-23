@@ -504,6 +504,35 @@ test("error-disclosure: a read that answers with its stack trace is proven; an e
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("throttle-bypass: a limiter that counts by X-Forwarded-For is proven; one that counts by the connection, or no limiter, is not", async () => {
+  for (const mode of ["header", "socket", "none"] as const) {
+    const hits = new Map<string, number>();
+    let forwarded = 0;
+    const srv = createServer((req, res) => {
+      const xff = req.headers["x-forwarded-for"] as string | undefined;
+      if (xff) forwarded++;
+      const key = mode === "header" ? xff ?? "socket" : "socket";
+      const n = (hits.get(key) ?? 0) + 1; hits.set(key, n);
+      if (mode !== "none" && n > 3) { res.writeHead(429, { "retry-after": "3600", "content-type": "application/json" }); return res.end(JSON.stringify({ detail: "throttled" })); }
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-throttle-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+      // The model cannot send the address header itself: the one in the claim is dropped.
+      const v = await validateClaim(claim("explore.throttle-bypass", { request: { method: "POST", url: "/lookup", headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.7" }, body: "{\"ref\":\"1\"}" } }), env);
+      if (mode === "header") { assert.equal(v.state, "proven", v.reason); assert.match(v.reason, /X-Forwarded-For/); assert.equal(v.ceiling, "medium"); assert.ok(forwarded <= 2, "only the validator's own spoofed requests carry the header"); }
+      else if (mode === "socket") { assert.equal(v.state, "unproven"); assert.match(v.reason, /does not trust it/); }
+      else { assert.equal(v.state, "unproven"); assert.match(v.reason, /no limit was reached/); }
+      // A write is repeated only in active mode.
+      const passive = await validateClaim(claim("explore.throttle-bypass", { request: { method: "POST", url: "/lookup" } }), { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }) });
+      assert.match(passive.reason, /allowActiveTesting/);
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 test("redirect: a route that redirects to the ?next= value is proven; one that ignores it is not", async () => {
   for (const vulnerable of [true, false]) {
     const srv = createServer((req, res) => {

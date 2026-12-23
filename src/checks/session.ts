@@ -26,6 +26,10 @@ export interface LoginSpec {
   format?: "json" | "form";
   /** Dotted path of the token in the JSON answer, when it is not found by shape. */
   tokenPath?: string;
+  /** Fixed fields the login also expects (an OAuth password grant: grant_type, client_id). Never a secret. */
+  extra?: Record<string, string>;
+  /** Fields whose value is a secret: field name to the NAME of the env var holding it (a client secret). */
+  extraEnv?: Record<string, string>;
 }
 export interface Session { token?: string; cookie?: string; headers?: Record<string, string> }
 type Answer = { status: number; headers: Headers; body: string };
@@ -126,7 +130,7 @@ export async function login(ctx: CheckContext, spec: LoginSpec, env: NodeJS.Proc
   const username = spec.usernameEnv ? env[spec.usernameEnv] : spec.username;
   if (!password) throw new Error(`${spec.passwordEnv} is not set`);
   if (!username) throw new Error(spec.usernameEnv ? `${spec.usernameEnv} is not set` : "login needs `username` or `usernameEnv`");
-  const a = await loginAttempt(ctx, spec, username, password);
+  const a = await loginAttempt(ctx, spec, username, password, env);
   if (!a.session) throw new Error(`login at ${new URL(loginUrl(ctx, spec)).pathname} answered ${a.status} with no token or session cookie`);
   return a.session;
 }
@@ -150,8 +154,21 @@ export function nested(fields: Record<string, string>): Record<string, unknown> 
   return out;
 }
 
-export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number }> {
-  const fields = { [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
+/** The fixed fields of a login: the declared ones, then those read from the environment. Throws on a bad name or an unset variable, never with a value. */
+export function extraFields(spec: Pick<LoginSpec, "extra" | "extraEnv">, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(spec.extra ?? {})) if (typeof v === "string") out[k] = v;
+  for (const [k, name] of Object.entries(spec.extraEnv ?? {})) {
+    if (!ENV_NAME.test(name ?? "")) throw new Error(`login.extraEnv.${k} must be the NAME of an env var`);
+    const v = env[name];
+    if (!v) throw new Error(`${name} is not set`);
+    out[k] = v;
+  }
+  return out;
+}
+
+export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number }> {
+  const fields = { ...extraFields(spec, env), [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
   const form = spec.format === "form";
   const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(nested(fields));
   const t0 = Date.now();
