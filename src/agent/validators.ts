@@ -901,8 +901,8 @@ export const isTimeout = (e: unknown): boolean => {
 };
 
 /** Stops a series of probes the target no longer answers. A probe left unanswered stays queued on the target: a
- * server that handles one request at a time is then held for as long as every later probe takes. When the first
- * request times out there is nothing to compare with, and after two timeouts in a row the parameter itself makes
+ * server that handles one request at a time is then held for as long as every later probe takes. When a request
+ * times out before any was answered there is nothing to compare with, and after two timeouts in a row the parameter itself makes
  * the server wait: nothing more is sent, and every later probe fails at once. */
 export function probeBreaker(name: string): { run<T>(send: () => Promise<T>): Promise<T>; halted(): string | null } {
   let answered = 0, timeouts = 0, halted: string | null = null;
@@ -912,7 +912,7 @@ export function probeBreaker(name: string): { run<T>(send: () => Promise<T>): Pr
       if (halted) throw new Error(halted);
       try { const res = await send(); answered++; timeouts = 0; return res; }
       catch (e) {
-        if (isTimeout(e) && (++timeouts >= 2 || answered === 0)) halted = `the target stopped answering the probes of ${name} (${answered === 0 ? "the first request timed out" : "two timeouts in a row"}): probing stopped so as not to pile requests on it`;
+        if (isTimeout(e) && (++timeouts >= 2 || answered === 0)) halted = `the target stopped answering the probes of ${name} (${answered === 0 ? "a request timed out before any was answered" : "two timeouts in a row"}): probing stopped so as not to pile requests on it`;
         throw e;
       }
     },

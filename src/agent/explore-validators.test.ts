@@ -1251,7 +1251,7 @@ test("probeBreaker: probing stops when the first request times out, or after two
 
   const first = probeBreaker("host");
   await assert.rejects(first.run(timeout));
-  assert.match(first.halted() ?? "", /first request timed out/);
+  assert.match(first.halted() ?? "", /before any was answered/);
   await assert.rejects(first.run(ok), /stopped answering/);
   assert.equal(sent, 0, "nothing is sent once probing has stopped");
 
