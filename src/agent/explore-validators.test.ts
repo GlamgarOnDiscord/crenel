@@ -1164,3 +1164,43 @@ test("cross-actor-write: a field named with no value still gets one, so a PATCH 
     assert.equal(v.state, "proven", v.reason);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("cross-actor-write: an API that creates with PUT and updates with POST is tested with its own verbs", async () => {
+  for (const checks of [false, true]) {
+    const store = new Map<string, { id: number; title: string; owner: string }>(); let id = 0;
+    const who = (h?: string) => (h === "Bearer ta" ? "a" : h === "Bearer tb" ? "b" : undefined);
+    const srv = createServer((req, res) => {
+      const m = /^\/projects\/(\d+)$/.exec(req.url ?? "");
+      let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+        const J = (st: number, b: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+        const me = who(req.headers.authorization);
+        if (req.url === "/projects" && req.method === "PUT") { if (!me) return J(401, {}); const o = { id: ++id, title: (JSON.parse(c || "{}") as { title?: string }).title ?? "", owner: me }; store.set(String(id), o); return J(201, o); }
+        if (m) {
+          const o = store.get(m[1]!);
+          if (!o) return J(404, {});
+          if (!me) return J(401, {});
+          if (req.method === "GET") return o.owner === me ? J(200, o) : J(403, {});
+          if (req.method === "POST") { if (checks && o.owner !== me) return J(403, {}); o.title = (JSON.parse(c || "{}") as { title?: string }).title ?? o.title; return J(200, o); }
+          if (req.method === "DELETE") { if (o.owner !== me) return J(403, {}); store.delete(m[1]!); return J(200, {}); }
+        }
+        return J(404, {}); // a POST on the collection does not exist
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-putcreate-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [],
+        options: { "authz-matrix": { accounts: { a: { token: "ta" }, b: { token: "tb" } } } } };
+      const d = { createUrl: "/projects", createMethod: "PUT", createBody: { title: "__UNIQUE__" }, objectUrl: "/projects/:id", method: "POST", field: "title", owner: "b", attacker: "a" };
+      const v = await validateClaim(claim("explore.cross-actor-write", d), env);
+      assert.equal(v.state, checks ? "unproven" : "proven", v.reason);
+      if (checks) assert.equal(v.refuted, true, "the owner check held: a negative result");
+      else assert.match(v.reason, /attacker's POST/);
+      // Without createMethod the create is a POST, which this API does not have: nothing to attack, and not a refutation.
+      const w = await validateClaim(claim("explore.cross-actor-write", { ...d, createMethod: undefined }), env);
+      assert.equal(w.state, "unproven"); assert.equal(w.refuted, undefined);
+      assert.equal(store.size, 0, "the test objects were removed");
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});

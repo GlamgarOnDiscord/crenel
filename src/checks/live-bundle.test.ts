@@ -88,6 +88,10 @@ test("crawl stops when the target rate-limits almost every request; 404s on gues
     hits = 0; mode = 404;
     await crawlLiveBundle({ scope, log: () => {} }, base);
     assert.equal(hits, 81, "every chunk is still tried when they are only missing");
+    hits = 0;
+    await crawlLiveBundle({ scope, log: (m) => logs.push(m) }, base, 12);
+    assert.equal(hits, 12, "a caller's share bounds the requests, found or not");
+    assert.ok(logs.some((l) => /left unread/.test(l)));
   } finally { srv.close(); }
 });
 

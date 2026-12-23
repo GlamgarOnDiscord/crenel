@@ -19,7 +19,7 @@ const ok2xx = (s: number) => s >= 200 && s < 300;
 const gone = (s: number) => s === 404 || s === 410;
 
 export function crossWriteOracle(input: {
-  method: "DELETE" | "PUT" | "PATCH";
+  method: "DELETE" | "PUT" | "PATCH" | "POST";
   field?: string;
   value?: unknown;
   before: Observed;

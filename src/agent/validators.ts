@@ -1564,7 +1564,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     const afterAnon = await read();
     const att = await write(attacker, value);
     const after = await read();
-    const v = crossWriteOracle({ method: "PUT", field, value, before, afterAnon, attacker: att, after });
+    const v = crossWriteOracle({ method: method as "PUT" | "PATCH" | "POST", field, value, before, afterAnon, attacker: att, after });
     let left = "";
     if (fieldRaw(after.body, field) !== v0) {
       try { await write(owner, v0); left = fieldRaw((await read()).body, field) === v0 ? `; the owner put "${field}" back` : `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; } catch { left = `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; }
@@ -1587,7 +1587,9 @@ const exploreCrossWriteValidator: Validator = {
     if (d.createUrl === undefined && typeof (d as { readUrl?: unknown }).readUrl === "string") return existingObjectWrite(claim, env, this.name);
     if (typeof d.createUrl !== "string" || typeof d.objectUrl !== "string" || !d.objectUrl.includes(":id")) return no('need detail.createUrl (where the owner creates the object) and detail.objectUrl with ":id"');
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "DELETE";
-    if (method !== "DELETE" && method !== "PUT" && method !== "PATCH") return no(`method ${method}: DELETE, PUT or PATCH`);
+    if (method !== "DELETE" && method !== "PUT" && method !== "PATCH" && method !== "POST") return no(`method ${method}: DELETE, PUT, PATCH or POST`);
+    // Some APIs create with PUT and update with POST: the claim says so, the proof is the same.
+    const createMethod = typeof (d as { createMethod?: unknown }).createMethod === "string" && (d as { createMethod: string }).createMethod.toUpperCase() === "PUT" ? "PUT" : "POST";
     const owner = parseActor(d.owner) ?? "b", attacker = parseActor(d.attacker) ?? "a";
     if (owner === "anon" || attacker === "anon" || owner === attacker) return no("owner and attacker must be two configured accounts");
     const ownerTok = actorCred(env.options, owner), attTok = actorCred(env.options, attacker);
@@ -1606,7 +1608,7 @@ const exploreCrossWriteValidator: Validator = {
     const json = { "content-type": "application/json" };
     let objUrl = "";
     try {
-      const created = await sendAs({ url: createUrl, method: "POST", headers: json, body }, owner, env, createUrl);
+      const created = await sendAs({ url: createUrl, method: createMethod, headers: json, body }, owner, env, createUrl);
       // An object addressed by something other than an id (a slug, a name): detail.idField names it in the create answer.
       const named = typeof (d as { idField?: unknown }).idField === "string" ? fieldRaw(created.body, (d as { idField: string }).idField) : undefined;
       const id = !ok2xx(created.status) ? undefined : named !== undefined && named !== null ? String(named) : createdId(created.body);
@@ -1620,7 +1622,7 @@ const exploreCrossWriteValidator: Validator = {
       const afterAnon = await read();
       const att = await write(attacker);
       const after = await read();
-      const v = crossWriteOracle({ method: method as "DELETE" | "PUT" | "PATCH", field, value: d.value, before, afterAnon, attacker: att, after, unique });
+      const v = crossWriteOracle({ method: method as "DELETE" | "PUT" | "PATCH" | "POST", field, value: d.value, before, afterAnon, attacker: att, after, unique });
       // Leave nothing behind that the proof created: the owner deletes its object when it still exists.
       let left = "";
       if (ok2xx(after.status) && !(method === "DELETE" && v.verdict === "written")) {
