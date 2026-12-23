@@ -90,24 +90,22 @@ export const apiDocs: Check = {
       if (!got) continue;
       const spec = parseSpec(got.text)!;
       const { path, served } = got;
-      {
-        const routes = Object.keys(spec.paths!);
-        const ops = routes.reduce((n, r) => n + Object.keys(spec.paths![r] ?? {}).filter((m) => METHODS.has(m)).length, 0);
-        const sensitive = routes.filter((r) => SENSITIVE.test(r));
-        const objects = resourcesFromOpenApi(spec as Parameters<typeof resourcesFromOpenApi>[0]).filter((r) => r.access !== "public");
-        out.push({
-          id: `api-docs:${new URL(base).host}${path}`, check: "api-docs", state: "proven",
-          severity: sensitive.length ? "medium" : "low",
-          title: `API definition served at ${new URL(base).host}${path} (${ops} operations${sensitive.length ? `, ${sensitive.length} admin or internal` : ""})`,
-          location: base + path,
-          description: `Anyone can download the ${spec.openapi ? `OpenAPI ${spec.openapi}` : `Swagger ${spec.swagger}`} definition: ${routes.length} route(s), ${ops} operation(s)${sensitive.length ? `, including ${sensitive.slice(0, 5).join(", ")}` : ""}. It is the map an attacker starts from. ${objects.length ? `${objects.length} GET route(s) take one object id; each should be in the authorization matrix (options.authz-matrix.openapi can import this file).` : ""}`.trim(),
-          remediation: sensitive.length
-            ? "Serve the definition only to authenticated developers, or publish a public spec without admin and internal routes. Check each admin route refuses a normal account."
-            : "If the API is not public, stop serving the definition in production (or put it behind auth). If it is public, keep it, and make sure every object route is in the authorization matrix.",
-          proof: { method: "GET on the declared host; the body parses as an OpenAPI/Swagger document with a version and a paths object", replay: `curl -s '${base}${served}' | head -c 300`, evidence: `HTTP 200, ${spec.openapi ? "openapi" : "swagger"} ${spec.openapi ?? spec.swagger}, ${routes.length} routes` },
-          regressionHint: `If the API is private, ${path} must return 401, 403 or 404 in production.`,
-        });
-      }
+      const routes = Object.keys(spec.paths!);
+      const ops = routes.reduce((n, r) => n + Object.keys(spec.paths![r] ?? {}).filter((m) => METHODS.has(m)).length, 0);
+      const sensitive = routes.filter((r) => SENSITIVE.test(r));
+      const objects = resourcesFromOpenApi(spec as Parameters<typeof resourcesFromOpenApi>[0]).filter((r) => r.access !== "public");
+      out.push({
+        id: `api-docs:${new URL(base).host}${path}`, check: "api-docs", state: "proven",
+        severity: sensitive.length ? "medium" : "low",
+        title: `API definition served at ${new URL(base).host}${path} (${ops} operations${sensitive.length ? `, ${sensitive.length} admin or internal` : ""})`,
+        location: base + path,
+        description: `Anyone can download the ${spec.openapi ? `OpenAPI ${spec.openapi}` : `Swagger ${spec.swagger}`} definition: ${routes.length} route(s), ${ops} operation(s)${sensitive.length ? `, including ${sensitive.slice(0, 5).join(", ")}` : ""}. It is the map an attacker starts from. ${objects.length ? `${objects.length} GET route(s) take one object id; each should be in the authorization matrix (options.authz-matrix.openapi can import this file).` : ""}`.trim(),
+        remediation: sensitive.length
+          ? "Serve the definition only to authenticated developers, or publish a public spec without admin and internal routes. Check each admin route refuses a normal account."
+          : "If the API is not public, stop serving the definition in production (or put it behind auth). If it is public, keep it, and make sure every object route is in the authorization matrix.",
+        proof: { method: "GET on the declared host; the body parses as an OpenAPI/Swagger document with a version and a paths object", replay: `curl -s '${base}${served}' | head -c 300`, evidence: `HTTP 200, ${spec.openapi ? "openapi" : "swagger"} ${spec.openapi ?? spec.swagger}, ${routes.length} routes` },
+        regressionHint: `If the API is private, ${path} must return 401, 403 or 404 in production.`,
+      });
     }
     ctx.log(`api-docs: ${bases.length} base(s), ${out.length} definition(s) served`);
     return out;
