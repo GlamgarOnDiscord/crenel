@@ -265,3 +265,16 @@ test("withScheme: a bearer token is presented under the declared scheme, nothing
   assert.equal(new Scope({ allowedHosts: [], authScheme: "Bearer" }).authScheme, undefined);
   assert.equal(new Scope({ allowedHosts: [], authScheme: "Token" }).authScheme, "Token");
 });
+
+test("withScheme: a bearer token goes in the header the target reads, and a redirect to another origin drops it", () => {
+  assert.deepEqual(withScheme({ authorization: "Bearer abc", accept: "x" }, undefined, "X-Auth-Token"), { "X-Auth-Token": "Bearer abc", accept: "x" });
+  assert.deepEqual(withScheme({ Authorization: "Bearer abc" }, "Token", "X-Auth-Token"), { "X-Auth-Token": "Token abc" });
+  assert.deepEqual(withScheme({ authorization: "Basic dXNlcg==" }, undefined, "X-Auth-Token"), { authorization: "Basic dXNlcg==" }, "only a bearer token moves");
+  assert.deepEqual(withScheme({ authorization: "Bearer abc", "x-auth-token": "stale" }, undefined, "X-Auth-Token"), { "X-Auth-Token": "Bearer abc" }, "the account's token wins over a caller's copy, whatever the order");
+  assert.deepEqual(withScheme({ "x-auth-token": "stale", authorization: "Bearer abc" }, undefined, "X-Auth-Token"), { "X-Auth-Token": "Bearer abc" });
+  assert.equal(new Scope({ allowedHosts: [], authHeader: "Authorization" }).authHeader, undefined);
+  assert.equal(new Scope({ allowedHosts: [], authHeader: "X-Auth-Token" }).authHeader, "X-Auth-Token");
+  const h = { "X-Auth-Token": "Bearer abc", accept: "*/*" };
+  assert.deepEqual(redirectHeaders(h, "https://a.example.com/x", "https://a.example.com/y", "X-Auth-Token"), h);
+  assert.deepEqual(redirectHeaders(h, "https://a.example.com/x", "https://b.example.com/y", "x-auth-token"), { accept: "*/*" });
+});

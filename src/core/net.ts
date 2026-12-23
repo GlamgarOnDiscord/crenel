@@ -165,11 +165,12 @@ const READ_METHODS = new Set(["GET", "HEAD"]);
 const CREDENTIAL_HEADERS = new Set(["authorization", "cookie", "proxy-authorization", "apikey", "x-api-key"]);
 
 /** The headers for the next hop: credentials only stay on the same origin, or on an http -> https upgrade of the same host. */
-export function redirectHeaders(headers: Record<string, string> | undefined, from: string, to: string): Record<string, string> | undefined {
+export function redirectHeaders(headers: Record<string, string> | undefined, from: string, to: string, authHeader?: string): Record<string, string> | undefined {
   if (!headers) return headers;
   const a = new URL(from), b = new URL(to);
   if (a.origin === b.origin || (a.protocol === "http:" && b.protocol === "https:" && a.hostname === b.hostname)) return headers;
-  return Object.fromEntries(Object.entries(headers).filter(([k]) => !CREDENTIAL_HEADERS.has(k.toLowerCase())));
+  const own = authHeader?.toLowerCase();
+  return Object.fromEntries(Object.entries(headers).filter(([k]) => !CREDENTIAL_HEADERS.has(k.toLowerCase()) && k.toLowerCase() !== own));
 }
 // MCP JSON-RPC calls that list or handshake, never call a tool or read a resource's content.
 const MCP_READ = new Set(["initialize", "notifications/initialized", "tools/list", "resources/list", "resources/templates/list", "prompts/list"]);
@@ -232,11 +233,17 @@ export function readOnlyPost(url: string, body: string | undefined): string | nu
 }
 
 /** Fetch `url`, enforcing the scope allowlist, no private IPs, and safe redirects. */
-/** The same headers with a bearer token presented under the scheme the target expects. Pure. */
-export function withScheme(headers: Record<string, string> | undefined, scheme: string | undefined): Record<string, string> | undefined {
-  if (!headers || !scheme) return headers;
+/** The same headers with a bearer token presented under the scheme, and in the header, the target expects. Pure. */
+export function withScheme(headers: Record<string, string> | undefined, scheme: string | undefined, header?: string): Record<string, string> | undefined {
+  if (!headers || (!scheme && !header)) return headers;
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) out[k] = k.toLowerCase() === "authorization" && /^Bearer /i.test(v) ? `${scheme} ${v.slice(7)}` : v;
+  let moved: string | undefined;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === "authorization" && /^Bearer /i.test(v)) { const value = scheme ? `${scheme} ${v.slice(7)}` : v; if (header) moved = value; else out[k] = value; }
+    else out[k] = v;
+  }
+  // The account's token wins over a caller's own copy of that header, whatever its case and its place.
+  if (header && moved !== undefined) { for (const k of Object.keys(out)) if (k.toLowerCase() === header.toLowerCase()) delete out[k]; out[header] = moved; }
   return out;
 }
 
@@ -248,7 +255,7 @@ export async function safeFetch(
   // A caller may raise the cap for one known-large read (registry metadata), never past 16 MB.
   const cap = Math.min(init.maxBytes ?? MAX_BYTES, 16 * 1024 * 1024);
   let current = url;
-  let carried = withScheme(init.headers, scope.authScheme);
+  let carried = withScheme(init.headers, scope.authScheme, scope.authHeader);
   const method = (init.method ?? "GET").toUpperCase();
   if (READ_METHODS.has(method) && init.body !== undefined) {
     const why = `Refused: ${method} ${url} cannot carry a request body`;
@@ -312,7 +319,7 @@ export async function safeFetch(
     if (res.status >= 300 && res.status < 400 && res.headers.get("location") && init.followRedirects !== false) {
       const next = new URL(res.headers.get("location")!, current).toString();
       await res.body?.cancel().catch(() => {});
-      carried = redirectHeaders(carried, current, next);
+      carried = redirectHeaders(carried, current, next, scope.authHeader);
       current = next; // re-validated at the top of the next iteration
       continue;
     }

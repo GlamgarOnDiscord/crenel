@@ -89,7 +89,7 @@ The plan: run the exploration model as a **free agent with real tools and skills
 
 Enabling pieces:
 - **Custom / local model providers** (done): an `Llm` provider registry (`src/agent/llm.ts`) so exploration can target any OpenAI-compatible endpoint, Ollama, or the Anthropic API directly — not only the `claude` CLI. Keys only from the environment.
-- A broader, higher-budget toolbox (done: full mode now 24 calls / 300 requests / 10 tool runs / 25 min), and an aggressive, persistent exploitation prompt (done).
+- A broader, higher-budget toolbox (done: full mode now 24 calls / 450 requests, since a single injection proof costs about fifty and six real applications in a row ran out at 300 with claims left untested / 10 tool runs / 25 min), and an aggressive, persistent exploitation prompt (done).
 - **Source route reconnaissance and repetition control** (done): the first turn sees bounded route literals and implicit Next.js API paths from source, while duplicate reads are skipped unless `fresh: true` is intentional. The route map remains untrusted context and never proves a finding.
 - **Safe source routes in autoprobe** (done): deterministic probing admits only one-parameter GET object routes from that map; risky names, wildcards, multiple parameters and every write method are excluded before validators run.
 - The agent-freedom step itself: give the spawned agent its own tools/skills within the perimeter proxy, keeping every request on the scoped client. A shell alone does not keep it in the perimeter (a direct socket skips the proxy): the agent runs where egress is restricted at the network layer (a container whose only route out is the proxy), as `docs/TRACK-B-FREE-AGENT.md` details.

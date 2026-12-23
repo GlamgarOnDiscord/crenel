@@ -30,7 +30,7 @@ function target() {
     if (u.pathname.startsWith("/v2/catalog/")) return json(200, { plans: ["free", "pro"], owner: "acct_b_mk" });
     // A catch-all that echoes the path.
     if (u.pathname.startsWith("/echo/")) return json(200, { path: u.pathname, owner: "acct_b_mk" });
-    m = u.pathname.match(/^\/__ops\/(dump|build)$/);
+    m = u.pathname.match(/^\/__ops\/(dump|build)(?:\.js)?$/);
     if (m) return json(200, m[1] === "dump" ? { STRIPE_KEY: LIVE } : { stripe: PUBLISHABLE, placeholder: ["sk", "live", "xxxxxxxxxxxxxxxxxxxxxxxx"].join("_") });
     json(404, {});
   });
@@ -113,6 +113,13 @@ test("secret-in-response: a live secret key is proven and masked; a publishable 
     assert.ok(!JSON.stringify(v).includes(LIVE), "the key never appears whole in the verdict");
     const d = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build" } }), env);
     assert.equal(d.state, "unproven");
+    assert.equal(d.refuted, undefined, "a route's answer can hold a secret no shape describes: a lead to read");
+    const f = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build.js" } }), env);
+    assert.equal(f.state, "unproven");
+    assert.equal(f.refuted, true, "a file served as it is, with no secret in it, answers the claim");
+    const q = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build.js?table=settings" } }), env);
+    assert.equal(q.state, "unproven");
+    assert.equal(q.refuted, undefined, "and so can what a built request returns");
   });
 });
 
@@ -822,6 +829,31 @@ test("user-enum: a login that says 'no such user' vs 'wrong password' is proven;
   }
 });
 
+test("user-enum: a sign-up that accepts an unknown name is stopped at one created account, and never proven", async () => {
+  const created: string[] = [];
+  const srv = createServer((req, res) => {
+    let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+      let b: any = {}; try { b = JSON.parse(c); } catch { /* */ }
+      const json = (st: number, o: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
+      if (req.url !== "/register") return json(404, {});
+      if (b.email === "real@corp.test") return json(409, { error: "taken" });
+      created.push(String(b.email));
+      return json(200, { ok: true });
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-ue-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.user-enum", { url: "/register", existing: "real@corp.test", field: "email" }), env);
+    assert.equal(v.state, "unproven", v.reason);
+    assert.equal(v.refuted, undefined, "a sign-up that tells a taken name apart stays a lead");
+    assert.equal(created.length, 1, "the second control is not sent");
+    assert.ok(v.reason.includes(created[0]!), "the account left behind is named");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("priv-escalation: A's access to an admin gate flips from 403 to 200 after A sets its own role -> proven; an enforced gate stays denied", async () => {
   for (const vulnerable of [true, false]) {
     const roles: Record<string, string> = { a: "user" };
@@ -1137,4 +1169,70 @@ test("cross-actor-write: an object addressed by a slug is attacked through detai
     const v = await validateClaim(claim("explore.cross-actor-write", { ...d, idField: "slug" }), env);
     assert.equal(v.state, "proven", v.reason);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cross-actor-write: a field named with no value still gets one, so a PATCH with no owner check is proven", async () => {
+  const notes = new Map<string, { owner: string; content: string }>(); let n = 0;
+  const srv = createServer((req, res) => {
+    const m = /^\/memo\/(\d+)$/.exec(req.url ?? ""); const who = req.headers.authorization;
+    let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+      const J = (st: number, b: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+      if (!who) return J(401, {});
+      if (req.url === "/memo" && req.method === "POST") { const id = String(++n); notes.set(id, { owner: who, content: (JSON.parse(c || "{}") as { content?: string }).content ?? "" }); return J(200, { data: { id: n } }); }
+      const note = m ? notes.get(m[1]!) : undefined;
+      if (!note) return J(404, {});
+      if (req.method === "PATCH") { const b = JSON.parse(c || "{}") as { content?: string }; if (typeof b.content === "string") note.content = b.content; return J(200, { data: note }); } // no owner check
+      if (req.method === "DELETE") { notes.delete(m![1]!); return J(200, true); }
+      return note.owner === who ? J(200, { data: { content: note.content } }) : J(403, {});
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-noval-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: { a: { token: "ta" }, b: { token: "tb" } } } } };
+    const v = await validateClaim(claim("explore.cross-actor-write", { createUrl: "/memo", createBody: { content: "__UNIQUE__" }, objectUrl: "/memo/:id", method: "PATCH", field: "content", owner: "b", attacker: "a" }), env);
+    assert.equal(v.state, "proven", v.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cross-actor-write: an API that creates with PUT and updates with POST is tested with its own verbs", async () => {
+  for (const checks of [false, true]) {
+    const store = new Map<string, { id: number; title: string; owner: string }>(); let id = 0;
+    const who = (h?: string) => (h === "Bearer ta" ? "a" : h === "Bearer tb" ? "b" : undefined);
+    const srv = createServer((req, res) => {
+      const m = /^\/projects\/(\d+)$/.exec(req.url ?? "");
+      let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+        const J = (st: number, b: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+        const me = who(req.headers.authorization);
+        if (req.url === "/projects" && req.method === "PUT") { if (!me) return J(401, {}); const o = { id: ++id, title: (JSON.parse(c || "{}") as { title?: string }).title ?? "", owner: me }; store.set(String(id), o); return J(201, o); }
+        if (m) {
+          const o = store.get(m[1]!);
+          if (!o) return J(404, {});
+          if (!me) return J(401, {});
+          if (req.method === "GET") return o.owner === me ? J(200, o) : J(403, {});
+          if (req.method === "POST") { if (checks && o.owner !== me) return J(403, {}); o.title = (JSON.parse(c || "{}") as { title?: string }).title ?? o.title; return J(200, o); }
+          if (req.method === "DELETE") { if (o.owner !== me) return J(403, {}); store.delete(m[1]!); return J(200, {}); }
+        }
+        return J(404, {}); // a POST on the collection does not exist
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-putcreate-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [],
+        options: { "authz-matrix": { accounts: { a: { token: "ta" }, b: { token: "tb" } } } } };
+      const d = { createUrl: "/projects", createMethod: "PUT", createBody: { title: "__UNIQUE__" }, objectUrl: "/projects/:id", method: "POST", field: "title", owner: "b", attacker: "a" };
+      const v = await validateClaim(claim("explore.cross-actor-write", d), env);
+      assert.equal(v.state, checks ? "unproven" : "proven", v.reason);
+      if (checks) assert.equal(v.refuted, true, "the owner check held: a negative result");
+      else assert.match(v.reason, /attacker's POST/);
+      // Without createMethod the create is a POST, which this API does not have: nothing to attack, and not a refutation.
+      const w = await validateClaim(claim("explore.cross-actor-write", { ...d, createMethod: undefined }), env);
+      assert.equal(w.state, "unproven"); assert.equal(w.refuted, undefined);
+      assert.equal(store.size, 0, "the test objects were removed");
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
 });

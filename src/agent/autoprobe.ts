@@ -11,8 +11,9 @@
 // autoClaims is pure (tested without a network); runAutoProbe validates each claim.
 
 import type { Claim, ClaimVerdict, ValidatorEnv } from "./validators.js";
-import { validateClaim, actorToken } from "./validators.js";
+import { validateClaim, actorToken, actorCred, sendAs } from "./validators.js";
 import { safeFetch } from "../core/net.js";
+import { ensureSessions, type SessionAccount } from "./sessions.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import type { SourceRouteHint } from "./source-routes.js";
 
@@ -66,7 +67,7 @@ export function sourceRoutesToEndpoints(hints: SourceRouteHint[], base: string):
  * are the configured test-account ids (a/b/c) that have a token. `origin` is the
  * scheme+host for the CORS probe. No target-specific values: only the endpoints the
  * recon already found and the generic techniques. */
-export function autoClaims(input: { endpoints: Endpoint[]; accounts: string[]; origin?: string; ownerIds?: string[]; identities?: string[] }): Claim[] {
+export function autoClaims(input: { endpoints: Endpoint[]; accounts: string[]; /** Accounts that hold a bearer: a token forgery needs one (default: `accounts`). */ tokenAccounts?: string[]; origin?: string; ownerIds?: string[]; identities?: string[] }): Claim[] {
   const { endpoints, accounts } = input;
   const has = (a: string) => accounts.includes(a);
   const claims: Claim[] = [];
@@ -87,7 +88,7 @@ export function autoClaims(input: { endpoints: Endpoint[]; accounts: string[]; o
       }
     }
     // JWT signature bypass against any endpoint that may be protected (needs an account token).
-    if (has("a")) add("explore.jwt-forge", { url: ep.url, as: "a" });
+    if ((input.tokenAccounts ?? accounts).includes("a")) add("explore.jwt-forge", { url: ep.url, as: "a" });
     // Injection on each discovered parameter (query).
     for (const p of (ep.params ?? []).slice(0, 8)) add("explore.injection", { url: ep.url, param: p, where: "query" });
     // A login route: the identifier of the usual JSON login body (SQL tautology or NoSQL operator bypass).
@@ -107,9 +108,12 @@ export interface AutoProbeResult { proven: ClaimVerdict[]; tried: number }
 /** Validate every auto-generated claim and keep the proven ones. The validators
  * enforce scope, controls and no-false-positive; this only drives them. */
 export async function runAutoProbe(env: ValidatorEnv, input: { endpoints: Endpoint[]; origin?: string }, opts: { maxClaims?: number; idScan?: number } = {}): Promise<AutoProbeResult> {
-  const accounts = (["a", "b", "c"] as const).filter((a) => actorToken(env.options, a));
+  // Declared logins first: an account whose session is a cookie only exists once it has logged in.
+  try { await ensureSessions(((env.options["authz-matrix"] ?? {}) as { accounts?: Record<string, SessionAccount | undefined> }).accounts, env.scope, env.stagingUrl); } catch { /* fewer probes, never a finding */ }
+  const accounts = (["a", "b", "c"] as const).filter((a) => actorCred(env.options, a));
+  const tokenAccounts = accounts.filter((a) => actorToken(env.options, a));
   const identities = [...new Set((["a", "b", "c"] as const).flatMap((k) => tokenIdentity(actorToken(env.options, k))))];
-  const claims = autoClaims({ endpoints: input.endpoints, accounts, origin: input.origin, ownerIds: tokenIdentity(actorToken(env.options, "b")), identities }).slice(0, opts.maxClaims ?? 120);
+  const claims = autoClaims({ endpoints: input.endpoints, accounts, tokenAccounts, origin: input.origin, ownerIds: tokenIdentity(actorToken(env.options, "b")), identities }).slice(0, opts.maxClaims ?? 120);
   // The owner's own objects behind each object route: small ids read as B, kept when the object's owner field holds
   // B's id from its token (ownerFieldValues), then claimed as A. Finds B's objects without knowing their ids.
   const bTok = actorToken(env.options, "b");
@@ -120,7 +124,8 @@ export async function runAutoProbe(env: ValidatorEnv, input: { endpoints: Endpoi
         let url: string;
         try { url = new URL(ep.template!.replace(":id", String(i)), ep.url).toString(); } catch { break; }
         try {
-          const r = await safeFetch(url, env.scope, { headers: { authorization: `Bearer ${bTok}` }, maxBytes: 256 * 1024 });
+          // As B's whole session: a login can set a cookie next to its bearer, and the route may want both.
+          const r = await sendAs({ url }, "b", env, url);
           if (r.status >= 200 && r.status < 300 && ownerFieldValues(r.body).some((v) => bIds.includes(v))) { claims.push({ id: `auto:own:${claims.length}`, class: "explore.cross-actor", source: "check", detail: { url, attacker: "a", owner: "b", id: String(i) } }); break; }
         } catch { break; }
       }

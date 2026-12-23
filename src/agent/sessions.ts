@@ -7,8 +7,9 @@
 // A session proves nothing: it only lets the validators run as that account.
 // A failed login means fewer probes, never a finding. Logging in is a POST, so
 // it needs scope.allowActiveTesting, like the authz-matrix login it mirrors.
-// A bearer is required (a cookie the login also sets is sent with it); a
-// cookie-only session is not carried by the exploration.
+// A login may give a bearer, a session cookie, or both: whatever it gives is
+// carried. A cookie-only session has no token to read an identity from, nor
+// a lifetime: it is taken again every ten minutes.
 //
 // Sessions are held per login spec OBJECT of the loaded config, so a second
 // run, another target or a reloaded config never reuses a token: it holds
@@ -27,6 +28,8 @@ const failed = new WeakMap<LoginSpec, number>();
 const RETRY_MS = 30_000;
 /** Renew this long before the token's own expiry, so a multi-request proof does not straddle it. */
 const SKEW_MS = 10_000;
+/** A cookie says nothing readable about its lifetime: a cookie-only session is taken again after this long. */
+const COOKIE_TTL_MS = 10 * 60_000;
 
 /** The `exp` of a JWT in milliseconds, or undefined (opaque token, no exp). Pure. */
 export function jwtExpiry(token: string): number | undefined {
@@ -50,12 +53,28 @@ const live = (acc: SessionAccount | undefined, now: number): Held | undefined =>
 
 /** The bearer token of an account: the declared one, else the one a login obtained, while it has not expired. */
 export function sessionToken(acc: SessionAccount | undefined, now = Date.now()): string | undefined {
-  return acc?.token || live(acc, now)?.token;
+  return acc?.token || live(acc, now)?.token || undefined;
+}
+
+/**
+ * What stands for the account's session when one only needs to know there is
+ * one, or whether two accounts hold the same: the bearer, else the cookie.
+ * Never sent anywhere and never shown.
+ */
+export function sessionCredential(acc: SessionAccount | undefined, now = Date.now()): string | undefined {
+  const t = sessionToken(acc, now);
+  if (t) return t;
+  const c = sessionCookie(acc, now);
+  return c ? `cookie ${c}` : undefined;
 }
 
 /** The cookie the account's login set next to its bearer, if any (never for a declared token). */
-export function sessionCookie(acc: SessionAccount | undefined, now = Date.now()): string | undefined {
-  return acc?.token ? undefined : live(acc, now)?.cookie;
+export function sessionCookie(acc: SessionAccount | undefined, now = Date.now(), url?: string): string | undefined {
+  const h = acc?.token ? undefined : live(acc, now);
+  if (!h?.cookie) return undefined;
+  // A cookie belongs to the origin whose login set it: another declared host never receives it.
+  if (url) { try { if (new URL(url).origin !== h.origin) return undefined; } catch { return undefined; } }
+  return h.cookie;
 }
 
 /** Drop the session a login obtained (after a proof changed the account's credentials). */
@@ -81,8 +100,8 @@ export async function ensureSessions(accounts: Record<string, SessionAccount | u
     if (!stale && last !== undefined && now - last < RETRY_MS) continue;
     try {
       const s = await login({ stagingUrl, scope } as unknown as CheckContext, spec, env);
-      if (!s.token) { failed.set(spec, now); lines.push(`account ${k}: the login returned a cookie session only, which the exploration does not carry`); continue; }
-      held.set(spec, { token: s.token, cookie: s.cookie, exp: jwtExpiry(s.token), cred, origin });
+      if (!s.token && !s.cookie) { failed.set(spec, now); lines.push(`account ${k}: the login returned neither a token nor a session cookie`); continue; }
+      held.set(spec, { token: s.token ?? "", cookie: s.cookie, exp: s.token ? jwtExpiry(s.token) : now + COOKIE_TTL_MS, cred, origin });
       failed.delete(spec);
       lines.push(`account ${k} logged in`);
     } catch (err) {

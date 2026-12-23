@@ -147,8 +147,9 @@ The exploration layer uses the same `login`: an account without a token is
 logged in at the start of a run and again when its JWT is about to expire, so
 its validators reach an API whose tokens live a minute. The session stays in
 memory, held per login declaration of the loaded config, so another run or
-target never reuses it; a cookie the login sets next to its bearer is sent
-with it, and a cookie-only session is not carried there.
+target never reuses it; whatever the login gives is carried: a bearer, a
+session cookie, or both. A cookie-only session has no token to read an
+identity from, and a write behind a CSRF token is not handled.
 
 Several personal emails plus an anonymous denial are not, by themselves, a PII
 proof: a gated member directory can be legitimate. `data-exposure.pii: true`
@@ -168,6 +169,18 @@ submitted and proven and where the rest stopped (`scope`, `budget`, `gate`,
 `write-mode`, `detail`, or the `validator`'s own verdict), plus the leads noted
 without a claim and the model's requests per account. A low recall shows there
 where it is lost.
+
+**Leads are what a human should read.** An unproven claim whose validator ran
+its test to the end and saw an explicit refusal (401, 403 or 404 to the
+attacker, the same answer for a known and an unknown name, no secret in the
+served file) is a negative result: it leaves the findings and is listed in
+`explore.end` under `refuted`, with the validator's reason. A server error, a
+write that answers 2xx and changes nothing, or a probe that found no signal is
+not a refusal: it stays a lead. An unproven claim on the route of a proven
+finding of the same class (or a read claim next to a proven read: `replay`,
+`cross-actor`, `data-exposure`) is a repeat and is only counted
+(`superseded`). A lead the model noted is never dropped. None of this touches
+what is proven.
 
 A claim whose validator writes (mass-assignment, reuse, stored XSS, an injection
 or SSRF in a body) is gated as a write with its real method: only in `full`
@@ -191,6 +204,7 @@ Options for the classes above, under `options.explore`:
   (default 180 s). After a request with no answer or a proof that did not
   conclude, the exploration reads the staging URL once; if that fails too it
   waits, then tells the model which request hung the target, or stops.
+- `scope.authHeader`: the header the target reads a token from when it is not `Authorization` (`X-Auth-Token`); every bearer token Crenel sends under the scope then goes in that header, and a redirect to another host or port, or down to http, drops it like any credential
 - `scope.authScheme`: the word the target expects in front of a token in `Authorization` when it is not `Bearer` (`Token`, `JWT`); every token Crenel sends under the scope then carries it
 
 A proof can start from a foothold. `detail.via` on an injection, SSRF, file-read or stored-XSS claim names a door another flaw opens, and the validator takes it itself before the ordinary proof, which still decides alone: `via.forge` replaces the account's token, for that proof only, by one forged from it that the target accepts while its corrupted copy is refused; `via.write` sends the account's own write (active mode, the declared origin), renews its session, and sends `via.undo` afterwards whatever the verdict. The verdict says how the flaw was reached. No other class takes a foothold: in front of an access-control proof it would count the foothold twice.

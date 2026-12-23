@@ -39,7 +39,7 @@ import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValu
 import { corsOracle } from "./cors.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
-import { ensureSessions, forgetSession, sessionCookie, sessionToken } from "./sessions.js";
+import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
 import { login, loginAttempt, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
@@ -74,6 +74,15 @@ export interface ClaimVerdict {
   evidence?: Evidence;
   /** The highest severity this proof supports (generic validators): a model's severity is capped to it. */
   ceiling?: Severity;
+  /** Unproven because the test ran to its end and the application explicitly refused (401, 403 or 404 to the
+   * attacker, the same answer for a known and an unknown name, no secret in a served file): a negative result,
+   * not a lead. Never set when the test could not be run, nor on a server error or an ambiguous answer. */
+  refuted?: true;
+}
+
+/** Mark an unproven verdict as a negative result when `held` says the application resisted the completed test. */
+export function refute(v: ClaimVerdict, held: unknown): ClaimVerdict {
+  return held && v.state === "unproven" ? { ...v, refuted: true } : v;
 }
 
 export interface ValidatorEnv {
@@ -243,7 +252,7 @@ const authzValidator: Validator = {
     const o = authzOracle({ attacker, owner, control, ownerMarkers: markers });
     const who = actor === "anon" ? "no token at all" : `account ${actor.toUpperCase()}'s token`;
     const evidence: Evidence = {
-      request: `GET ${url}\nauthorization: ${actor === "anon" ? "(none)" : `Bearer <${actor.toUpperCase()}_TOKEN>`}`,
+      request: reqLine("GET", url, actor, env),
       response: `HTTP ${attacker.status}\n${excerpt(attacker.body)}`,
       sha256: sha(attacker.body),
       control: `GET ${controlUrl} -> HTTP ${control.status}${owner ? `; owner (B) -> HTTP ${owner.status}, sha256 ${sha(owner.body).slice(0, 12)}` : ""}`,
@@ -440,6 +449,12 @@ export function cleanHeaders(h: Record<string, string> | undefined): Record<stri
 }
 
 /** Bearer token of a configured account, from options.authz-matrix.accounts (never from a model). */
+/** The account's session, bearer or cookie, for "is there one" and "are these two the same" (never sent as is). */
+export function actorCred(options: Record<string, unknown>, actor: Actor | undefined): string | undefined {
+  if (!actor || actor === "anon") return undefined;
+  return sessionCredential(((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]);
+}
+
 export function actorToken(options: Record<string, unknown>, actor: Actor | undefined): string | undefined {
   if (!actor || actor === "anon") return undefined;
   return sessionToken(((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]) || undefined;
@@ -484,9 +499,9 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   // An account that declares a login flow is logged in (again) when its token is missing or about to expire.
   if (actor && actor !== "anon") await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl);
   const token = actorToken(env.options, actor);
-  if (actor && actor !== "anon" && !token) throw new Error(`no token configured for account ${actor.toUpperCase()}`);
+  if (actor && actor !== "anon" && !actorCred(env.options, actor)) throw new Error(`no session for account ${actor.toUpperCase()}`);
   // A login that set a cookie next to its bearer needs both: the same session carries them together.
-  const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]) : undefined;
+  const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url) : undefined;
   const headers = { ...cleanHeaders(req.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
   return safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024 });
@@ -525,7 +540,13 @@ export function namesObject(url: string, id?: string): boolean {
   return u.pathname.split("/").filter(Boolean).some(idLike) || [...u.searchParams.values()].some(idLike);
 }
 
-const reqLine = (method: string, url: string, actor?: Actor) => `${method} ${url}\nauthorization: ${!actor || actor === "anon" ? "(none)" : `Bearer <${actor.toUpperCase()}_TOKEN>`}`;
+/** The request as evidence shows it: the credential the account's session carries, under the header and the scheme the scope sends. */
+const reqLine = (method: string, url: string, actor?: Actor, env?: Pick<ValidatorEnv, "scope" | "options">) => {
+  if (!actor || actor === "anon") return `${method} ${url}\nauthorization: (none)`;
+  const who = actor.toUpperCase();
+  if (env && !actorToken(env.options, actor) && actorCred(env.options, actor)) return `${method} ${url}\ncookie: <${who}_COOKIE>`;
+  return `${method} ${url}\n${(env?.scope.authHeader ?? "authorization").toLowerCase()}: ${env?.scope.authScheme ?? "Bearer"} <${who}_TOKEN>`;
+};
 const parseActor = (x: unknown): Actor | undefined => (ACTORS as readonly unknown[]).includes(x) ? (x as Actor) : undefined;
 
 /** A JSON body template as text, whether the claim gave it as a string or as the object itself. */
@@ -575,7 +596,7 @@ const exploreReplayValidator: Validator = {
     const res = await sendAs(req, actor, env, url);
     const status = typeof expect.status === "number" ? expect.status : undefined;
     const missing = includes.filter((s) => !res.body.includes(s));
-    const evidence: Evidence = { request: reqLine(method, url, actor), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body) };
+    const evidence: Evidence = { request: reqLine(method, url, actor, env), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body) };
     if (status !== undefined && res.status !== status) return no(`HTTP ${res.status}, the claim expected ${status}`, evidence);
     if (!ok2xx(res.status)) return no(`HTTP ${res.status}: not a successful read`, evidence);
     if (missing.length) return no(`the body does not contain ${missing.map((s) => `"${s.slice(0, 40)}"`).join(", ")}`, evidence);
@@ -595,7 +616,7 @@ const exploreReplayValidator: Validator = {
     }
     // A replay proves a fact (who obtains what). It is a flaw only when a deterministic oracle says so:
     // the marker of an account other than the requester in the body is that account's data.
-    const foreign = (["a", "b", "c"] as const).filter((k) => k !== actor).map((k) => [k, actorMarker(env.options, k)] as const).find(([, m]) => m && includes.includes(m) && res.body.includes(m));
+    const foreign = (["a", "b", "c"] as const).filter((k) => k !== actor).map((k) => [k, actorMarker(env.options, k)] as const).find(([, m]) => m && includes.some((x) => x.includes(m)) && res.body.includes(m));
     const fact = `${actor === "anon" ? "without credentials" : `as account ${actor.toUpperCase()}`}, ${method} ${pathOnly(url)} returns ${includes.map((s) => `"${s.slice(0, 40)}"`).join(", ")}; ${controls.map((c) => c.label).join(" and ")} do not`;
     if (!foreign) {
       // Another account's password (clear or unsalted digest) in the body is that account's credential: a proof on its own.
@@ -627,11 +648,11 @@ const exploreCrossActorValidator: Validator = {
     if (owner === "anon") return no("the owner must be a configured account");
     if (owner === attacker) return no("owner and attacker are the same account");
     const opts = (env.options["authz-matrix"] ?? {}) as AuthzOptions;
-    const ownerToken = actorToken(env.options, owner);
-    if (!ownerToken) return no(`no token for account ${owner.toUpperCase()}: the owner's own read is the baseline`);
+    const ownerToken = actorCred(env.options, owner);
+    if (!ownerToken) return no(`no session for account ${owner.toUpperCase()}: the owner's own read is the baseline`);
     if (attacker !== "anon") {
-      const t = actorToken(env.options, attacker);
-      if (!t) return no(`no token for account ${attacker.toUpperCase()}`);
+      const t = actorCred(env.options, attacker);
+      if (!t) return no(`no session for account ${attacker.toUpperCase()}`);
       const same = sameIdentity(t, ownerToken);
       if (same) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} ${same}: not two tenants`);
     }
@@ -659,10 +680,10 @@ const exploreCrossActorValidator: Validator = {
     const o = authzOracle({ attacker: attackerRes, owner: ownerRes, control: controlRes, ownerMarkers: markers });
     const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}'s token`;
     const evidence: Evidence = {
-      request: reqLine("GET", url, attacker), response: `HTTP ${attackerRes.status}\n${excerpt(attackerRes.body)}`, sha256: sha(attackerRes.body),
+      request: reqLine("GET", url, attacker, env), response: `HTTP ${attackerRes.status}\n${excerpt(attackerRes.body)}`, sha256: sha(attackerRes.body),
       control: `GET ${ctl} -> HTTP ${controlRes.status}; owner (${owner.toUpperCase()}) -> HTTP ${ownerRes.status}, sha256 ${sha(ownerRes.body).slice(0, 12)}`,
     };
-    if (o.verdict !== "leak") return no(o.reason, o.verdict === "lead" ? evidence : undefined);
+    if (o.verdict !== "leak") return refute(no(o.reason, o.verdict === "lead" ? evidence : undefined), o.verdict === "denied" && DENY.has(attackerRes.status));
     // Without a marker the leak rests on "same body as the owner". That holds only for a URL that names one object:
     // on a collection or a "my …" route every caller gets their own scope, and two empty or default scopes are equal.
     if (!(marker && attackerRes.body.includes(marker))) {
@@ -688,7 +709,7 @@ const exploreCrossActorValidator: Validator = {
         if (marker && anonRes.body.includes(marker)) {
           const again = await sendAs(req, "anon", env, url);
           if (ok2xx(again.status) && again.body.includes(marker)) {
-            const ev2: Evidence = { request: reqLine("GET", url, "anon"), response: `HTTP ${anonRes.status}\n${excerpt(anonRes.body)}`, sha256: sha(anonRes.body), control: `GET ${ctl} -> HTTP ${controlRes.status}; the anonymous body carries ${owner.toUpperCase()}'s marker` };
+            const ev2: Evidence = { request: reqLine("GET", url, "anon", env), response: `HTTP ${anonRes.status}\n${excerpt(anonRes.body)}`, sha256: sha(anonRes.body), control: `GET ${ctl} -> HTTP ${controlRes.status}; the anonymous body carries ${owner.toUpperCase()}'s marker` };
             return { claimId: claim.id, state: "proven", validator: this.name, reason: `no token at all reads ${owner.toUpperCase()}'s object at ${path}: HTTP ${anonRes.status} and the body carries ${owner.toUpperCase()}'s marker (broken authentication, worse than cross-tenant)`, evidence: ev2, ceiling: "critical" };
           }
         }
@@ -718,7 +739,7 @@ const exploreSecretValidator: Validator = {
     const actor = req.as ?? "anon";
     const res = await sendAs(req, actor, env, url);
     const sent = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`;
-    const evidence = (what: string): Evidence => ({ request: reqLine((req.method ?? "GET").toUpperCase(), url, actor), response: `HTTP ${res.status}\n${what}`, sha256: sha(res.body) });
+    const evidence = (what: string): Evidence => ({ request: reqLine((req.method ?? "GET").toUpperCase(), url, actor, env), response: `HTTP ${res.status}\n${what}`, sha256: sha(res.body) });
     if (!ok2xx(res.status)) return no(`HTTP ${res.status}`, evidence("(no body kept)"));
     for (const p of PATTERNS) {
       if (p.sensitive === false) continue;
@@ -742,7 +763,11 @@ const exploreSecretValidator: Validator = {
         return { claimId: claim.id, state: "proven", validator: this.name, reason: `${p.title} served at ${pathOnly(url)} to ${actor === "anon" ? "anyone" : `account ${actor.toUpperCase()}`}${live}`, evidence: evidence(`${p.title}: ${masked}`), ceiling: p.severity };
       }
     }
-    return no("no secret of a known shape in the response (publishable keys and placeholders do not count)", evidence("(no secret)"));
+    // A file served as it is (a path with an extension, no query), with nothing of a known shape in it, answers the
+    // claim. The answer of a route, or of a request the model built, can hold a secret no shape describes: a lead.
+    const at = new URL(url);
+    const plainRead = (req.method ?? "GET").toUpperCase() === "GET" && !req.body && !at.search && /\.[a-z0-9]{1,5}$/i.test(at.pathname);
+    return refute(no("no secret of a known shape in the response (publishable keys and placeholders do not count)", evidence("(no secret)")), plainRead);
   },
 };
 
@@ -766,7 +791,7 @@ const exploreCredentialValidator: Validator = {
     let sent = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`;
     try { sent += ` ${decodeURIComponent(url)}`; } catch { /* keep */ }
     const res = await sendAs(req, actor, env, url);
-    const evidence: Evidence = { request: reqLine(method, url, actor), response: `HTTP ${res.status}\n(body withheld: ${res.body.length} bytes)`, sha256: sha(res.body) };
+    const evidence: Evidence = { request: reqLine(method, url, actor, env), response: `HTTP ${res.status}\n(body withheld: ${res.body.length} bytes)`, sha256: sha(res.body) };
     if (!ok2xx(res.status)) return no(`HTTP ${res.status}: not a successful read`, evidence);
     const cred = foreignCredential(env.options, actor, res.body, sent);
     if (!cred) return no("the response carries no other declared account's password, in clear or as an unsalted digest", evidence);
@@ -1335,7 +1360,7 @@ const exploreMassAssignValidator: Validator = {
     if (origin(readUrl) !== origin(upUrl)) return no("detail.readUrl must be on the same origin as the update endpoint");
     const actor = parseActor(d.as);
     if (!actor || actor === "anon") return no("need detail.as: a configured account whose own object is updated");
-    if (!actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
+    if (!actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
     if (!["POST", "PUT", "PATCH"].includes(method)) return no(`method ${method}: an update is POST, PUT or PATCH`);
     const bodyType: "json" | "form" = d.bodyType === "form" ? "form" : "json";
@@ -1409,7 +1434,7 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   const url = resolveExploreUrl(d.url, env.stagingUrl);
   if (!url || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("create mode writes only to the declared stagingUrl's origin");
   const actor = parseActor(d.as);
-  if (actor && actor !== "anon" && !actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
+  if (actor && actor !== "anon" && !actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
   const base = d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {};
   const fresh = (u: string) => JSON.parse(JSON.stringify(base).replace(/__UNIQUE__/g, listing ? () => u : () => nonce("u"))) as Record<string, unknown>;
   const create = async (extra: Record<string, unknown> | null) => {
@@ -1436,7 +1461,7 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   const r = createAssignOracle({ field: d.field, injected: d.value, controlRead: control, injectedRead: injected });
   const left = `; two objects were created (ids ${control.id} and ${injected.id}) and left in place: delete them`;
   if (r.verdict === "set") return { claimId: claim.id, state: "proven", validator: name, reason: `Mass-assignment on create at ${pathOnly(url)}: ${r.reason} (${privilegeField(String(d.field)) ? `whether "${d.field}" should be client-settable is the model's reading` : `"${d.field}" does not name a right, a role or a balance: a field its owner may write is not a flaw by itself`})${left}`, evidence: { request: `POST ${pathOnly(url)} with {"${d.field}": ${JSON.stringify(d.value)}}, read back at ${String(d.readUrl).replace(":id", injected.id)}`, response: `HTTP ${injected.status}\n${excerpt(injected.body)}`, sha256: sha(injected.body), control: `created without the field: id ${control.id}, read back HTTP ${control.status}` }, ceiling: privilegeField(String(d.field)) ? "high" : "low" };
-  return no(r.reason + left);
+  return refute(no(r.reason + left), r.verdict === "denied");
 }
 
 /* ---------------- explore.account-takeover ---------------- */
@@ -1463,7 +1488,7 @@ const exploreTakeoverValidator: Validator = {
     const old = declaredPassword(env.options, victim);
     const name = spec ? (spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username) : undefined;
     if (!spec || !old || !name) return no(`account ${victim.toUpperCase()} needs a declared login flow (username and passwordEnv): its own login is the proof, and its password is restored from it`);
-    if (attacker !== "anon" && !actorToken(env.options, attacker)) return no(`no token for account ${attacker.toUpperCase()}`);
+    if (attacker !== "anon" && !actorCred(env.options, attacker)) return no(`no session for account ${attacker.toUpperCase()}`);
     const at = (who: string) => resolveExploreUrl((d.url as string).replace(/:victim/g, encodeURIComponent(who)), env.stagingUrl);
     const url = at(name), ctl = at(`crenel-nonexistent-${randomBytes(6).toString("hex")}`);
     if (!url || !ctl || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the write goes only to the declared stagingUrl's origin");
@@ -1501,7 +1526,7 @@ const exploreTakeoverValidator: Validator = {
     const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
     // The write may have changed the password even when the takeover is not shown: the restore is always reported.
     const tail = session && restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : restoreNote;
-    const evidence: Evidence = { request: `${reqLine(method, url, attacker)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
+    const evidence: Evidence = { request: `${reqLine(method, url, attacker, env)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
     if (r.verdict !== "proven") return no(r.reason + tail, evidence);
     return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
   },
@@ -1527,7 +1552,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
   if (method !== "PUT" && method !== "PATCH" && method !== "POST") return no(`method ${method}: PUT, PATCH or POST (an object that already exists is never deleted)`);
   const owner = parseActor(d.owner) ?? "b", attacker = parseActor(d.attacker) ?? "a";
   if (owner === "anon" || attacker === "anon" || owner === attacker) return no("owner and attacker must be two configured accounts");
-  const ownerTok = actorToken(env.options, owner), attTok = actorToken(env.options, attacker);
+  const ownerTok = actorCred(env.options, owner), attTok = actorCred(env.options, attacker);
   if (!ownerTok || !attTok) return no(`tokens for accounts ${owner.toUpperCase()} and ${attacker.toUpperCase()} are needed`);
   const same = sameIdentity(attTok, ownerTok);
   if (same) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} ${same}: not two tenants`);
@@ -1550,7 +1575,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     const afterAnon = await read();
     const att = await write(attacker, value);
     const after = await read();
-    const v = crossWriteOracle({ method: "PUT", field, value, before, afterAnon, attacker: att, after });
+    const v = crossWriteOracle({ method: method as "PUT" | "PATCH" | "POST", field, value, before, afterAnon, attacker: att, after });
     let left = "";
     if (fieldRaw(after.body, field) !== v0) {
       try { await write(owner, v0); left = fieldRaw((await read()).body, field) === v0 ? `; the owner put "${field}" back` : `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; } catch { left = `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; }
@@ -1559,7 +1584,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}\n${sent.slice(0, 300)}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `${owner.toUpperCase()} read ${pathOnly(readUrl)} before: HTTP ${before.status}; after the same write with no credentials: HTTP ${afterAnon.status}; after the attacker's: HTTP ${after.status}` };
     if (v.verdict === "written") return { claimId: claim.id, state: "proven", validator: name, reason: `Account ${attacker.toUpperCase()} changes ${owner.toUpperCase()}'s existing object (${owner.toUpperCase()} reads it at ${pathOnly(readUrl)}) through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "high" };
     if (v.verdict === "anon-written") return { claimId: claim.id, state: "proven", validator: name, reason: `No credentials at all change ${owner.toUpperCase()}'s existing object through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "critical" };
-    return no(v.reason + left, evidence);
+    return refute(no(v.reason + left, evidence), v.verdict === "denied" && DENY.has(att.status) && ok2xx(after.status));
   } catch (e) { return no(`request failed: ${(e as Error).message}`); }
 }
 
@@ -1573,23 +1598,30 @@ const exploreCrossWriteValidator: Validator = {
     if (d.createUrl === undefined && typeof (d as { readUrl?: unknown }).readUrl === "string") return existingObjectWrite(claim, env, this.name);
     if (typeof d.createUrl !== "string" || typeof d.objectUrl !== "string" || !d.objectUrl.includes(":id")) return no('need detail.createUrl (where the owner creates the object) and detail.objectUrl with ":id"');
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "DELETE";
-    if (method !== "DELETE" && method !== "PUT" && method !== "PATCH") return no(`method ${method}: DELETE, PUT or PATCH`);
+    if (method !== "DELETE" && method !== "PUT" && method !== "PATCH" && method !== "POST") return no(`method ${method}: DELETE, PUT, PATCH or POST`);
+    // Some APIs create with PUT and update with POST: the claim says so, the proof is the same.
+    const createMethod = typeof (d as { createMethod?: unknown }).createMethod === "string" && (d as { createMethod: string }).createMethod.toUpperCase() === "PUT" ? "PUT" : "POST";
+    const cm = (d as { createMethod?: unknown }).createMethod;
+    if (cm !== undefined && (typeof cm !== "string" || !/^(post|put)$/i.test(cm))) return no("detail.createMethod: POST or PUT");
     const owner = parseActor(d.owner) ?? "b", attacker = parseActor(d.attacker) ?? "a";
     if (owner === "anon" || attacker === "anon" || owner === attacker) return no("owner and attacker must be two configured accounts");
-    const ownerTok = actorToken(env.options, owner), attTok = actorToken(env.options, attacker);
+    const ownerTok = actorCred(env.options, owner), attTok = actorCred(env.options, attacker);
     if (!ownerTok || !attTok) return no(`tokens for accounts ${owner.toUpperCase()} and ${attacker.toUpperCase()} are needed`);
     const same = sameIdentity(attTok, ownerTok);
     if (same) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} ${same}: not two tenants`);
     const createUrl = resolveExploreUrl(d.createUrl, env.stagingUrl);
     if (!createUrl || !env.stagingUrl || new URL(createUrl).origin !== new URL(env.stagingUrl).origin) return no("writes go only to the declared stagingUrl's origin");
     const obj = d.createBody && typeof d.createBody === "object" && !Array.isArray(d.createBody) ? d.createBody : {};
-    const body = JSON.stringify(obj).replace(/__UNIQUE__/g, () => nonce("u"));
+    const unique = JSON.stringify(obj).includes("__UNIQUE__") ? nonce("u") : undefined;
+    const body = JSON.stringify(obj).replace(/__UNIQUE__/g, () => unique ?? "");
     const field = typeof d.field === "string" ? d.field : undefined;
+    // A field named with no value: the write sets a fresh one (JSON drops an undefined value, and nothing would change).
+    if (field && d.value === undefined) (d as { value?: unknown }).value = nonce("w");
     const writeBody = method === "DELETE" ? undefined : JSON.stringify({ ...(d.body && typeof d.body === "object" && !Array.isArray(d.body) ? d.body : {}), ...(field ? { [field]: d.value } : {}) });
     const json = { "content-type": "application/json" };
     let objUrl = "";
     try {
-      const created = await sendAs({ url: createUrl, method: "POST", headers: json, body }, owner, env, createUrl);
+      const created = await sendAs({ url: createUrl, method: createMethod, headers: json, body }, owner, env, createUrl);
       // An object addressed by something other than an id (a slug, a name): detail.idField names it in the create answer.
       const named = typeof (d as { idField?: unknown }).idField === "string" ? fieldRaw(created.body, (d as { idField: string }).idField) : undefined;
       const id = !ok2xx(created.status) ? undefined : named !== undefined && named !== null ? String(named) : createdId(created.body);
@@ -1603,16 +1635,16 @@ const exploreCrossWriteValidator: Validator = {
       const afterAnon = await read();
       const att = await write(attacker);
       const after = await read();
-      const v = crossWriteOracle({ method: method as "DELETE" | "PUT" | "PATCH", field, value: d.value, before, afterAnon, attacker: att, after });
+      const v = crossWriteOracle({ method: method as "DELETE" | "PUT" | "PATCH" | "POST", field, value: d.value, before, afterAnon, attacker: att, after, unique });
       // Leave nothing behind that the proof created: the owner deletes its object when it still exists.
       let left = "";
-      if (ok2xx(after.status)) {
+      if (ok2xx(after.status) && !(method === "DELETE" && v.verdict === "written")) {
         try { const del = await sendAs({ url: objUrl, method: "DELETE" }, owner, env, objUrl); left = ok2xx(del.status) ? "; the owner then deleted the test object" : `; the test object ${pathOnly(objUrl)} is left in place (owner's DELETE answered ${del.status})`; } catch { left = `; the test object ${pathOnly(objUrl)} is left in place`; }
       }
       const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}${writeBody ? `\n${writeBody.slice(0, 300)}` : ""}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `created by ${owner.toUpperCase()} (HTTP ${created.status}); ${owner.toUpperCase()} read HTTP ${before.status}; anonymous ${method} then ${owner.toUpperCase()} read HTTP ${afterAnon.status}; after ${attacker.toUpperCase()}'s ${method}, ${owner.toUpperCase()} reads HTTP ${after.status}` };
       if (v.verdict === "written") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Account ${attacker.toUpperCase()} ${method === "DELETE" ? "deletes" : "changes"} ${owner.toUpperCase()}'s object at ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "high" };
       if (v.verdict === "anon-written") return { claimId: claim.id, state: "proven", validator: this.name, reason: `No credentials at all ${method === "DELETE" ? "delete" : "change"} ${owner.toUpperCase()}'s object at ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "critical" };
-      return no(v.reason + left, evidence);
+      return refute(no(v.reason + left, evidence), v.verdict === "denied" && DENY.has(att.status) && ok2xx(after.status));
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }
   },
 };
@@ -1624,7 +1656,9 @@ const exploreCrossWriteValidator: Validator = {
 // (a stable "absent" answer that the existing one differs from). The username goes
 // in a JSON/form field, a query param, or a bodyTemplate with "__USER__". Read-only
 // by nature (a failed login changes nothing); a reset that emails is NOT sent (the
-// model must point at login/sign-up probing, not a mailer). See userenum.test.ts.
+// model must point at a login or an availability check, not a mailer). A sign-up is
+// the exception that writes: an unknown name it accepts is an account created, so the
+// probe stops at the first one and reports it instead of proving. See userenum.test.ts.
 const exploreUserEnumValidator: Validator = {
   class: "explore.user-enum",
   name: "user enumeration (existing vs non-existing username, two-absent control)",
@@ -1659,11 +1693,20 @@ const exploreUserEnumValidator: Validator = {
     };
     const send = async (user: string) => { const r = await sendAs(build(user), "anon", env, resolveExploreUrl(build(user).url, env.stagingUrl) ?? url0); return { status: r.status, body: r.body }; };
     let rE, rA1, rA2;
-    try { rE = await send(existing); rA1 = await send(a1); rA2 = await send(a2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    try {
+      rE = await send(existing); rA1 = await send(a1);
+      // An unknown name accepted where the known one is refused is a sign-up that has just created an account:
+      // the second control would create another. One account is the price of finding out; it is named, not proven.
+      if (method !== "GET" && method !== "HEAD" && ok2xx(rA1.status) && !ok2xx(rE.status)) {
+        return no(`the endpoint accepts an unknown name (HTTP ${rA1.status}) and refuses the existing one (HTTP ${rE.status}): taken for a sign-up, so the second control was not sent. If it is one, it created the account "${a1}": remove it. Point the claim at a login or a GET availability check`,
+          { request: `${method} ${pathOnly(url0)} with an existing then one non-existing username`, response: `existing "${existing}" -> HTTP ${rE.status}; non-existing "${a1}" -> HTTP ${rA1.status}` });
+      }
+      rA2 = await send(a2);
+    } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     const r = userEnumOracle({ existingName: existing, absentName1: a1, absentName2: a2, existing: rE, absent1: rA1, absent2: rA2 });
     const evidence: Evidence = { request: `${method} ${pathOnly(url0)} with an existing vs two non-existing usernames`, response: r.reason, control: `existing "${existing}" -> HTTP ${rE.status}; non-existing -> HTTP ${rA1.status} and ${rA2.status} (identical)` };
     if (r.verdict === "enum") return { claimId: claim.id, state: "proven", validator: this.name, reason: `User enumeration at ${pathOnly(url0)}: ${r.reason}`, evidence, ceiling: "low" };
-    return no(r.reason, evidence);
+    return refute(no(r.reason, evidence), r.verdict === "denied" && [rE, rA1, rA2].every((x) => x.status < 500 && x.status !== 429));
   },
 };
 
@@ -1689,7 +1732,7 @@ const exploreePrivEscValidator: Validator = {
     if (!env.scope.isHostAllowed(gate)) return no("off-scope gate host");
     const actor = parseActor(d.as);
     if (!actor || actor === "anon") return no("need detail.as: the account that escalates its own privilege");
-    if (!actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
+    if (!actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
     if (!["POST", "PUT", "PATCH"].includes(method)) return no(`method ${method}: a self-update is POST, PUT or PATCH`);
     const bodyType: "json" | "form" = d.bodyType === "form" ? "form" : "json";
@@ -1717,7 +1760,7 @@ const exploreePrivEscValidator: Validator = {
     const r = privEscOracle({ gateBefore1: before1, gateBefore2: before2, gateAfter: after, gateAnon });
     const evidence: Evidence = { request: `${method} ${pathOnly(upUrl)} as ${actor.toUpperCase()} with {"${d.field}": ${JSON.stringify(d.value)}}, gate GET ${pathOnly(gate)}`, response: r.reason, control: `${actor.toUpperCase()} gate before: HTTP ${before1.status}, ${before2.status}; anonymous gate: HTTP ${gateAnon.status}; after: HTTP ${after.status}` };
     if (r.verdict === "escalated") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Privilege escalation: account ${actor.toUpperCase()} at ${pathOnly(upUrl)}: ${r.reason}${restore}`, evidence, ceiling: "critical" };
-    return no(r.reason + restore, evidence);
+    return refute(no(r.reason + restore, evidence), r.held);
   },
 };
 
@@ -1748,7 +1791,7 @@ const exploreDataExposureValidator: Validator = {
     if (!url) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url)) return no("off-scope host");
     const actor = parseActor(d.as) ?? "a";
-    if (actor !== "anon" && !actorToken(env.options, actor)) return no(`no token configured for account ${actor.toUpperCase()}`);
+    if (actor !== "anon" && !actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
     // Markers of every account OTHER than the reader (declared, or derived at run time).
     const others = (["a", "b", "c"] as const).filter((k) => k !== actor).map((k) => [k, actorMarker(env.options, k)] as const).filter((x): x is readonly ["a" | "b" | "c", string] => !!x[1]);
     if (others.length < 2) return no("fewer than two other accounts have a marker: declare or derive accounts.<x>.marker so aggregate exposure can be told from a single shared object");
@@ -1757,8 +1800,8 @@ const exploreDataExposureValidator: Validator = {
     // A marker the request itself carries would be an echo, not data the server holds.
     let sent = url.toLowerCase(); try { sent = decodeURIComponent(sent); } catch { /* keep */ }
     const seen = others.filter(([, m]) => res.body.includes(m) && !sent.includes(m.toLowerCase()));
-    if (seen.length < 2) return no(`the response carries ${seen.length} other account's marker(s): not shown to aggregate several tenants (cross-actor covers a single object)`, { request: reqLine("GET", url, actor), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body) });
-    const evidence: Evidence = { request: reqLine("GET", url, actor), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body), control: `markers of ${seen.map(([k]) => k.toUpperCase()).join(", ")} all present` };
+    if (seen.length < 2) return no(`the response carries ${seen.length} other account's marker(s): not shown to aggregate several tenants (cross-actor covers a single object)`, { request: reqLine("GET", url, actor, env), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body) });
+    const evidence: Evidence = { request: reqLine("GET", url, actor, env), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body), control: `markers of ${seen.map(([k]) => k.toUpperCase()).join(", ")} all present` };
     // Boundary: an anonymous read must not get the same aggregate (else it is public, worse).
     if (actor !== "anon") {
       const anon = await sendAs({ url, method: "GET" }, "anon", env, url);
@@ -1802,7 +1845,7 @@ const exploreBflaValidator: Validator = {
     if (!P) return no("no account is flagged accounts.<x>.privileged in the config: declare which account the function is meant for");
     if (P === normal) return no("the privileged and normal accounts are the same");
     if (normal === "anon") return no("the normal account must be a configured account (anonymous is the boundary control)");
-    if (!actorToken(env.options, P) || !actorToken(env.options, normal)) return no(`tokens for ${P.toUpperCase()} and ${normal.toUpperCase()} are needed`);
+    if (!actorCred(env.options, P) || !actorCred(env.options, normal)) return no(`tokens for ${P.toUpperCase()} and ${normal.toUpperCase()} are needed`);
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "GET";
     const isRead = method === "GET" || method === "HEAD";
     if (!isRead && !env.scope.allowActiveTesting) return no(`a ${method} function call changes state: needs allowActiveTesting`);
@@ -1819,7 +1862,7 @@ const exploreBflaValidator: Validator = {
     const r = bflaOracle({ isRead, privileged: rP, normal: rN, anon: rAnon, control: rCtl });
     const evidence: Evidence = { request: `${method} ${pathOnly(url)} as ${normal.toUpperCase()} (normal) vs ${P.toUpperCase()} (privileged)`, response: `HTTP ${rN.status}\n${excerpt(rN.body)}`, sha256: sha(rN.body), control: `privileged ${P.toUpperCase()} -> HTTP ${rP.status}; anonymous -> HTTP ${rAnon.status}; nonsense variant as ${normal.toUpperCase()} -> HTTP ${rCtl.status}` };
     if (r.verdict === "bfla") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Broken function-level authorization at ${pathOnly(url)}: ${r.reason}`, evidence, ceiling: "high" };
-    return no(r.reason, evidence);
+    return refute(no(r.reason, evidence), r.held);
   },
 };
 
@@ -2062,7 +2105,7 @@ const exploreFlagValidator: Validator = {
     const sent = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`;
     const pattern = (env.options.explore as { flagPattern?: string } | undefined)?.flagPattern;
     const o = flagOracle({ body: res.body, pattern, sent });
-    const evidence: Evidence = { request: reqLine((req.method ?? "GET").toUpperCase(), url, actor), response: `HTTP ${res.status}\n${o.flag ?? "(no flag)"}`, sha256: sha(res.body) };
+    const evidence: Evidence = { request: reqLine((req.method ?? "GET").toUpperCase(), url, actor, env), response: `HTTP ${res.status}\n${o.flag ?? "(no flag)"}`, sha256: sha(res.body) };
     if (o.verdict !== "proven") return no(o.reason, evidence);
     return { claimId: claim.id, state: "proven", validator: this.name, reason: o.reason, evidence, ceiling: "high" };
   },
@@ -2169,7 +2212,7 @@ const exploreWeakCredentialValidator: Validator = {
     const path = pathOnly(loginUrl(ctx, spec));
     const ev: Evidence = { request: `POST ${path} (account ${one_(d.username)}, a random password then ${tried} common ones)`, response: r.reason, control: control ? `random password → ${control.status}, no session` : undefined };
     if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Guessable password at ${path}: account ${one_(d.username)} logs in with ${maskPassword(found)}; ${r.reason}`, evidence: ev, ceiling: "high" };
-    return no(`${r.reason}${failure ? ` (${failure})` : ""}`, ev);
+    return refute(no(`${r.reason}${failure ? ` (${failure})` : ""}`, ev), !failure && r.verdict === "refuted");
   },
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
