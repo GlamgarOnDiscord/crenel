@@ -271,6 +271,7 @@ export class Explorer {
     // Reconnaissance before the first model call, deterministic and cheap: the
     // page and the routes its scripts cite, so the first turn already has
     // something to work on (a model call costs more than a few GETs).
+    await this.sessions();
     await this.deriveAccountMarkers();
     const sourceRoutes = discoverSourceRoutes(this.d.projectDir);
     if (sourceRoutes.length) this.history.push(`[reconnaissance source, avant le premier tour]\n${sourceRoutes.length} route(s) déclarée(s) dans le code — carte seulement, jamais une preuve:\n${fence(untrusted("source-routes", sourceRoutes.map((r) => `${r.method} ${r.path}  (${r.file}:${r.line})`).join("\n"), 8000))}`);

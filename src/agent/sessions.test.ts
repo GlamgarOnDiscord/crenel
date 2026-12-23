@@ -74,12 +74,14 @@ test("a cookie-only login is carried: both accounts act through their cookie, an
   const { join } = await import("node:path");
   const users: Record<string, string> = { ana: "pw-ana", bob: "pw-bob" };
   const who = (c?: string) => /sid=s-(\w+)/.exec(c ?? "")?.[1];
+  const seen: string[] = [];
   const srv = createServer((req, res) => {
     let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
       const J = (st: number, b: unknown, h: Record<string, string> = {}) => { res.writeHead(st, { "content-type": "application/json", ...h }); res.end(JSON.stringify(b)); };
       if (req.url === "/signin" && req.method === "POST") { const b = JSON.parse(c || "{}") as { username?: string; password?: string }; return b.username && users[b.username] === b.password ? J(200, { ok: true }, { "set-cookie": `sid=s-${b.username}; Path=/; HttpOnly` }) : J(401, { error: "bad" }); }
       const me = who(req.headers.cookie);
       const m = /^\/notes\/(\w+)$/.exec(req.url ?? "");
+      if (m) seen.push(`${me ?? "anon"}:${m[1]}`);
       const owners: Record<string, string> = { "1": "ana", "2": "bob" };
       if (m) { if (!me) return J(401, {}); const o = owners[m[1]!]; return o ? J(200, { id: Number(m[1]), owner: o, text: `private note of ${o}` }) : J(404, {}); } // any signed-in account reads any note
       return J(404, {});
@@ -99,5 +101,8 @@ test("a cookie-only login is carried: both accounts act through their cookie, an
     const env = { scope, projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts } } };
     const v = await validateClaim({ id: "c1", class: "explore.cross-actor", detail: { url: "/notes/2", owner: "b", attacker: "a" } } as never, env as never);
     assert.equal(v.state, "proven", v.reason);
+    // Each account went through its own cookie: the owner and the attacker both read note 2, nobody else did.
+    assert.ok(seen.includes("bob:2") && seen.includes("ana:2"), seen.join(","));
+    assert.ok(seen.every((s) => /^(ana|bob|anon):/.test(s)), seen.join(","));
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); delete process.env.CK_PW_A; delete process.env.CK_PW_B; }
 });

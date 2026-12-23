@@ -25,4 +25,5 @@ test("cross-write DELETE on an application that answers 200 with its shell for a
   assert.equal(crossWriteOracle({ method: "DELETE", before: obj, afterAnon: obj, attacker: r(200, true), after: obj, unique: "cru123" }).verdict, "denied", "still served");
   assert.equal(crossWriteOracle({ method: "DELETE", before: obj, afterAnon: obj, attacker: r(403), after: shell, unique: "cru123" }).verdict, "denied", "the attacker's DELETE was refused");
   assert.equal(crossWriteOracle({ method: "DELETE", before: obj, afterAnon: obj, attacker: r(200, true), after: shell }).verdict, "denied", "no unique value to follow");
+  assert.equal(crossWriteOracle({ method: "DELETE", before: obj, afterAnon: obj, attacker: r(200, true), after: { status: 500, body: "error" }, unique: "cru123" }).verdict, "denied", "a failed read is not an absence");
 });

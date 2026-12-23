@@ -8,7 +8,8 @@
 // A failed login means fewer probes, never a finding. Logging in is a POST, so
 // it needs scope.allowActiveTesting, like the authz-matrix login it mirrors.
 // A login may give a bearer, a session cookie, or both: whatever it gives is
-// carried. A cookie-only session has no token to read an identity from.
+// carried. A cookie-only session has no token to read an identity from, nor
+// a lifetime: it is taken again every ten minutes.
 //
 // Sessions are held per login spec OBJECT of the loaded config, so a second
 // run, another target or a reloaded config never reuses a token: it holds
@@ -27,6 +28,8 @@ const failed = new WeakMap<LoginSpec, number>();
 const RETRY_MS = 30_000;
 /** Renew this long before the token's own expiry, so a multi-request proof does not straddle it. */
 const SKEW_MS = 10_000;
+/** A cookie says nothing readable about its lifetime: a cookie-only session is taken again after this long. */
+const COOKIE_TTL_MS = 10 * 60_000;
 
 /** The `exp` of a JWT in milliseconds, or undefined (opaque token, no exp). Pure. */
 export function jwtExpiry(token: string): number | undefined {
@@ -94,7 +97,7 @@ export async function ensureSessions(accounts: Record<string, SessionAccount | u
     try {
       const s = await login({ stagingUrl, scope } as unknown as CheckContext, spec, env);
       if (!s.token && !s.cookie) { failed.set(spec, now); lines.push(`account ${k}: the login returned neither a token nor a session cookie`); continue; }
-      held.set(spec, { token: s.token ?? "", cookie: s.cookie, exp: s.token ? jwtExpiry(s.token) : undefined, cred, origin });
+      held.set(spec, { token: s.token ?? "", cookie: s.cookie, exp: s.token ? jwtExpiry(s.token) : now + COOKIE_TTL_MS, cred, origin });
       failed.delete(spec);
       lines.push(`account ${k} logged in`);
     } catch (err) {
