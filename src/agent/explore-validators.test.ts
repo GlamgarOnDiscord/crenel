@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { controlUrl, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+import { controlUrl, isTimeout, probeBreaker, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -851,6 +851,7 @@ test("user-enum: a sign-up that accepts an unknown name is stopped at one create
     assert.equal(v.refuted, undefined, "a sign-up that tells a taken name apart stays a lead");
     assert.equal(created.length, 1, "the second control is not sent");
     assert.ok(v.reason.includes(created[0]!), "the account left behind is named");
+    assert.ok(v.left?.includes(created[0]!), "and reported as left on the target");
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -1235,4 +1236,36 @@ test("cross-actor-write: an API that creates with PUT and updates with POST is t
       assert.equal(store.size, 0, "the test objects were removed");
     } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+test("probeBreaker: probing stops when the first request times out, or after two timeouts in a row; an error that is not a timeout never stops it", async () => {
+  // What the scoped client throws when a target does not answer: an AbortError whose cause is the timeout.
+  const timedOut = Object.assign(new Error("The operation was aborted"), { name: "AbortError", code: "ABORT_ERR", cause: Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }) });
+  assert.equal(isTimeout(timedOut), true);
+  assert.equal(isTimeout(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })), false, "the kill switch is not a timeout");
+  assert.equal(isTimeout(new Error("connect ECONNREFUSED")), false);
+  const timeout = () => Promise.reject(timedOut);
+  const refused = () => Promise.reject(new Error("connect ECONNREFUSED"));
+  let sent = 0;
+  const ok = () => { sent++; return Promise.resolve(200); };
+
+  const first = probeBreaker("host");
+  await assert.rejects(first.run(timeout));
+  assert.match(first.halted() ?? "", /before any was answered/);
+  await assert.rejects(first.run(ok), /stopped answering/);
+  assert.equal(sent, 0, "nothing is sent once probing has stopped");
+
+  const later = probeBreaker("q");
+  assert.equal(await later.run(ok), 200);
+  await assert.rejects(later.run(timeout));
+  assert.equal(later.halted(), null, "one slow answer is not a hung target");
+  assert.equal(await later.run(ok), 200);
+  await assert.rejects(later.run(timeout));
+  await assert.rejects(later.run(refused));
+  await assert.rejects(later.run(timeout));
+  assert.match(later.halted() ?? "", /two timeouts in a row/);
+
+  const errors = probeBreaker("q");
+  for (let i = 0; i < 5; i++) await assert.rejects(errors.run(refused));
+  assert.equal(errors.halted(), null);
 });

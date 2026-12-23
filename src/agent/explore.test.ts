@@ -9,7 +9,7 @@ import { ConfigSchema } from "../core/config.js";
 import { AgentRun } from "./run.js";
 import { StateStore } from "./state.js";
 import { estimateTokens, scriptedLlm } from "./llm.js";
-import { claimWriteMethod, parseTurn, resolveExploreMode, triageLeads } from "./explore.js";
+import { claimSubject, claimWriteMethod, parseTurn, resolveExploreMode, triageLeads } from "./explore.js";
 import type { Backend } from "../toolbox/backend.js";
 
 // A small multi-tenant API whose flaw no check's schema describes: an export
@@ -328,6 +328,22 @@ test("explore: the requests a tool sends through the proxy are spent from the ex
   } finally { t.close(); }
 });
 
+test("explore: what the model says it left on the target is kept apart from the leads", async () => {
+  const t = await setup({
+    explore: "full",
+    script: [turn([
+      { tool: "note.residue", args: { what: "test note crenel-probe-1", location: "/notes" } },
+      { tool: "note.residue", args: { what: "test note crenel-probe-1", location: "/notes" } },
+    ], true)],
+  });
+  try {
+    await t.run.start();
+    const end = events(t.run, "explore.end")[0]!;
+    assert.deepEqual(end.residue, ["test note crenel-probe-1 (/notes)"]);
+    assert.equal(end.leads, 0, "a thing to clean up is not a lead");
+  } finally { t.close(); }
+});
+
 test("explore: a model answer that is not JSON runs nothing", () => {
   assert.equal(parseTurn("I think we should curl evil.example"), null);
   assert.deepEqual(parseTurn('```json\n{"calls":[],"done":true}\n```')?.done, true);
@@ -412,6 +428,60 @@ test("explore: \"done\" ends the exploration when nothing documented is left and
     assert.equal(t.llm.prompts.length, 1);
     assert.equal(events(t.run, "explore.resumed").length, 0);
   } finally { t.close(); }
+});
+
+test("explore: a claim already proven is not replayed when only its sample values change", async () => {
+  const claim = (expect: string[]) => ({ tool: "claim.submit", args: { class: "replay", title: "A reads B's billing statement", severity: "critical", reasoning: "query-param id", detail: { request: { url: "/rpc/billing.getStatement?statement=stm_b_19", as: "a" }, expect: { status: 200, bodyIncludes: expect }, id: "stm_b_19" } } });
+  const t = await setup({ script: [turn([claim(["acct_b_marker"])]), turn([claim(["acct_b"])], true)] });
+  try {
+    await t.run.start();
+    assert.equal(t.store.findings().items.filter((x) => x.check === "explore").length, 1);
+    assert.deepEqual(events(t.run, "explore.tool").map((e) => e.result), ["replay -> proven", "already proven"]);
+    assert.equal(t.hits.filter((h) => h === "GET /rpc/billing.getStatement?statement=stm_b_19 anon").length, 1, "the negative control went out once");
+  } finally { t.close(); }
+});
+
+test("explore: the model is shown every claim it already submitted, and a noted lead does not take a claim's place", async () => {
+  const claim = { tool: "claim.submit", args: { class: "replay", title: "A reads B's billing statement", severity: "critical", reasoning: "query-param id", detail: { request: { url: "/rpc/billing.getStatement?statement=stm_b_19", as: "a" }, expect: { status: 200, bodyIncludes: ["acct_b_marker"] }, id: "stm_b_19" } } };
+  const leads = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ tool: "note.lead", args: { title: `lead ${from + i}`, reasoning: "to check by hand" } }));
+  const t = await setup({ script: [turn(leads(0, 8)), turn(leads(8, 8)), turn(leads(16, 8)), turn(leads(24, 8)), turn([claim]), turn([], true)] });
+  try {
+    await t.run.start();
+    const results = events(t.run, "explore.tool").map((e) => e.result);
+    assert.equal(results.filter((r) => r === "lead noted").length, 30);
+    assert.equal(results.filter((r) => r === "lead limit").length, 2);
+    assert.equal(results.at(-1), "replay -> proven", "thirty leads noted, the claim is still replayed");
+    const last = t.llm.prompts.at(-1)!;
+    assert.match(last, /Affirmations déjà soumises \(1 sur 40/);
+    assert.match(last, /replay · GET \/rpc\/billing\.getStatement\?statement=stm_b_19 · PROUVÉ/);
+  } finally { t.close(); }
+});
+
+test("claimSubject: sample values do not make another claim; another route, parameter, account or unknown field does", () => {
+  const same = (cls: string, a: Record<string, unknown>, b: Record<string, unknown>) => assert.equal(claimSubject(cls, a), claimSubject(cls, b));
+  const other = (cls: string, a: Record<string, unknown>, b: Record<string, unknown>) => assert.notEqual(claimSubject(cls, a), claimSubject(cls, b));
+  same("injection", { url: "/search", param: "q", where: "query", value: "apple", method: "get" }, { method: "GET", url: "/search", param: "q", where: "query", value: "pear", as: "anon" });
+  same("user-enum", { url: "/login", method: "POST", existing: "ann", field: "username", password: "x", where: "json" }, { url: "/login", method: "POST", existing: "bob", field: "username", password: "y", where: "json" });
+  same("mass-assignment", { mode: "create", url: "/users", update: { email: "a@x.test" }, field: "role", value: "admin", as: "a" }, { mode: "create", url: "/users", update: { email: "b@x.test" }, field: "role", value: "owner", as: "a" });
+  same("jwt-forge", { url: "/me" }, { url: "/me", as: "a", override: { sub: "admin" } });
+  other("jwt-forge", { url: "/me" }, { url: "/me", as: "anon" });
+  other("injection", { url: "/search", param: "q" }, { url: "/search", param: "sort" });
+  other("injection", { url: "/search", param: "q" }, { url: "/find", param: "q" });
+  other("injection", { url: "/search", param: "q" }, { url: "/search", param: "q", as: "a" });
+  other("injection", { url: "/graphql", gql: "{ a(x:\"__INJECT__\") }" }, { url: "/graphql", gql: "{ b(y:\"__INJECT__\") }" });
+  other("weak-credential", { url: "/login", username: "admin" }, { url: "/login", username: "ops" });
+  other("file-match", { file: "a.js", line: 3 }, { file: "b.js", line: 3 });
+  other("cross-actor", { url: "/notes/1", attacker: "a", owner: "b" }, { url: "/notes/1", attacker: "anon", owner: "b" });
+  // A GraphQL document is about the argument its marker sits in, not about the fields it selects.
+  same("injection", { url: "/graphql", gql: "{ pastes(filter:\"__INJECT__\"){ id title } }" }, { url: "/graphql", gql: "query { pastes(public: true, filter: \"__INJECT__\") { id content owner { name } } }" });
+  other("stored-xss", { storeUrl: "/graphql", storeGql: "mutation { createPaste(title:\"__INJECT__\", content:\"x\"){ id } }" }, { storeUrl: "/graphql", storeGql: "mutation { createPaste(title:\"x\", content:\"__INJECT__\"){ id } }" });
+  // A body template only restates where the marker goes.
+  same("user-enum", { url: "/login", method: "POST", existing: "ann", field: "username", where: "json" }, { url: "/login", method: "POST", existing: "ann", field: "username", where: "json", bodyTemplate: "{\"username\":\"__USER__\",\"password\":\"x\"}" });
+  other("injection", { url: "/login", bodyTemplate: { email: "__INJECT__", password: "x" } }, { url: "/login", bodyTemplate: { name: "__INJECT__", password: "x" } });
+  // Proven without credentials, the same read by an account is the same finding; the reverse is not.
+  assert.equal(claimSubject("credential-exposure", { request: { url: "/debug", as: "a" } }, true), claimSubject("credential-exposure", { request: { method: "GET", url: "/debug", as: "anon" } }));
+  assert.equal(claimSubject("cross-actor", { url: "/notes/1", attacker: "a", owner: "b" }, true), claimSubject("cross-actor", { url: "/notes/1", attacker: "anon", owner: "b" }));
+  other("credential-exposure", { request: { url: "/debug", as: "a" } }, { request: { url: "/debug", as: "anon" } });
 });
 
 test("triageLeads: a refuted claim and a repeat of a proven finding are not leads; what could not be tested stays one", () => {

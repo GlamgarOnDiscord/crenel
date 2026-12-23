@@ -22,7 +22,9 @@ import { triageLeads } from "./agent/triage.js";
 import { reviewBundle } from "./agent/bundle-review.js";
 import { checkModelEndpoint, claudeCli, DEFAULT_MODEL, detectClaude, parseEffort, selectLlm } from "./agent/llm.js";
 import { crawlLiveBundle, extractEndpoints, extractQueryParams } from "./checks/live-bundle.js";
-import { runAutoProbe, sourceRoutesToEndpoints, type Endpoint } from "./agent/autoprobe.js";
+import { apiDocEndpoints, runAutoProbe, sourceRoutesToEndpoints, type Endpoint } from "./agent/autoprobe.js";
+import { apiOperations } from "./agent/apidoc.js";
+import { SPEC_PATHS, embeddedSwaggerDoc, servedSpec } from "./checks/api-docs.js";
 import { discoverSourceRoutes } from "./agent/source-routes.js";
 import { Scope } from "./core/scope.js";
 import { toJunit } from "./report/junit.js";
@@ -557,6 +559,17 @@ async function main(): Promise<number> {
     for (const endpoint of sourceRoutesToEndpoints(discoverSourceRoutes(projectDir), base)) {
       const key = `${endpoint.url}\n${endpoint.template ?? ""}`;
       if (!known.has(key)) { known.add(key); endpoints.push(endpoint); }
+    }
+    // The API description the target serves, when it serves one: its GET operations and its login route.
+    const described: string[] = files.map((f) => embeddedSwaggerDoc(f.body)).filter((x): x is string => !!x);
+    const served = await servedSpec(base, scope, ((config.options["api-docs"] ?? {}) as { paths?: string[] }).paths ?? SPEC_PATHS);
+    if (served) described.push(served.text);
+    for (const text of described) for (const endpoint of apiDocEndpoints(apiOperations(text) ?? [], base)) {
+      const key = `${endpoint.url}\n${endpoint.template ?? ""}`;
+      // A route the bundle or the source already gave keeps what the description adds: its parameters, and whether it is open or a login.
+      const had = endpoints.find((e) => `${e.url.split("?")[0]}\n${e.template ?? ""}` === key);
+      if (had) { had.params = [...new Set([...(had.params ?? []), ...(endpoint.params ?? [])])]; if (endpoint.open) had.open = true; if (endpoint.login) had.login = true; }
+      else { known.add(key); endpoints.push(endpoint); }
     }
     log(`autoprobe: ${endpoints.length} endpoint(s) discovered; probing...`);
     const env = { scope, projectDir, options: config.options, stagingUrl: config.scope.stagingUrl, checks: REGISTRY };

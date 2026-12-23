@@ -116,6 +116,7 @@ const TOOL_ARGS = {
   "bundle.fetch": z.object({ path: z.string().max(2000).optional(), grep: z.string().max(200).optional() }),
   "toolbox.run": z.object({ tool: z.enum(TOOL_NAMES as unknown as [ToolName, ...ToolName[]]), args: z.array(z.string()).max(40).default([]) }),
   "note.lead": z.object({ title: z.string().min(1).max(200), reasoning: z.string().max(2000).default(""), severity: severity.default("low"), location: z.string().max(500).optional(), requests: z.array(requestOrLine).max(5).optional() }),
+  "note.residue": z.object({ what: z.string().min(1).max(300), location: z.string().max(300).optional() }),
   "claim.submit": z.object({
     class: z.enum(Object.keys(CLAIM_CLASSES) as [keyof typeof CLAIM_CLASSES, ...(keyof typeof CLAIM_CLASSES)[]]),
     title: z.string().min(1).max(200), severity: severity.default("medium"), reasoning: z.string().max(2000).default(""),
@@ -126,7 +127,10 @@ export type ExploreTool = keyof typeof TOOL_ARGS;
 const TURN = z.object({ thought: z.string().max(4000).optional(), calls: z.array(z.object({ tool: z.string(), args: z.unknown().optional() })).max(20).default([]), done: z.boolean().default(false) });
 const MAX_CALLS_PER_TURN = 8;
 /** Claims one exploration may submit. A proof costs requests, which the request budget already bounds. */
-const MAX_CLAIMS = 30;
+/** Claims a validator replays, per exploration. The request budget is the real bound; this stops a runaway. */
+const MAX_CLAIMS = 40;
+/** Leads the model may note, counted apart: a note never takes the place of a claim a validator could replay. */
+const MAX_LEADS = 30;
 /** Times an exploration is sent back to work after "done" while budget and untested ground remain. */
 const MAX_RESUMES = 2;
 
@@ -141,6 +145,8 @@ export interface ExploreResult {
   refuted: RefutedClaim[];
   /** Unproven items dropped because a proven finding covers the same route and kind. */
   superseded: number;
+  /** What the exploration left on the target (test objects, accounts): to clean up, never a finding. */
+  residue: string[];
   calls: number;
   requests: number;
   tokens: number;
@@ -203,6 +209,10 @@ export class Explorer {
   // Where findings are lost, per claim class: submitted, proven, and the stage that stopped the rest.
   private readonly funnel: Record<string, { submitted: number; proven: number; lost: Record<string, number> }> = {};
   private notedLeads = 0;
+  private residue: string[] = [];
+  private provenSubjects = new Set<string>();
+  private noted = new Set<string>();
+  private repeatedProofs = 0;
   private duplicateReads = 0;
   private readonly readCache = new Map<string, string>();
   // The config's options, with account markers derived at run time where none is declared.
@@ -345,11 +355,13 @@ export class Explorer {
       `${proven} prouvé(s) par un validateur générique, ${this.found.length - proven} piste(s) gardée(s)`,
       ...(triage.refuted.length || triage.superseded ? [`${triage.refuted.length} affirmation(s) testée(s) et réfutée(s) (l'application a tenu), ${triage.superseded} doublon(s) d'un constat prouvé écarté(s)`] : []),
       ...(this.duplicateReads ? [`${this.duplicateReads} lecture(s) identique(s) évitée(s), budget conservé`] : []),
+      ...(this.repeatedProofs ? [`${this.repeatedProofs} affirmation(s) déjà prouvée(s) non rejouée(s)`] : []),
+      ...(this.residue.length ? [`${this.residue.length} élément(s) laissé(s) sur la cible, à nettoyer: ${this.residue.slice(0, 6).join(" · ")}${this.residue.length > 6 ? ` · et ${this.residue.length - 6} autre(s), tous dans explore.end` : ""}`] : []),
       ...(funnelLine ? [`entonnoir: ${funnelLine}${this.notedLeads ? ` · ${this.notedLeads} piste(s) notée(s) sans claim` : ""}`] : this.notedLeads ? [`entonnoir: aucune claim, ${this.notedLeads} piste(s) notée(s)`] : []),
       ...(this.stopped ? [`arrêt: ${this.stopped}`] : []),
     ];
-    this.d.emit("explore.end", { calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, proven, leads: this.found.length - proven, refuted: triage.refuted, superseded: triage.superseded, funnel });
-    return { found: this.found, refuted: triage.refuted, superseded: triage.superseded, calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, lines };
+    this.d.emit("explore.end", { calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, proven, leads: this.found.length - proven, refuted: triage.refuted, superseded: triage.superseded, residue: this.residue, funnel });
+    return { found: this.found, refuted: triage.refuted, superseded: triage.superseded, residue: this.residue, calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, lines };
   }
 
   /** Accounts that declare a login flow get a session (and a new one when a short-lived token is about to expire). */
@@ -375,7 +387,8 @@ export class Explorer {
       `code.read {path, from?, to?}: lire un fichier du projet (300 lignes max), chemin relatif.`,
       `bundle.fetch {path?, grep?}: sans path, la liste des fichiers JS servis par le site et les routes qu'ils citent; avec path, le contenu (ou les lignes qui contiennent grep).`,
       ...(this.d.mode === "full" && b.maxToolRuns > 0 ? [`toolbox.run {tool: "katana"|"httpx"|"nuclei"|"trufflehog", args: [...]}: un outil de la boîte à outils avec tes arguments; le proxy, le débit et les fichiers sont imposés par Crenel (${b.maxToolRuns} lancement(s) max).`] : []),
-      `note.lead {title, reasoning, severity?, location?, requests?}: noter une hypothèse (elle reste une piste). Préfère TOUJOURS claim.submit quand un validateur peut décider: dès qu'un paramètre/argument te semble injectable (SQL/XSS/template/commande) soumets une claim injection, et dès qu'un paramètre semble provoquer une requête côté serveur (URL, host, importFrom, webhook, fetch, avatar_url…) soumets une claim ssrf. note.lead seulement si aucun validateur ne s'applique.`,
+      `note.lead {title, reasoning, severity?, location?, requests?}: noter une hypothèse (elle reste une piste). Préfère TOUJOURS claim.submit quand un validateur peut décider: dès qu'un paramètre/argument te semble injectable (SQL/XSS/template/commande) soumets une claim injection, et dès qu'un paramètre semble provoquer une requête côté serveur (URL, host, importFrom, webhook, fetch, avatar_url…) soumets une claim ssrf. note.lead seulement si aucun validateur ne s'applique, et seulement pour une faille possible: pas pour redire un constat déjà prouvé, pas pour un résultat négatif (un refus de l'application n'est pas une piste), pas pour un compte rendu de ce que tu as fait.`,
+      `note.residue {what, location?}: ce que tu as laissé sur la cible et n'as pas pu retirer (objet ou compte de test). Rangé à part pour le nettoyage, jamais un constat.`,
       `claim.submit {class, title, severity, reasoning, detail}: soumettre une affirmation à un validateur déterministe qui la rejoue. Classes et detail:\n` +
         `   replay: {request:{method?,url,as?,headers?,body?}, expect:{status?, bodyIncludes:["texte précis présent dans la réponse"]}, control?:{as}, id?}. Prouvé seulement si la réponse contient ces textes, que les témoins (sans identifiants, ou en tant qu'un autre compte, et un objet inexistant) ne les contiennent pas, et que l'un d'eux est le marqueur d'un AUTRE compte que celui de la requête (sinon c'est un fait rejoué, gardé comme piste).\n` +
         `   cross-actor: {url, attacker:"a"|"c"|"anon", owner?:"b", id?}. Prouvé si l'attaquant lit l'objet du propriétaire (même réponse ou marqueur), qu'un id inexistant ne répond pas pareil, et qu'un anonyme ne l'obtient pas. Tente aussi attacker:"anon" sur tout endpoint d'objet authentifié: si l'anonyme obtient l'objet d'un compte avec son marqueur, c'est une fuite d'auth prouvée (le validateur escalade seul).\n` +
@@ -409,6 +422,7 @@ export class Explorer {
     const used = `Budget restant: ${b.maxCalls - turn + 1} tour(s) dont celui-ci, ${Math.max(0, b.maxRequests - this.requests)} requête(s), ~${Math.max(0, b.maxTokens - this.tokens)} jetons.`;
     const ctx = this.d.context?.length ? `\nCe que le plan fixe a déjà trouvé (inutile de le refaire):\n${fence(untrusted("plan", this.d.context.slice(0, 40).join("\n"), 4000))}` : "";
     const history = this.historyText();
+    const ledger = this.ledger();
     return `${UNTRUSTED_PREAMBLE}\n` +
       `Tu explores, pour un outil défensif, une application que l'utilisateur possède et est autorisé à tester. Le plan fixe de Crenel ne couvre que des schémas connus; ton rôle est de trouver ce qu'il rate: une route de forme inhabituelle qui ne vérifie pas le propriétaire, un point de debug au nom inventé, un secret servi par une réponse. ` +
       `Rien de ce que tu dis n'est une preuve: seul un validateur qui rejoue la requête décide. Une affirmation non prouvée reste une piste.\n` +
@@ -416,9 +430,17 @@ export class Explorer {
       `Cible: ${cfg.scope.stagingUrl ?? "(pas de stagingUrl: projet seulement)"}. Hôtes déclarés: ${cfg.scope.allowedHosts.join(", ") || "aucun"}. ` +
       `Comptes de test: ${accounts.join(", ") || "aucun"}; "anon" = sans identifiants. Ressources déjà couvertes par la matrice: ${JSON.stringify((opts.resources ?? []).map((r) => r.path))}.\n` +
       `Demande de l'utilisateur: ${one(this.d.userPrompt, 400)}\n` +
-      `Outils:\n- ${tools.join("\n- ")}\n${this.d.mode === "full" ? `${viaDoc}\n` : ""}${used}${ctx}\n` +
+      `Outils:\n- ${tools.join("\n- ")}\n${this.d.mode === "full" ? `${viaDoc}\n` : ""}${used}${ctx}${ledger}\n` +
       `Réponds UNIQUEMENT en JSON strict: {"thought":"une phrase","calls":[{"tool":"http.request","args":{...}}],"done":false}. Au plus ${MAX_CALLS_PER_TURN} appels par tour, exécutés dans l'ordre; tu vois leurs résultats au tour suivant. Soumets tes affirmations avant ton dernier tour. "done": true quand tu as fini.\n` +
       (history ? `\nRésultats des tours précédents:\n${history}` : "");
+  }
+
+  /** Every claim already submitted, one line each, whatever the history still shows: older turns are shortened then
+   * dropped, and a model that no longer sees a claim submits it again. */
+  private ledger(max = 4000): string {
+    const lines = this.found.filter((x) => x.v).map((x) => `${kindOf(x.f.id)} · ${one(x.f.location, 90)} · ${x.f.state === "proven" ? "PROUVÉ" : x.v!.refuted ? "réfuté (l'application a tenu)" : `non prouvé: ${one(x.v!.reason, 90)}`}`);
+    if (!lines.length) return "";
+    return `\nAffirmations déjà soumises (${this.claimed.size} sur ${MAX_CLAIMS}; ne resoumets pas la même, reprends-en une non prouvée seulement si tu corriges ce que dit son motif):\n${fence(untrusted("claims", lines.join("\n"), max))}`;
   }
 
   /** The newest results in full, older ones shortened, the whole bounded. */
@@ -462,6 +484,7 @@ export class Explorer {
         case "bundle.fetch": result = await this.bundleFetch(parsed.data as z.infer<(typeof TOOL_ARGS)["bundle.fetch"]>, refuse); break;
         case "toolbox.run": result = await this.toolboxRun(parsed.data as z.infer<(typeof TOOL_ARGS)["toolbox.run"]>, refuse); break;
         case "note.lead": result = this.noteLead(parsed.data as z.infer<(typeof TOOL_ARGS)["note.lead"]>); break;
+        case "note.residue": { const a = parsed.data as z.infer<(typeof TOOL_ARGS)["note.residue"]>; this.leave(`${one(a.what, 200)}${a.location ? ` (${one(a.location, 120)})` : ""}`); result = { text: "noté: à nettoyer", summary: "residue noted" }; break; }
         case "claim.submit": result = await this.claim(parsed.data as z.infer<(typeof TOOL_ARGS)["claim.submit"]>, refuse); break;
       }
       if (readKey && !/^(?:refused|error|aborted)/.test(result.summary)) this.readCache.set(readKey, result.summary);
@@ -652,10 +675,14 @@ export class Explorer {
     return { text, summary: `${a.tool} exit ${r.code}` };
   }
 
+  /** Something left on the target: kept apart from the findings, once. */
+  private leave(what: string): void { if (!this.residue.includes(what)) this.residue.push(what); }
+
   private noteLead(a: z.infer<(typeof TOOL_ARGS)["note.lead"]>) {
     const id = `explore:lead:${sha(`${a.title}|${a.location ?? ""}`).slice(0, 12)}`;
-    if (this.claimed.has(id)) return { text: "déjà noté", summary: "duplicate lead" };
-    this.claimed.add(id);
+    if (this.noted.has(id)) return { text: "déjà noté", summary: "duplicate lead" };
+    if (this.noted.size >= MAX_LEADS) return { text: `au plus ${MAX_LEADS} pistes par exploration: rien n'a été noté`, summary: "lead limit" };
+    this.noted.add(id);
     this.notedLeads++;
     const reqs = (a.requests ?? []).map((r) => `${(r.method ?? "GET").toUpperCase()} ${resolveExploreUrl(r.url, this.d.config.scope.stagingUrl) ?? r.url} as=${r.as ?? "anon"}`);
     this.found.push({
@@ -742,6 +769,9 @@ export class Explorer {
     const cls = CLAIM_CLASSES[a.class];
     const key = `explore:${a.class}:${sha(JSON.stringify(canonical(a.detail))).slice(0, 12)}`;
     if (this.claimed.has(key)) return { text: "affirmation déjà soumise", summary: "duplicate claim" };
+    // The same claim with other sample values, already proven: nothing to replay, and it does not count.
+    const subject = claimSubject(a.class, a.detail);
+    if (this.provenSubjects.has(subject) || this.provenSubjects.has(claimSubject(a.class, a.detail, true))) { this.repeatedProofs++; return { text: "déjà prouvé: même classe, même cible, même point d'entrée (seules les valeurs d'exemple changent, ou c'est déjà prouvé sans identifiants). Rien n'a été rejoué et l'affirmation n'est pas comptée; passe à autre chose.", summary: "already proven" }; }
     if (this.claimed.size >= MAX_CLAIMS) return refuse(`au plus ${MAX_CLAIMS} affirmations par exploration`);
     this.claimed.add(key);
     // Only the detail goes to the validator; any "state" or "proven" the model writes is ignored.
@@ -773,7 +803,9 @@ export class Explorer {
       }
     }
     this.d.emit("verdict", { claim, verdict, source: "explore" });
+    if (verdict.left) this.leave(verdict.left);
     const proven = verdict.state === "proven";
+    if (proven) this.provenSubjects.add(subject);
     const fc = (this.funnel[a.class] ??= { submitted: 0, proven: 0, lost: {} });
     fc.submitted++;
     if (proven) fc.proven++;
@@ -934,6 +966,43 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
   // Mass-assignment reads the object back (with the actor's token): that URL is checked too.
   const read = cls === "mass-assignment" && typeof d.readUrl === "string" ? resolveExploreUrl(d.readUrl, base) : null;
   return read && read !== u ? [u, read] : [u];
+}
+
+/** The keys of a claim's detail that only carry sample values: the baseline a probe starts from, the known name
+ * an enumeration compares with, the body a create is sent with, what the answer is expected to hold. */
+const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "override", "expect", "control", "timing"]);
+/** The classes whose validator acts as account A when the claim names no account; the others act without credentials. */
+const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure"]);
+
+/** What a claim is about, apart from its sample values: its class and every other field of its detail, with the
+ * account it acts as written out. Two claims with one subject ask a validator for the same proof. Pure. Any field
+ * this does not know keeps two claims apart, so a claim is never mistaken for another one. */
+export function claimSubject(cls: string, detail: Record<string, unknown>, anonymous = false): string {
+  const d: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(detail)) if (!SAMPLE_KEYS.has(k)) d[k] = v;
+  if (typeof d.as !== "string" && d.request === undefined && d.attacker === undefined) d.as = ACTS_AS_A.has(cls) ? "a" : "anon";
+  if (typeof d.method === "string") d.method = d.method.toUpperCase();
+  // A body template says where the marker goes: only that place is part of the subject, and nothing when the
+  // claim already names it as its parameter or field.
+  if (d.bodyTemplate !== undefined) {
+    const at = /"([^"]{1,60})"\s*:\s*"__[A-Z]+__"/.exec(typeof d.bodyTemplate === "string" ? d.bodyTemplate : JSON.stringify(d.bodyTemplate))?.[1];
+    if (at && (at === d.param || at === d.field)) delete d.bodyTemplate; else if (at) d.bodyTemplate = `@${at}`;
+  }
+  // A GraphQL document is about the argument its marker sits in ("pastes.filter"), whatever else it selects.
+  for (const k of Object.keys(d)) if (/gql$/i.test(k) && typeof d[k] === "string") {
+    const doc = (d[k] as string).replace(/\s+/g, " ").trim();
+    const at = /([A-Za-z_]\w*)\s*\([^()]*?([A-Za-z_]\w*)\s*:\s*"?__[A-Z_]+__/.exec(doc);
+    d[k] = at ? `@${at[1]}.${at[2]}` : doc;
+  }
+  // The same claim made without credentials: what is proven for anyone need not be proven again for an account.
+  if (anonymous) {
+    if (typeof d.as === "string") d.as = "anon";
+    if (typeof d.attacker === "string") d.attacker = "anon";
+    if (d.request && typeof d.request === "object" && !Array.isArray(d.request)) d.request = { ...(d.request as Record<string, unknown>), as: "anon" };
+  }
+  const req = d.request as Record<string, unknown> | undefined;
+  if (req && typeof req === "object" && !Array.isArray(req)) d.request = { ...req, as: typeof req.as === "string" ? req.as : "anon", method: typeof req.method === "string" ? req.method.toUpperCase() : "GET" };
+  return `${cls} ${JSON.stringify(canonical(d))}`;
 }
 
 function canonical(x: unknown): unknown {

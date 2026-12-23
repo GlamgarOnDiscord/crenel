@@ -74,6 +74,16 @@ requests to the existing cross-actor validators. POST/PUT/PATCH/DELETE and
 `ANY` hints never enter this path. A source hint can increase reach, but it has
 no authority to create a claim or a proof.
 
+`autoprobe` reads the API description the target serves the same way (the
+usual OpenAPI and Swagger paths, or the document embedded in a Swagger UI): its
+GET operations become endpoints, with their query parameters and at most one
+path parameter, and a POST on a login route is kept for the login probes. A
+route with several path parameters or any other write is left out, and so is a
+GET whose name starts with a verb of change from a fixed list (create, reset,
+delete, run, send and the like). The list is a precaution, not a guarantee: a
+GET that changes state under a name it does not hold is still requested, as it
+is by any crawler. An API with no web front end is thus probed without a model.
+
 Every finding is proven by a **generic oracle**, never a target-specific
 signature: a differential, a reflection, a computation, an out-of-band callback,
 real execution or a file signature. Each oracle also has guards against false
@@ -180,7 +190,29 @@ not a refusal: it stays a lead. An unproven claim on the route of a proven
 finding of the same class (or a read claim next to a proven read: `replay`,
 `cross-actor`, `data-exposure`) is a repeat and is only counted
 (`superseded`). A lead the model noted is never dropped. None of this touches
-what is proven.
+what is proven. What a run left on the target and could not take back (a test
+object the model created, an account a sign-up probe made) is neither: it is
+listed under `residue`, for whoever cleans the staging box.
+
+An exploration replays at most forty claims and keeps at most thirty noted
+leads, counted apart: a note never takes the place of a claim a validator could
+replay. Every turn the model is shown the claims it already submitted, one line
+each with its verdict, because the history of older turns is shortened and then
+dropped, and a model that no longer sees a claim submits it again.
+
+A claim already proven is not replayed when only its sample values change (the
+baseline value of a probe, the known name an enumeration compares with, the
+body a create is sent with), when its body template only restates its field, or
+when the same claim is already proven without credentials: it costs no request
+and does not count towards the forty. Any other difference in the detail (route,
+parameter, account, a field this rule does not know) makes it another claim.
+
+The injection validator stops probing a parameter the target no longer answers:
+when its first request times out, or after two timeouts in a row. A probe left
+unanswered stays queued on the target, and a server that handles one request at
+a time (a parameter passed to a command that waits on the network) was held for
+as long as the forty probes took. The claim stays unproven, "not tested to the
+end".
 
 A claim whose validator writes (mass-assignment, reuse, stored XSS, an injection
 or SSRF in a body) is gated as a write with its real method: only in `full`
