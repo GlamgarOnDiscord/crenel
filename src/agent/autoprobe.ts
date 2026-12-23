@@ -11,7 +11,7 @@
 // autoClaims is pure (tested without a network); runAutoProbe validates each claim.
 
 import type { Claim, ClaimVerdict, ValidatorEnv } from "./validators.js";
-import { validateClaim, actorToken, actorCred } from "./validators.js";
+import { validateClaim, actorToken, actorCred, sendAs } from "./validators.js";
 import { safeFetch } from "../core/net.js";
 import { ensureSessions, type SessionAccount } from "./sessions.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
@@ -124,7 +124,8 @@ export async function runAutoProbe(env: ValidatorEnv, input: { endpoints: Endpoi
         let url: string;
         try { url = new URL(ep.template!.replace(":id", String(i)), ep.url).toString(); } catch { break; }
         try {
-          const r = await safeFetch(url, env.scope, { headers: { authorization: `Bearer ${bTok}` }, maxBytes: 256 * 1024 });
+          // As B's whole session: a login can set a cookie next to its bearer, and the route may want both.
+          const r = await sendAs({ url }, "b", env, url);
           if (r.status >= 200 && r.status < 300 && ownerFieldValues(r.body).some((v) => bIds.includes(v))) { claims.push({ id: `auto:own:${claims.length}`, class: "explore.cross-actor", source: "check", detail: { url, attacker: "a", owner: "b", id: String(i) } }); break; }
         } catch { break; }
       }

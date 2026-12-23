@@ -822,6 +822,31 @@ test("user-enum: a login that says 'no such user' vs 'wrong password' is proven;
   }
 });
 
+test("user-enum: a sign-up that accepts an unknown name is stopped at one created account, and never proven", async () => {
+  const created: string[] = [];
+  const srv = createServer((req, res) => {
+    let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+      let b: any = {}; try { b = JSON.parse(c); } catch { /* */ }
+      const json = (st: number, o: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
+      if (req.url !== "/register") return json(404, {});
+      if (b.email === "real@corp.test") return json(409, { error: "taken" });
+      created.push(String(b.email));
+      return json(200, { ok: true });
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-ue-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.user-enum", { url: "/register", existing: "real@corp.test", field: "email" }), env);
+    assert.equal(v.state, "unproven", v.reason);
+    assert.equal(v.refuted, undefined, "a sign-up that tells a taken name apart stays a lead");
+    assert.equal(created.length, 1, "the second control is not sent");
+    assert.ok(v.reason.includes(created[0]!), "the account left behind is named");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("priv-escalation: A's access to an admin gate flips from 403 to 200 after A sets its own role -> proven; an enforced gate stays denied", async () => {
   for (const vulnerable of [true, false]) {
     const roles: Record<string, string> = { a: "user" };

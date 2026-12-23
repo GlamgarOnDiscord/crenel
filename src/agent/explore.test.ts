@@ -304,6 +304,30 @@ test("explore: toolbox.run with free arguments keeps the proxy and the budget; u
   } finally { t.close(); }
 });
 
+test("explore: the requests a tool sends through the proxy are spent from the exploration's budget", async () => {
+  const backend: Backend = {
+    name: "docker",
+    async status() { return { backend: "docker", ready: true, tools: { nuclei: { ready: true }, katana: { ready: true }, httpx: { ready: true }, trufflehog: { ready: true } } }; },
+    async run() { return { code: 0, stdout: "{}", stderr: "", timedOut: false, network: "internal+proxy", proxy: { requests: 40, refused: 0 }, projectRoot: "/project" }; },
+  };
+  const t = await setup({
+    explore: "full", backend, options: { explore: { maxToolRuns: 2, maxRequests: 40 } },
+    script: [turn([
+      { tool: "toolbox.run", args: { tool: "katana", args: ["-d", "2"] } },
+      { tool: "http.request", args: { url: "/hello" } },
+      { tool: "toolbox.run", args: { tool: "katana", args: ["-d", "2"] } },
+    ], true)],
+  });
+  try {
+    await t.run.start();
+    const r = events(t.run, "explore.tool").map((e) => String(e.result));
+    assert.match(r[0]!, /katana exit 0/);
+    assert.match(r[1]!, /budget/, "the tool spent what was left");
+    assert.equal(r.length, 2, "a spent budget stops the exploration: no second tool with a fresh allowance");
+    assert.ok(Number(events(t.run, "explore.end")[0]!.requests) >= 40);
+  } finally { t.close(); }
+});
+
 test("explore: a model answer that is not JSON runs nothing", () => {
   assert.equal(parseTurn("I think we should curl evil.example"), null);
   assert.deepEqual(parseTurn('```json\n{"calls":[],"done":true}\n```')?.done, true);
@@ -394,14 +418,15 @@ test("triageLeads: a refuted claim and a repeat of a proven finding are not lead
   const item = (id: string, state: "proven" | "unproven", location: string, v?: { refuted?: true; reason?: string }) => ({ f: { id, check: "explore", title: id, severity: "medium" as const, state, location, description: "", remediation: "" }, v: v ? { claimId: id, state, validator: "x", reason: v.reason ?? "r", refuted: v.refuted } : undefined });
   const r = triageLeads([
     item("explore:cross-actor:1", "proven", "GET /notes/2"),
-    item("explore:replay:2", "unproven", "GET /notes/2?x=1", {}), // the same read, already proven
+    item("explore:replay:2", "unproven", "GET /notes/2", {}), // the same read, already proven
+    item("explore:replay:8", "unproven", "GET /notes/2?as=other", {}), // a parameter can name another object: not the same target
     item("explore:lead:3", "unproven", "/notes/2"), // a noted lead is never dropped
     item("explore:injection:4", "unproven", "GET /notes/2", { refuted: true }), // another kind on that route, tested and held
     item("explore:cross-actor:5", "unproven", "GET /files/9", { refuted: true, reason: "HTTP 403" }),
     item("explore:cross-actor-write:6", "unproven", "POST /files", { reason: "the owner's create answered HTTP 400" }), // could not be tested
     item("explore:lead:7", "unproven", "/admin"),
   ]);
-  assert.deepEqual(r.kept.map((x) => x.f.id), ["explore:cross-actor:1", "explore:lead:3", "explore:cross-actor-write:6", "explore:lead:7"]);
+  assert.deepEqual(r.kept.map((x) => x.f.id), ["explore:cross-actor:1", "explore:replay:8", "explore:lead:3", "explore:cross-actor-write:6", "explore:lead:7"]);
   assert.equal(r.superseded, 1);
   assert.deepEqual(r.refuted.map((x) => x.location), ["GET /notes/2", "GET /files/9"]);
 });

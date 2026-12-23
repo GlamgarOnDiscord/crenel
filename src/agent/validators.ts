@@ -1646,7 +1646,9 @@ const exploreCrossWriteValidator: Validator = {
 // (a stable "absent" answer that the existing one differs from). The username goes
 // in a JSON/form field, a query param, or a bodyTemplate with "__USER__". Read-only
 // by nature (a failed login changes nothing); a reset that emails is NOT sent (the
-// model must point at login/sign-up probing, not a mailer). See userenum.test.ts.
+// model must point at a login or an availability check, not a mailer). A sign-up is
+// the exception that writes: an unknown name it accepts is an account created, so the
+// probe stops at the first one and reports it instead of proving. See userenum.test.ts.
 const exploreUserEnumValidator: Validator = {
   class: "explore.user-enum",
   name: "user enumeration (existing vs non-existing username, two-absent control)",
@@ -1681,7 +1683,16 @@ const exploreUserEnumValidator: Validator = {
     };
     const send = async (user: string) => { const r = await sendAs(build(user), "anon", env, resolveExploreUrl(build(user).url, env.stagingUrl) ?? url0); return { status: r.status, body: r.body }; };
     let rE, rA1, rA2;
-    try { rE = await send(existing); rA1 = await send(a1); rA2 = await send(a2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    try {
+      rE = await send(existing); rA1 = await send(a1);
+      // An unknown name accepted where the known one is refused is a sign-up that has just created an account:
+      // the second control would create another. One account is the price of finding out; it is named, not proven.
+      if (method !== "GET" && method !== "HEAD" && ok2xx(rA1.status) && !ok2xx(rE.status)) {
+        return no(`the endpoint accepts an unknown name (HTTP ${rA1.status}) and refuses the existing one (HTTP ${rE.status}): a sign-up, which created the account "${a1}" (remove it); the second control was not sent. Point the claim at a login or an availability check`,
+          { request: `${method} ${pathOnly(url0)} with an existing then one non-existing username`, response: `existing "${existing}" -> HTTP ${rE.status}; non-existing "${a1}" -> HTTP ${rA1.status}` });
+      }
+      rA2 = await send(a2);
+    } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     const r = userEnumOracle({ existingName: existing, absentName1: a1, absentName2: a2, existing: rE, absent1: rA1, absent2: rA2 });
     const evidence: Evidence = { request: `${method} ${pathOnly(url0)} with an existing vs two non-existing usernames`, response: r.reason, control: `existing "${existing}" -> HTTP ${rE.status}; non-existing -> HTTP ${rA1.status} and ${rA2.status} (identical)` };
     if (r.verdict === "enum") return { claimId: claim.id, state: "proven", validator: this.name, reason: `User enumeration at ${pathOnly(url0)}: ${r.reason}`, evidence, ceiling: "low" };

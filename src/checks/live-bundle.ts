@@ -155,11 +155,12 @@ export async function crawlLiveBundle(ctx: Pick<CheckContext, "scope" | "log">, 
   // chunk names miss), so it does not count.
   const recent: boolean[] = [];
   const pushBack = (blocked: boolean) => { recent.push(blocked); if (recent.length > BLOCK_WINDOW) recent.shift(); return recent.length === BLOCK_WINDOW && recent.filter(Boolean).length >= BLOCK_WINDOW - 1; };
-  let sent = 0;
+  // Counted on the scope, so every hop of a redirect is a request spent.
+  const sentBefore = ctx.scope.requestsSent;
   while (queue.length && files.length < MAX_FILES && bytes < MAX_TOTAL_BYTES) {
     const url = queue.shift()!;
     if (!ctx.scope.isHostAllowed(url)) { skipped.add(new URL(url).host); continue; }
-    if (++sent > Math.max(1, maxRequests)) { ctx.log(`live-bundle: ${queue.length + 1} file(s) left unread, the caller's share of requests (${Math.floor(maxRequests)}) is spent`); break; }
+    if (ctx.scope.requestsSent - sentBefore >= Math.max(1, maxRequests)) { ctx.log(`live-bundle: ${queue.length + 1} file(s) left unread, the caller's share of requests (${Math.floor(maxRequests)}) is spent`); break; }
     let res;
     try { res = await safeFetch(url, ctx.scope); } catch (err) {
       ctx.log(`live-bundle: ${url}: ${(err as Error).message}`);

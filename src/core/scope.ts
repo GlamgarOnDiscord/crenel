@@ -21,6 +21,8 @@ export interface ScopeConfig {
   allowPrivate?: boolean;
   /** The word the target expects in front of a token in Authorization, when it is not "Bearer" ("Token", "JWT"). */
   authScheme?: string;
+  /** The header the target reads a token from, when it is not Authorization ("X-Auth-Token"). */
+  authHeader?: string;
   /**
    * Kill switch for everything sent under this scope. When it aborts, the
    * scoped client refuses new requests and cancels the one in flight, so
@@ -75,6 +77,8 @@ export class Scope {
   readonly allowPrivate: boolean;
   /** Set only when the target does not take "Bearer": every bearer token sent under this scope carries this word instead. */
   readonly authScheme?: string;
+  /** Set only when the target reads tokens from another header than Authorization: every bearer token sent under this scope goes in it instead. */
+  readonly authHeader?: string;
   readonly stagingUrl?: string;
   readonly signal?: AbortSignal;
   readonly onRequest?: (e: NetEvent) => void;
@@ -99,6 +103,7 @@ export class Scope {
     this.allowActiveTesting = config.allowActiveTesting ?? false;
     this.allowPrivate = config.allowPrivate ?? false;
     if (config.authScheme && config.authScheme.toLowerCase() !== "bearer") this.authScheme = config.authScheme;
+    if (config.authHeader && config.authHeader.toLowerCase() !== "authorization") this.authHeader = config.authHeader;
     if (config.ratePerSec !== undefined && config.ratePerSec > 0) this.ratePerSec = config.ratePerSec;
     if (config.maxRequests !== undefined && config.maxRequests > 0) this.maxRequests = config.maxRequests;
     if (config.access && Object.keys(config.access).length) {

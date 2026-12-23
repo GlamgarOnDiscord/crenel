@@ -204,6 +204,7 @@ Options for the classes above, under `options.explore`:
   (default 180 s). After a request with no answer or a proof that did not
   conclude, the exploration reads the staging URL once; if that fails too it
   waits, then tells the model which request hung the target, or stops.
+- `scope.authHeader`: the header the target reads a token from when it is not `Authorization` (`X-Auth-Token`); every bearer token Crenel sends under the scope then goes in that header, and a redirect to another origin drops it like any credential
 - `scope.authScheme`: the word the target expects in front of a token in `Authorization` when it is not `Bearer` (`Token`, `JWT`); every token Crenel sends under the scope then carries it
 
 A proof can start from a foothold. `detail.via` on an injection, SSRF, file-read or stored-XSS claim names a door another flaw opens, and the validator takes it itself before the ordinary proof, which still decides alone: `via.forge` replaces the account's token, for that proof only, by one forged from it that the target accepts while its corrupted copy is refused; `via.write` sends the account's own write (active mode, the declared origin), renews its session, and sends `via.undo` afterwards whatever the verdict. The verdict says how the flaw was reached. No other class takes a foothold: in front of an access-control proof it would count the foothold twice.
