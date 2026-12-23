@@ -127,7 +127,10 @@ export type ExploreTool = keyof typeof TOOL_ARGS;
 const TURN = z.object({ thought: z.string().max(4000).optional(), calls: z.array(z.object({ tool: z.string(), args: z.unknown().optional() })).max(20).default([]), done: z.boolean().default(false) });
 const MAX_CALLS_PER_TURN = 8;
 /** Claims one exploration may submit. A proof costs requests, which the request budget already bounds. */
-const MAX_CLAIMS = 30;
+/** Claims a validator replays, per exploration. The request budget is the real bound; this stops a runaway. */
+const MAX_CLAIMS = 40;
+/** Leads the model may note, counted apart: a note never takes the place of a claim a validator could replay. */
+const MAX_LEADS = 30;
 /** Times an exploration is sent back to work after "done" while budget and untested ground remain. */
 const MAX_RESUMES = 2;
 
@@ -208,6 +211,7 @@ export class Explorer {
   private notedLeads = 0;
   private residue: string[] = [];
   private provenSubjects = new Set<string>();
+  private noted = new Set<string>();
   private repeatedProofs = 0;
   private duplicateReads = 0;
   private readonly readCache = new Map<string, string>();
@@ -418,6 +422,7 @@ export class Explorer {
     const used = `Budget restant: ${b.maxCalls - turn + 1} tour(s) dont celui-ci, ${Math.max(0, b.maxRequests - this.requests)} requête(s), ~${Math.max(0, b.maxTokens - this.tokens)} jetons.`;
     const ctx = this.d.context?.length ? `\nCe que le plan fixe a déjà trouvé (inutile de le refaire):\n${fence(untrusted("plan", this.d.context.slice(0, 40).join("\n"), 4000))}` : "";
     const history = this.historyText();
+    const ledger = this.ledger();
     return `${UNTRUSTED_PREAMBLE}\n` +
       `Tu explores, pour un outil défensif, une application que l'utilisateur possède et est autorisé à tester. Le plan fixe de Crenel ne couvre que des schémas connus; ton rôle est de trouver ce qu'il rate: une route de forme inhabituelle qui ne vérifie pas le propriétaire, un point de debug au nom inventé, un secret servi par une réponse. ` +
       `Rien de ce que tu dis n'est une preuve: seul un validateur qui rejoue la requête décide. Une affirmation non prouvée reste une piste.\n` +
@@ -425,9 +430,17 @@ export class Explorer {
       `Cible: ${cfg.scope.stagingUrl ?? "(pas de stagingUrl: projet seulement)"}. Hôtes déclarés: ${cfg.scope.allowedHosts.join(", ") || "aucun"}. ` +
       `Comptes de test: ${accounts.join(", ") || "aucun"}; "anon" = sans identifiants. Ressources déjà couvertes par la matrice: ${JSON.stringify((opts.resources ?? []).map((r) => r.path))}.\n` +
       `Demande de l'utilisateur: ${one(this.d.userPrompt, 400)}\n` +
-      `Outils:\n- ${tools.join("\n- ")}\n${this.d.mode === "full" ? `${viaDoc}\n` : ""}${used}${ctx}\n` +
+      `Outils:\n- ${tools.join("\n- ")}\n${this.d.mode === "full" ? `${viaDoc}\n` : ""}${used}${ctx}${ledger}\n` +
       `Réponds UNIQUEMENT en JSON strict: {"thought":"une phrase","calls":[{"tool":"http.request","args":{...}}],"done":false}. Au plus ${MAX_CALLS_PER_TURN} appels par tour, exécutés dans l'ordre; tu vois leurs résultats au tour suivant. Soumets tes affirmations avant ton dernier tour. "done": true quand tu as fini.\n` +
       (history ? `\nRésultats des tours précédents:\n${history}` : "");
+  }
+
+  /** Every claim already submitted, one line each, whatever the history still shows: older turns are shortened then
+   * dropped, and a model that no longer sees a claim submits it again. */
+  private ledger(max = 4000): string {
+    const lines = this.found.filter((x) => x.v).map((x) => `${kindOf(x.f.id)} · ${one(x.f.location, 90)} · ${x.f.state === "proven" ? "PROUVÉ" : x.v!.refuted ? "réfuté (l'application a tenu)" : `non prouvé: ${one(x.v!.reason, 90)}`}`);
+    if (!lines.length) return "";
+    return `\nAffirmations déjà soumises (${this.claimed.size} sur ${MAX_CLAIMS}; ne resoumets pas la même, reprends-en une non prouvée seulement si tu corriges ce que dit son motif):\n${fence(untrusted("claims", lines.join("\n"), max))}`;
   }
 
   /** The newest results in full, older ones shortened, the whole bounded. */
@@ -667,8 +680,9 @@ export class Explorer {
 
   private noteLead(a: z.infer<(typeof TOOL_ARGS)["note.lead"]>) {
     const id = `explore:lead:${sha(`${a.title}|${a.location ?? ""}`).slice(0, 12)}`;
-    if (this.claimed.has(id)) return { text: "déjà noté", summary: "duplicate lead" };
-    this.claimed.add(id);
+    if (this.noted.has(id)) return { text: "déjà noté", summary: "duplicate lead" };
+    if (this.noted.size >= MAX_LEADS) return { text: `au plus ${MAX_LEADS} pistes par exploration: rien n'a été noté`, summary: "lead limit" };
+    this.noted.add(id);
     this.notedLeads++;
     const reqs = (a.requests ?? []).map((r) => `${(r.method ?? "GET").toUpperCase()} ${resolveExploreUrl(r.url, this.d.config.scope.stagingUrl) ?? r.url} as=${r.as ?? "anon"}`);
     this.found.push({

@@ -441,6 +441,22 @@ test("explore: a claim already proven is not replayed when only its sample value
   } finally { t.close(); }
 });
 
+test("explore: the model is shown every claim it already submitted, and a noted lead does not take a claim's place", async () => {
+  const claim = { tool: "claim.submit", args: { class: "replay", title: "A reads B's billing statement", severity: "critical", reasoning: "query-param id", detail: { request: { url: "/rpc/billing.getStatement?statement=stm_b_19", as: "a" }, expect: { status: 200, bodyIncludes: ["acct_b_marker"] }, id: "stm_b_19" } } };
+  const leads = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ tool: "note.lead", args: { title: `lead ${from + i}`, reasoning: "to check by hand" } }));
+  const t = await setup({ script: [turn(leads(0, 8)), turn(leads(8, 8)), turn(leads(16, 8)), turn(leads(24, 8)), turn([claim]), turn([], true)] });
+  try {
+    await t.run.start();
+    const results = events(t.run, "explore.tool").map((e) => e.result);
+    assert.equal(results.filter((r) => r === "lead noted").length, 30);
+    assert.equal(results.filter((r) => r === "lead limit").length, 2);
+    assert.equal(results.at(-1), "replay -> proven", "thirty leads noted, the claim is still replayed");
+    const last = t.llm.prompts.at(-1)!;
+    assert.match(last, /Affirmations déjà soumises \(1 sur 40/);
+    assert.match(last, /replay · GET \/rpc\/billing\.getStatement\?statement=stm_b_19 · PROUVÉ/);
+  } finally { t.close(); }
+});
+
 test("claimSubject: sample values do not make another claim; another route, parameter, account or unknown field does", () => {
   const same = (cls: string, a: Record<string, unknown>, b: Record<string, unknown>) => assert.equal(claimSubject(cls, a), claimSubject(cls, b));
   const other = (cls: string, a: Record<string, unknown>, b: Record<string, unknown>) => assert.notEqual(claimSubject(cls, a), claimSubject(cls, b));

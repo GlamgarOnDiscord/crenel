@@ -194,10 +194,17 @@ what is proven. What a run left on the target and could not take back (a test
 object the model created, an account a sign-up probe made) is neither: it is
 listed under `residue`, for whoever cleans the staging box.
 
+An exploration replays at most forty claims and keeps at most thirty noted
+leads, counted apart: a note never takes the place of a claim a validator could
+replay. Every turn the model is shown the claims it already submitted, one line
+each with its verdict, because the history of older turns is shortened and then
+dropped, and a model that no longer sees a claim submits it again.
+
 A claim already proven is not replayed when only its sample values change (the
 baseline value of a probe, the known name an enumeration compares with, the
-body a create is sent with): it costs no request and does not count towards the
-thirty claims of an exploration. Any other difference in the detail (route,
+body a create is sent with), when its body template only restates its field, or
+when the same claim is already proven without credentials: it costs no request
+and does not count towards the forty. Any other difference in the detail (route,
 parameter, account, a field this rule does not know) makes it another claim.
 
 The injection validator stops probing a parameter the target no longer answers:
