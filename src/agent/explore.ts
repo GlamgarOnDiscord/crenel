@@ -72,7 +72,7 @@ export const ExploreOptions = z.object({
 export interface ExploreBudget { maxCalls: number; maxRequests: number; maxTokens: number; maxMs: number; maxToolRuns: number }
 const DEFAULTS: Record<"assist" | "full", ExploreBudget> = {
   assist: { maxCalls: 6, maxRequests: 40, maxTokens: 120_000, maxMs: 5 * 60_000, maxToolRuns: 0 },
-  full: { maxCalls: 24, maxRequests: 300, maxTokens: 600_000, maxMs: 25 * 60_000, maxToolRuns: 10 },
+  full: { maxCalls: 24, maxRequests: 450, maxTokens: 600_000, maxMs: 25 * 60_000, maxToolRuns: 10 },
 };
 
 /** The run's exploration mode: the run's choice, else the config's, else assist with a model and off without. */
