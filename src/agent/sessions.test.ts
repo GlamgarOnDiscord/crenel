@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Scope } from "../core/scope.js";
-import { ensureSessions, forgetSession, jwtExpiry, needsLogin, sessionCredential, sessionToken } from "./sessions.js";
+import { ensureSessions, forgetSession, jwtExpiry, needsLogin, sessionCookie, sessionCredential, sessionToken } from "./sessions.js";
 
 const jwt = (payload: object) => `${Buffer.from('{"alg":"HS256"}').toString("base64url")}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
 
@@ -98,6 +98,9 @@ test("a cookie-only login is carried: both accounts act through their cookie, an
     assert.deepEqual(lines, ["account a logged in", "account b logged in"]);
     assert.equal(sessionToken(accounts.a), undefined);
     assert.match(sessionCredential(accounts.a)!, /^cookie sid=s-ana$/);
+    // The cookie goes back to the origin that set it, never to another declared host.
+    assert.equal(sessionCookie(accounts.a, Date.now(), `${base}/notes/1`), "sid=s-ana");
+    assert.equal(sessionCookie(accounts.a, Date.now(), "https://other.example/notes/1"), undefined);
     const env = { scope, projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts } } };
     const v = await validateClaim({ id: "c1", class: "explore.cross-actor", detail: { url: "/notes/2", owner: "b", attacker: "a" } } as never, env as never);
     assert.equal(v.state, "proven", v.reason);

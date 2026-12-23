@@ -30,7 +30,7 @@ function target() {
     if (u.pathname.startsWith("/v2/catalog/")) return json(200, { plans: ["free", "pro"], owner: "acct_b_mk" });
     // A catch-all that echoes the path.
     if (u.pathname.startsWith("/echo/")) return json(200, { path: u.pathname, owner: "acct_b_mk" });
-    m = u.pathname.match(/^\/__ops\/(dump|build)$/);
+    m = u.pathname.match(/^\/__ops\/(dump|build)(?:\.js)?$/);
     if (m) return json(200, m[1] === "dump" ? { STRIPE_KEY: LIVE } : { stripe: PUBLISHABLE, placeholder: ["sk", "live", "xxxxxxxxxxxxxxxxxxxxxxxx"].join("_") });
     json(404, {});
   });
@@ -113,11 +113,13 @@ test("secret-in-response: a live secret key is proven and masked; a publishable 
     assert.ok(!JSON.stringify(v).includes(LIVE), "the key never appears whole in the verdict");
     const d = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build" } }), env);
     assert.equal(d.state, "unproven");
-    assert.equal(d.refuted, true, "a file served as it is, with no secret in it, answers the claim");
-    // What a built request returns can hold a secret no shape describes: a lead to read, not a negative result.
-    const q = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build?table=settings" } }), env);
+    assert.equal(d.refuted, undefined, "a route's answer can hold a secret no shape describes: a lead to read");
+    const f = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build.js" } }), env);
+    assert.equal(f.state, "unproven");
+    assert.equal(f.refuted, true, "a file served as it is, with no secret in it, answers the claim");
+    const q = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build.js?table=settings" } }), env);
     assert.equal(q.state, "unproven");
-    assert.equal(q.refuted, undefined);
+    assert.equal(q.refuted, undefined, "and so can what a built request returns");
   });
 });
 

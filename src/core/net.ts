@@ -237,10 +237,13 @@ export function readOnlyPost(url: string, body: string | undefined): string | nu
 export function withScheme(headers: Record<string, string> | undefined, scheme: string | undefined, header?: string): Record<string, string> | undefined {
   if (!headers || (!scheme && !header)) return headers;
   const out: Record<string, string> = {};
+  let moved: string | undefined;
   for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === "authorization" && /^Bearer /i.test(v)) out[header ?? k] = scheme ? `${scheme} ${v.slice(7)}` : v;
+    if (k.toLowerCase() === "authorization" && /^Bearer /i.test(v)) { const value = scheme ? `${scheme} ${v.slice(7)}` : v; if (header) moved = value; else out[k] = value; }
     else out[k] = v;
   }
+  // The account's token wins over a caller's own copy of that header, whatever its case and its place.
+  if (header && moved !== undefined) { for (const k of Object.keys(out)) if (k.toLowerCase() === header.toLowerCase()) delete out[k]; out[header] = moved; }
   return out;
 }
 

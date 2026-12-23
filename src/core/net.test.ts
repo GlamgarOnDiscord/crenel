@@ -270,6 +270,8 @@ test("withScheme: a bearer token goes in the header the target reads, and a redi
   assert.deepEqual(withScheme({ authorization: "Bearer abc", accept: "x" }, undefined, "X-Auth-Token"), { "X-Auth-Token": "Bearer abc", accept: "x" });
   assert.deepEqual(withScheme({ Authorization: "Bearer abc" }, "Token", "X-Auth-Token"), { "X-Auth-Token": "Token abc" });
   assert.deepEqual(withScheme({ authorization: "Basic dXNlcg==" }, undefined, "X-Auth-Token"), { authorization: "Basic dXNlcg==" }, "only a bearer token moves");
+  assert.deepEqual(withScheme({ authorization: "Bearer abc", "x-auth-token": "stale" }, undefined, "X-Auth-Token"), { "X-Auth-Token": "Bearer abc" }, "the account's token wins over a caller's copy, whatever the order");
+  assert.deepEqual(withScheme({ "x-auth-token": "stale", authorization: "Bearer abc" }, undefined, "X-Auth-Token"), { "X-Auth-Token": "Bearer abc" });
   assert.equal(new Scope({ allowedHosts: [], authHeader: "Authorization" }).authHeader, undefined);
   assert.equal(new Scope({ allowedHosts: [], authHeader: "X-Auth-Token" }).authHeader, "X-Auth-Token");
   const h = { "X-Auth-Token": "Bearer abc", accept: "*/*" };

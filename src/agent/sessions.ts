@@ -69,8 +69,12 @@ export function sessionCredential(acc: SessionAccount | undefined, now = Date.no
 }
 
 /** The cookie the account's login set next to its bearer, if any (never for a declared token). */
-export function sessionCookie(acc: SessionAccount | undefined, now = Date.now()): string | undefined {
-  return acc?.token ? undefined : live(acc, now)?.cookie;
+export function sessionCookie(acc: SessionAccount | undefined, now = Date.now(), url?: string): string | undefined {
+  const h = acc?.token ? undefined : live(acc, now);
+  if (!h?.cookie) return undefined;
+  // A cookie belongs to the origin whose login set it: another declared host never receives it.
+  if (url) { try { if (new URL(url).origin !== h.origin) return undefined; } catch { return undefined; } }
+  return h.cookie;
 }
 
 /** Drop the session a login obtained (after a proof changed the account's credentials). */
