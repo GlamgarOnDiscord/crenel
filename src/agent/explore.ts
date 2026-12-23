@@ -757,7 +757,7 @@ export class Explorer {
     if (this.claimed.has(key)) return { text: "affirmation déjà soumise", summary: "duplicate claim" };
     // The same claim with other sample values, already proven: nothing to replay, and it does not count.
     const subject = claimSubject(a.class, a.detail);
-    if (this.provenSubjects.has(subject)) { this.repeatedProofs++; return { text: "déjà prouvé: même classe, même cible, même point d'entrée, seules les valeurs d'exemple changent. Rien n'a été rejoué et l'affirmation n'est pas comptée; passe à autre chose.", summary: "already proven" }; }
+    if (this.provenSubjects.has(subject) || this.provenSubjects.has(claimSubject(a.class, a.detail, true))) { this.repeatedProofs++; return { text: "déjà prouvé: même classe, même cible, même point d'entrée (seules les valeurs d'exemple changent, ou c'est déjà prouvé sans identifiants). Rien n'a été rejoué et l'affirmation n'est pas comptée; passe à autre chose.", summary: "already proven" }; }
     if (this.claimed.size >= MAX_CLAIMS) return refuse(`au plus ${MAX_CLAIMS} affirmations par exploration`);
     this.claimed.add(key);
     // Only the detail goes to the validator; any "state" or "proven" the model writes is ignored.
@@ -963,11 +963,25 @@ const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure"]);
 /** What a claim is about, apart from its sample values: its class and every other field of its detail, with the
  * account it acts as written out. Two claims with one subject ask a validator for the same proof. Pure. Any field
  * this does not know keeps two claims apart, so a claim is never mistaken for another one. */
-export function claimSubject(cls: string, detail: Record<string, unknown>): string {
+export function claimSubject(cls: string, detail: Record<string, unknown>, anonymous = false): string {
   const d: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(detail)) if (!SAMPLE_KEYS.has(k)) d[k] = v;
   if (typeof d.as !== "string" && d.request === undefined && d.attacker === undefined) d.as = ACTS_AS_A.has(cls) ? "a" : "anon";
   if (typeof d.method === "string") d.method = d.method.toUpperCase();
+  // A body template says where the marker goes: only that place is part of the subject, and nothing when the
+  // claim already names it as its parameter or field.
+  if (d.bodyTemplate !== undefined) {
+    const at = /"([^"]{1,60})"\s*:\s*"__[A-Z]+__"/.exec(typeof d.bodyTemplate === "string" ? d.bodyTemplate : JSON.stringify(d.bodyTemplate))?.[1];
+    if (at && (at === d.param || at === d.field)) delete d.bodyTemplate; else if (at) d.bodyTemplate = `@${at}`;
+  }
+  // The same claim made without credentials: what is proven for anyone need not be proven again for an account.
+  if (anonymous) {
+    if (typeof d.as === "string") d.as = "anon";
+    if (typeof d.attacker === "string") d.attacker = "anon";
+    if (d.request && typeof d.request === "object" && !Array.isArray(d.request)) d.request = { ...(d.request as Record<string, unknown>), as: "anon" };
+  }
+  const req = d.request as Record<string, unknown> | undefined;
+  if (req && typeof req === "object" && !Array.isArray(req)) d.request = { ...req, as: typeof req.as === "string" ? req.as : "anon", method: typeof req.method === "string" ? req.method.toUpperCase() : "GET" };
   return `${cls} ${JSON.stringify(canonical(d))}`;
 }
 

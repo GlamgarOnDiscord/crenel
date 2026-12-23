@@ -456,6 +456,13 @@ test("claimSubject: sample values do not make another claim; another route, para
   other("weak-credential", { url: "/login", username: "admin" }, { url: "/login", username: "ops" });
   other("file-match", { file: "a.js", line: 3 }, { file: "b.js", line: 3 });
   other("cross-actor", { url: "/notes/1", attacker: "a", owner: "b" }, { url: "/notes/1", attacker: "anon", owner: "b" });
+  // A body template only restates where the marker goes.
+  same("user-enum", { url: "/login", method: "POST", existing: "ann", field: "username", where: "json" }, { url: "/login", method: "POST", existing: "ann", field: "username", where: "json", bodyTemplate: "{\"username\":\"__USER__\",\"password\":\"x\"}" });
+  other("injection", { url: "/login", bodyTemplate: { email: "__INJECT__", password: "x" } }, { url: "/login", bodyTemplate: { name: "__INJECT__", password: "x" } });
+  // Proven without credentials, the same read by an account is the same finding; the reverse is not.
+  assert.equal(claimSubject("credential-exposure", { request: { url: "/debug", as: "a" } }, true), claimSubject("credential-exposure", { request: { method: "GET", url: "/debug", as: "anon" } }));
+  assert.equal(claimSubject("cross-actor", { url: "/notes/1", attacker: "a", owner: "b" }, true), claimSubject("cross-actor", { url: "/notes/1", attacker: "anon", owner: "b" }));
+  other("credential-exposure", { request: { url: "/debug", as: "a" } }, { request: { url: "/debug", as: "anon" } });
 });
 
 test("triageLeads: a refuted claim and a repeat of a proven finding are not leads; what could not be tested stays one", () => {
