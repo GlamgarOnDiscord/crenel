@@ -29,12 +29,12 @@ function similar(a: Observed, b: Observed): boolean {
 
 export function bflaOracle(input: {
   isRead: boolean; privileged: Observed; normal: Observed; anon: Observed; control: Observed;
-}): { verdict: "bfla" | "lead" | "denied"; reason: string } {
+}): { verdict: "bfla" | "lead" | "denied"; reason: string; /** The test ran and the check held. */ held?: true } {
   const { isRead, privileged, normal, anon, control } = input;
   if (!ok2xx(privileged.status)) return { verdict: "denied", reason: `the privileged account does not reach the function (HTTP ${privileged.status}): nothing to compare` };
   if (ok2xx(anon.status)) return { verdict: "lead", reason: `an anonymous caller reaches it (HTTP ${anon.status}): the function is public, not privilege-gated` };
   if (ok2xx(control.status)) return { verdict: "lead", reason: `a nonsense variant as the normal account also answers 2xx: the endpoint is not discriminating, review by hand` };
-  if (!ok2xx(normal.status)) return { verdict: "denied", reason: `the normal account is refused (HTTP ${normal.status}): the function-level check holds` };
+  if (!ok2xx(normal.status)) return { verdict: "denied", held: true, reason: `the normal account is refused (HTTP ${normal.status}): the function-level check holds` };
   if (isRead && !similar(normal, privileged)) return { verdict: "lead", reason: `the normal account gets 2xx but a different body from the privileged one: it may be a personalized view, not the privileged function — review by hand` };
   return { verdict: "bfla", reason: `the normal account reaches the function the privileged account uses (both HTTP ${normal.status}${isRead ? ", same view" : ""}) while anonymous is denied (HTTP ${anon.status}) and a nonsense variant is denied` };
 }

@@ -133,8 +133,14 @@ const MAX_RESUMES = 2;
 /* ---------------- results ---------------- */
 
 export interface ExploreItem { f: Finding; v?: ClaimVerdict }
+/** A claim a validator tested to the end and the application resisted: recorded, not a lead to review. */
+export interface RefutedClaim { title: string; location: string; reason: string }
 export interface ExploreResult {
   found: ExploreItem[];
+  /** Negative results: tested, the application held. */
+  refuted: RefutedClaim[];
+  /** Unproven items dropped because a proven finding covers the same route and kind. */
+  superseded: number;
   calls: number;
   requests: number;
   tokens: number;
@@ -189,7 +195,7 @@ export class Explorer {
   private resumed = 0;
   private readonly history: string[] = [];
   private readonly log: Logged[] = [];
-  private readonly found: ExploreItem[] = [];
+  private found: ExploreItem[] = [];
   private readonly claimed = new Set<string>();
   private bundle?: ServedFile[];
   private readonly approved = new Set<string>();
@@ -327,18 +333,21 @@ export class Explorer {
     }
     const over = this.overBudget();
     if (over && !this.stopped && this.calls < this.d.budget.maxCalls) this.stopped = over;
+    const triage = triageLeads(this.found);
+    this.found = triage.kept;
     const proven = this.found.filter((x) => x.f.state === "proven").length;
     const funnel = { claims: this.funnel, notedLeads: this.notedLeads, rejectedTurns: this.rejectedTurns, duplicateReads: this.duplicateReads, requestsByActor: this.byActor() };
     const funnelLine = Object.entries(this.funnel).map(([c, v]) => `${c} ${v.proven}/${v.submitted}${Object.keys(v.lost).length ? ` (perdu: ${Object.entries(v.lost).map(([k, n]) => `${k} ${n}`).join(", ")})` : ""}`).join(" · ");
     const lines = [
       `${this.calls} appel(s) au modèle, ${this.requests} requête(s), ~${this.tokens} jetons${this.toolRuns ? `, ${this.toolRuns} outil(s) lancé(s)` : ""}`,
       `${proven} prouvé(s) par un validateur générique, ${this.found.length - proven} piste(s) gardée(s)`,
+      ...(triage.refuted.length || triage.superseded ? [`${triage.refuted.length} affirmation(s) testée(s) et réfutée(s) (l'application a tenu), ${triage.superseded} doublon(s) d'un constat prouvé écarté(s)`] : []),
       ...(this.duplicateReads ? [`${this.duplicateReads} lecture(s) identique(s) évitée(s), budget conservé`] : []),
       ...(funnelLine ? [`entonnoir: ${funnelLine}${this.notedLeads ? ` · ${this.notedLeads} piste(s) notée(s) sans claim` : ""}`] : this.notedLeads ? [`entonnoir: aucune claim, ${this.notedLeads} piste(s) notée(s)`] : []),
       ...(this.stopped ? [`arrêt: ${this.stopped}`] : []),
     ];
-    this.d.emit("explore.end", { calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, proven, leads: this.found.length - proven, funnel });
-    return { found: this.found, calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, lines };
+    this.d.emit("explore.end", { calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, proven, leads: this.found.length - proven, refuted: triage.refuted, superseded: triage.superseded, funnel });
+    return { found: this.found, refuted: triage.refuted, superseded: triage.superseded, calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, lines };
   }
 
   /** Accounts that declare a login flow get a session (and a new one when a short-lived token is about to expire). */
@@ -795,6 +804,30 @@ function readCacheKey(tool: ExploreTool, data: unknown): string | null {
   }
   return tool === "code.search" || tool === "code.read" || tool === "bundle.fetch"
     ? `${tool}:${JSON.stringify(canonical(data))}` : null;
+}
+
+const READ_KINDS = new Set(["replay", "cross-actor", "data-exposure", "lead"]);
+const kindOf = (id: string) => id.split(":")[1] ?? "";
+const routeOf = (location: string) => location.replace(/^[A-Z]+ /, "").split("?")[0]!;
+
+/**
+ * What is left for a human to read. Pure. Proven findings are kept as they are. Among the unproven:
+ * a claim its validator refuted (the test ran, the application held) is a negative result, and an
+ * item on the route of a proven finding of the same kind (or a read next to a proven read) repeats it.
+ * Everything a validator could not test, or found ambiguous, stays a lead.
+ */
+export function triageLeads(found: ExploreItem[]): { kept: ExploreItem[]; refuted: RefutedClaim[]; superseded: number } {
+  const proven = found.filter((x) => x.f.state === "proven").map((x) => ({ route: routeOf(x.f.location), kind: kindOf(x.f.id) }));
+  const kept: ExploreItem[] = [], refuted: RefutedClaim[] = [];
+  let superseded = 0;
+  for (const x of found) {
+    if (x.f.state === "proven") { kept.push(x); continue; }
+    const route = routeOf(x.f.location), kind = kindOf(x.f.id);
+    if (proven.some((p) => p.route === route && (p.kind === kind || (READ_KINDS.has(p.kind) && READ_KINDS.has(kind))))) { superseded++; continue; }
+    if (x.v?.refuted) { refuted.push({ title: x.f.title, location: x.f.location, reason: one(x.v.reason, 300) }); continue; }
+    kept.push(x);
+  }
+  return { kept, refuted, superseded };
 }
 
 /** The stage that stopped an unproven claim, for the funnel: before any request, or the validator's own verdict. */

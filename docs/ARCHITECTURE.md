@@ -170,6 +170,14 @@ submitted and proven and where the rest stopped (`scope`, `budget`, `gate`,
 without a claim and the model's requests per account. A low recall shows there
 where it is lost.
 
+**Leads are what a human should read.** An unproven claim whose validator ran
+its test to the end and saw the application hold (the attacker was refused,
+nothing was written, nothing was reflected) is a negative result: it leaves the
+findings and is listed in `explore.end` under `refuted`, with the validator's
+reason. An unproven item on the route of a proven finding of the same kind is a
+repeat and is only counted (`superseded`). A claim that could not be tested, or
+whose answer was ambiguous, stays a lead. None of this touches what is proven.
+
 A claim whose validator writes (mass-assignment, reuse, stored XSS, an injection
 or SSRF in a body) is gated as a write with its real method: only in `full`
 exploration, with `allowActiveTesting`, and the gate asks every time.

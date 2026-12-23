@@ -9,7 +9,7 @@ import { ConfigSchema } from "../core/config.js";
 import { AgentRun } from "./run.js";
 import { StateStore } from "./state.js";
 import { estimateTokens, scriptedLlm } from "./llm.js";
-import { claimWriteMethod, parseTurn, resolveExploreMode } from "./explore.js";
+import { claimWriteMethod, parseTurn, resolveExploreMode, triageLeads } from "./explore.js";
 import type { Backend } from "../toolbox/backend.js";
 
 // A small multi-tenant API whose flaw no check's schema describes: an export
@@ -146,7 +146,7 @@ test("explore: a read on a route no check knows is proven by request replay, wit
   } finally { t.close(); }
 });
 
-test("explore: a claim no validator proves is kept as a lead, with the reasoning and the requests", async () => {
+test("explore: a claim no validator proves is kept as a lead, with the reasoning and the requests; a refuted one is a negative result", async () => {
   const t = await setup({
     script: [
       turn([{ tool: "http.request", args: { url: "/rpc/notes.get?id=n1", as: "a" } }]),
@@ -160,13 +160,14 @@ test("explore: a claim no validator proves is kept as a lead, with the reasoning
   try {
     await t.run.start();
     const items = t.store.findings().items.filter((x) => x.check === "explore");
-    assert.equal(items.length, 3);
+    assert.equal(items.length, 2);
     assert.ok(items.every((f) => f.state === "unproven"), "nothing proven");
-    const note = items.find((f) => f.title === "A reads B's note")!;
-    assert.match(note.description, /notes look unscoped/);
-    assert.match(note.description, /GET .*notes\.get\?id=n1 as=a -> 404/);
+    // B reads its note and A is answered 404: the test ran and the application held. A negative result, not a lead.
+    assert.deepEqual(events(t.run, "explore.end")[0]!.refuted, [{ title: "A reads B's note", location: "GET /rpc/notes.get?id=n1", reason: "HTTP 404" }]);
     const plan = items.find((f) => f.title === "Plans leak across tenants")!;
     assert.match(plan.verdict ?? plan.description, /marker|public|owner/);
+    assert.match(plan.description, /same plans for A and B/);
+    assert.match(plan.description, /GET .*notes\.get\?id=n1 as=a -> 404/);
     assert.equal(plan.severity, "medium", "an unproven claim is capped");
     assert.equal(items.find((f) => f.title.startsWith("Statement"))!.severity, "medium");
     // The funnel says where each claim was lost: here, both reached the validator and failed there.
@@ -387,4 +388,20 @@ test("explore: \"done\" ends the exploration when nothing documented is left and
     assert.equal(t.llm.prompts.length, 1);
     assert.equal(events(t.run, "explore.resumed").length, 0);
   } finally { t.close(); }
+});
+
+test("triageLeads: a refuted claim and a repeat of a proven finding are not leads; what could not be tested stays one", () => {
+  const item = (id: string, state: "proven" | "unproven", location: string, v?: { refuted?: true; reason?: string }) => ({ f: { id, check: "explore", title: id, severity: "medium" as const, state, location, description: "", remediation: "" }, v: v ? { claimId: id, state, validator: "x", reason: v.reason ?? "r", refuted: v.refuted } : undefined });
+  const r = triageLeads([
+    item("explore:cross-actor:1", "proven", "GET /notes/2"),
+    item("explore:replay:2", "unproven", "GET /notes/2?x=1", {}), // the same read, already proven
+    item("explore:lead:3", "unproven", "/notes/2"), // a noted lead on the proven route
+    item("explore:injection:4", "unproven", "GET /notes/2", { refuted: true }), // another kind on that route, tested and held
+    item("explore:cross-actor:5", "unproven", "GET /files/9", { refuted: true, reason: "HTTP 403" }),
+    item("explore:cross-actor-write:6", "unproven", "POST /files", { reason: "the owner's create answered HTTP 400" }), // could not be tested
+    item("explore:lead:7", "unproven", "/admin"),
+  ]);
+  assert.deepEqual(r.kept.map((x) => x.f.id), ["explore:cross-actor:1", "explore:cross-actor-write:6", "explore:lead:7"]);
+  assert.equal(r.superseded, 2);
+  assert.deepEqual(r.refuted.map((x) => x.location), ["GET /notes/2", "GET /files/9"]);
 });
