@@ -16,6 +16,7 @@ import { safeFetch } from "../core/net.js";
 import { ensureSessions, type SessionAccount } from "./sessions.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import type { SourceRouteHint } from "./source-routes.js";
+import type { ApiOperation } from "./apidoc.js";
 
 // Login routes by their usual names (the same in any API), not by a target's path.
 const LOGIN_PATH = /(^|\/)(login|signin|sign-in|log-in|authenticate)(\/|$)/i;
@@ -59,6 +60,37 @@ export function sourceRoutesToEndpoints(hints: SourceRouteHint[], base: string):
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ url: resolved.toString(), template });
+  }
+  return out;
+}
+
+/** The endpoints an API description the target serves declares, as autoprobe can drive them. Pure. Reads only:
+ * GET operations become endpoints (query parameters kept, a single path parameter becomes the object id, a
+ * route with several is left to the model), and a POST on a login route is kept for the login probes, which
+ * send it themselves. A description is a map: every request and every proof still goes through the validators. */
+export function apiDocEndpoints(ops: ApiOperation[], base: string): Endpoint[] {
+  let origin: URL;
+  try { origin = new URL(base); } catch { return []; }
+  const out: Endpoint[] = [];
+  const seen = new Set<string>();
+  for (const op of ops) {
+    const rawPath = op.path.split("?", 1)[0]!;
+    const login = op.method === "POST" && LOGIN_PATH.test(rawPath);
+    if ((op.method !== "GET" && !login) || !rawPath.startsWith("/") || rawPath.startsWith("//") || rawPath.includes("\\") || rawPath.includes("*")) continue;
+    if (RISKY_SOURCE_PATH.test(rawPath)) continue;
+    const params = [...rawPath.matchAll(SOURCE_PARAM)];
+    if (params.length > 1 || (login && params.length)) continue;
+    const match = params[0];
+    const template = match ? rawPath.slice(0, match.index) + ":id" + rawPath.slice(match.index! + match[0].length) : undefined;
+    if (template && (/[{}\[\]$<>]/.test(template) || template.includes(":id:"))) continue;
+    let resolved: URL;
+    try { resolved = new URL((template ?? rawPath).replace(":id", "1"), origin); } catch { continue; }
+    if (resolved.origin !== origin.origin) continue;
+    const key = `${resolved.origin}${template ?? rawPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const query = login ? [] : op.params.filter((x) => x.endsWith("?")).map((x) => x.slice(0, -1)).filter((x) => /^[\w.[\]-]{1,64}$/.test(x));
+    out.push({ url: resolved.toString(), ...(query.length ? { params: query } : {}), ...(template ? { template } : {}) });
   }
   return out;
 }

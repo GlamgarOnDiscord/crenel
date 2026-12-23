@@ -6,7 +6,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { autoClaims, runAutoProbe, sourceRoutesToEndpoints } from "./autoprobe.js";
+import { apiDocEndpoints, autoClaims, runAutoProbe, sourceRoutesToEndpoints } from "./autoprobe.js";
+import { apiOperations } from "./apidoc.js";
 import type { ValidatorEnv } from "./validators.js";
 
 test("autoClaims: systematic set per endpoint x technique, no accounts -> no auth claims", () => {
@@ -19,6 +20,24 @@ test("autoClaims: systematic set per endpoint x technique, no accounts -> no aut
   assert.ok(full.some((c) => c.class === "explore.jwt-forge"));
   assert.ok(full.some((c) => c.class === "explore.cross-actor" && c.detail.attacker === "anon"));
   assert.ok(full.some((c) => c.class === "explore.cross-actor" && c.detail.attacker === "a"));
+});
+
+test("apiDocEndpoints: a served API description gives read endpoints and the login route, never a write or a risky route", () => {
+  const doc = JSON.stringify({ openapi: "3.0.0", paths: {
+    "/books": { get: { parameters: [{ name: "q", in: "query" }, { name: "x-trace", in: "header" }] }, post: {} },
+    "/books/{book_id}": { get: {}, delete: {} },
+    "/orgs/{org}/members/{id}": { get: {} },
+    "/users/login": { post: {} },
+    "/account/delete": { get: {} },
+    "/sessions/{id}/revoke": { get: {} },
+  } });
+  const eps = apiDocEndpoints(apiOperations(doc)!, "http://h:1");
+  assert.deepEqual(eps, [
+    { url: "http://h:1/books", params: ["q"] },
+    { url: "http://h:1/books/1", template: "/books/:id" },
+    { url: "http://h:1/users/login" },
+  ]);
+  assert.deepEqual(apiDocEndpoints(apiOperations(doc)!, "not a url"), []);
 });
 
 test("sourceRoutesToEndpoints accepts only safe GET object routes and normalizes one id", () => {

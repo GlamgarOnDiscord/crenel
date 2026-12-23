@@ -851,6 +851,7 @@ test("user-enum: a sign-up that accepts an unknown name is stopped at one create
     assert.equal(v.refuted, undefined, "a sign-up that tells a taken name apart stays a lead");
     assert.equal(created.length, 1, "the second control is not sent");
     assert.ok(v.reason.includes(created[0]!), "the account left behind is named");
+    assert.ok(v.left?.includes(created[0]!), "and reported as left on the target");
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

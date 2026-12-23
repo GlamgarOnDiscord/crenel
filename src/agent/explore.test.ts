@@ -328,6 +328,22 @@ test("explore: the requests a tool sends through the proxy are spent from the ex
   } finally { t.close(); }
 });
 
+test("explore: what the model says it left on the target is kept apart from the leads", async () => {
+  const t = await setup({
+    explore: "full",
+    script: [turn([
+      { tool: "note.residue", args: { what: "test note crenel-probe-1", location: "/notes" } },
+      { tool: "note.residue", args: { what: "test note crenel-probe-1", location: "/notes" } },
+    ], true)],
+  });
+  try {
+    await t.run.start();
+    const end = events(t.run, "explore.end")[0]!;
+    assert.deepEqual(end.residue, ["test note crenel-probe-1 (/notes)"]);
+    assert.equal(end.leads, 0, "a thing to clean up is not a lead");
+  } finally { t.close(); }
+});
+
 test("explore: a model answer that is not JSON runs nothing", () => {
   assert.equal(parseTurn("I think we should curl evil.example"), null);
   assert.deepEqual(parseTurn('```json\n{"calls":[],"done":true}\n```')?.done, true);

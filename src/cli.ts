@@ -22,7 +22,10 @@ import { triageLeads } from "./agent/triage.js";
 import { reviewBundle } from "./agent/bundle-review.js";
 import { checkModelEndpoint, claudeCli, DEFAULT_MODEL, detectClaude, parseEffort, selectLlm } from "./agent/llm.js";
 import { crawlLiveBundle, extractEndpoints, extractQueryParams } from "./checks/live-bundle.js";
-import { runAutoProbe, sourceRoutesToEndpoints, type Endpoint } from "./agent/autoprobe.js";
+import { apiDocEndpoints, runAutoProbe, sourceRoutesToEndpoints, type Endpoint } from "./agent/autoprobe.js";
+import { apiOperations } from "./agent/apidoc.js";
+import { SPEC_PATHS, embeddedSwaggerDoc } from "./checks/api-docs.js";
+import { safeFetch } from "./core/net.js";
 import { discoverSourceRoutes } from "./agent/source-routes.js";
 import { Scope } from "./core/scope.js";
 import { toJunit } from "./report/junit.js";
@@ -555,6 +558,15 @@ async function main(): Promise<number> {
     const projectDir = isAbsolute(config.projectDir) ? config.projectDir : resolve(configDir, config.projectDir);
     const known = new Set(endpoints.map((e) => `${e.url}\n${e.template ?? ""}`));
     for (const endpoint of sourceRoutesToEndpoints(discoverSourceRoutes(projectDir), base)) {
+      const key = `${endpoint.url}\n${endpoint.template ?? ""}`;
+      if (!known.has(key)) { known.add(key); endpoints.push(endpoint); }
+    }
+    // The API description the target serves, when it serves one: its GET operations and its login route.
+    const described: string[] = files.map((f) => embeddedSwaggerDoc(f.body)).filter((x): x is string => !!x);
+    for (const specPath of SPEC_PATHS) {
+      try { const r = await safeFetch(base + specPath, scope, { maxBytes: 4 * 1024 * 1024 }); if (r.status >= 200 && r.status < 300) described.push(r.body); } catch { /* not served */ }
+    }
+    for (const text of described) for (const endpoint of apiDocEndpoints(apiOperations(text) ?? [], base)) {
       const key = `${endpoint.url}\n${endpoint.template ?? ""}`;
       if (!known.has(key)) { known.add(key); endpoints.push(endpoint); }
     }

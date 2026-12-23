@@ -116,6 +116,7 @@ const TOOL_ARGS = {
   "bundle.fetch": z.object({ path: z.string().max(2000).optional(), grep: z.string().max(200).optional() }),
   "toolbox.run": z.object({ tool: z.enum(TOOL_NAMES as unknown as [ToolName, ...ToolName[]]), args: z.array(z.string()).max(40).default([]) }),
   "note.lead": z.object({ title: z.string().min(1).max(200), reasoning: z.string().max(2000).default(""), severity: severity.default("low"), location: z.string().max(500).optional(), requests: z.array(requestOrLine).max(5).optional() }),
+  "note.residue": z.object({ what: z.string().min(1).max(300), location: z.string().max(300).optional() }),
   "claim.submit": z.object({
     class: z.enum(Object.keys(CLAIM_CLASSES) as [keyof typeof CLAIM_CLASSES, ...(keyof typeof CLAIM_CLASSES)[]]),
     title: z.string().min(1).max(200), severity: severity.default("medium"), reasoning: z.string().max(2000).default(""),
@@ -141,6 +142,8 @@ export interface ExploreResult {
   refuted: RefutedClaim[];
   /** Unproven items dropped because a proven finding covers the same route and kind. */
   superseded: number;
+  /** What the exploration left on the target (test objects, accounts): to clean up, never a finding. */
+  residue: string[];
   calls: number;
   requests: number;
   tokens: number;
@@ -203,6 +206,7 @@ export class Explorer {
   // Where findings are lost, per claim class: submitted, proven, and the stage that stopped the rest.
   private readonly funnel: Record<string, { submitted: number; proven: number; lost: Record<string, number> }> = {};
   private notedLeads = 0;
+  private residue: string[] = [];
   private duplicateReads = 0;
   private readonly readCache = new Map<string, string>();
   // The config's options, with account markers derived at run time where none is declared.
@@ -345,11 +349,12 @@ export class Explorer {
       `${proven} prouvé(s) par un validateur générique, ${this.found.length - proven} piste(s) gardée(s)`,
       ...(triage.refuted.length || triage.superseded ? [`${triage.refuted.length} affirmation(s) testée(s) et réfutée(s) (l'application a tenu), ${triage.superseded} doublon(s) d'un constat prouvé écarté(s)`] : []),
       ...(this.duplicateReads ? [`${this.duplicateReads} lecture(s) identique(s) évitée(s), budget conservé`] : []),
+      ...(this.residue.length ? [`${this.residue.length} élément(s) laissé(s) sur la cible, à nettoyer: ${this.residue.slice(0, 6).join(" · ")}`] : []),
       ...(funnelLine ? [`entonnoir: ${funnelLine}${this.notedLeads ? ` · ${this.notedLeads} piste(s) notée(s) sans claim` : ""}`] : this.notedLeads ? [`entonnoir: aucune claim, ${this.notedLeads} piste(s) notée(s)`] : []),
       ...(this.stopped ? [`arrêt: ${this.stopped}`] : []),
     ];
-    this.d.emit("explore.end", { calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, proven, leads: this.found.length - proven, refuted: triage.refuted, superseded: triage.superseded, funnel });
-    return { found: this.found, refuted: triage.refuted, superseded: triage.superseded, calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, lines };
+    this.d.emit("explore.end", { calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, proven, leads: this.found.length - proven, refuted: triage.refuted, superseded: triage.superseded, residue: this.residue, funnel });
+    return { found: this.found, refuted: triage.refuted, superseded: triage.superseded, residue: this.residue, calls: this.calls, requests: this.requests, tokens: this.tokens, toolRuns: this.toolRuns, duplicateReads: this.duplicateReads, stopped: this.stopped, lines };
   }
 
   /** Accounts that declare a login flow get a session (and a new one when a short-lived token is about to expire). */
@@ -375,7 +380,8 @@ export class Explorer {
       `code.read {path, from?, to?}: lire un fichier du projet (300 lignes max), chemin relatif.`,
       `bundle.fetch {path?, grep?}: sans path, la liste des fichiers JS servis par le site et les routes qu'ils citent; avec path, le contenu (ou les lignes qui contiennent grep).`,
       ...(this.d.mode === "full" && b.maxToolRuns > 0 ? [`toolbox.run {tool: "katana"|"httpx"|"nuclei"|"trufflehog", args: [...]}: un outil de la boîte à outils avec tes arguments; le proxy, le débit et les fichiers sont imposés par Crenel (${b.maxToolRuns} lancement(s) max).`] : []),
-      `note.lead {title, reasoning, severity?, location?, requests?}: noter une hypothèse (elle reste une piste). Préfère TOUJOURS claim.submit quand un validateur peut décider: dès qu'un paramètre/argument te semble injectable (SQL/XSS/template/commande) soumets une claim injection, et dès qu'un paramètre semble provoquer une requête côté serveur (URL, host, importFrom, webhook, fetch, avatar_url…) soumets une claim ssrf. note.lead seulement si aucun validateur ne s'applique.`,
+      `note.lead {title, reasoning, severity?, location?, requests?}: noter une hypothèse (elle reste une piste). Préfère TOUJOURS claim.submit quand un validateur peut décider: dès qu'un paramètre/argument te semble injectable (SQL/XSS/template/commande) soumets une claim injection, et dès qu'un paramètre semble provoquer une requête côté serveur (URL, host, importFrom, webhook, fetch, avatar_url…) soumets une claim ssrf. note.lead seulement si aucun validateur ne s'applique, et seulement pour une faille possible: pas pour redire un constat déjà prouvé, pas pour un résultat négatif (un refus de l'application n'est pas une piste), pas pour un compte rendu de ce que tu as fait.`,
+      `note.residue {what, location?}: ce que tu as laissé sur la cible et n'as pas pu retirer (objet ou compte de test). Rangé à part pour le nettoyage, jamais un constat.`,
       `claim.submit {class, title, severity, reasoning, detail}: soumettre une affirmation à un validateur déterministe qui la rejoue. Classes et detail:\n` +
         `   replay: {request:{method?,url,as?,headers?,body?}, expect:{status?, bodyIncludes:["texte précis présent dans la réponse"]}, control?:{as}, id?}. Prouvé seulement si la réponse contient ces textes, que les témoins (sans identifiants, ou en tant qu'un autre compte, et un objet inexistant) ne les contiennent pas, et que l'un d'eux est le marqueur d'un AUTRE compte que celui de la requête (sinon c'est un fait rejoué, gardé comme piste).\n` +
         `   cross-actor: {url, attacker:"a"|"c"|"anon", owner?:"b", id?}. Prouvé si l'attaquant lit l'objet du propriétaire (même réponse ou marqueur), qu'un id inexistant ne répond pas pareil, et qu'un anonyme ne l'obtient pas. Tente aussi attacker:"anon" sur tout endpoint d'objet authentifié: si l'anonyme obtient l'objet d'un compte avec son marqueur, c'est une fuite d'auth prouvée (le validateur escalade seul).\n` +
@@ -462,6 +468,7 @@ export class Explorer {
         case "bundle.fetch": result = await this.bundleFetch(parsed.data as z.infer<(typeof TOOL_ARGS)["bundle.fetch"]>, refuse); break;
         case "toolbox.run": result = await this.toolboxRun(parsed.data as z.infer<(typeof TOOL_ARGS)["toolbox.run"]>, refuse); break;
         case "note.lead": result = this.noteLead(parsed.data as z.infer<(typeof TOOL_ARGS)["note.lead"]>); break;
+        case "note.residue": { const a = parsed.data as z.infer<(typeof TOOL_ARGS)["note.residue"]>; this.leave(`${one(a.what, 200)}${a.location ? ` (${one(a.location, 120)})` : ""}`); result = { text: "noté: à nettoyer", summary: "residue noted" }; break; }
         case "claim.submit": result = await this.claim(parsed.data as z.infer<(typeof TOOL_ARGS)["claim.submit"]>, refuse); break;
       }
       if (readKey && !/^(?:refused|error|aborted)/.test(result.summary)) this.readCache.set(readKey, result.summary);
@@ -652,6 +659,9 @@ export class Explorer {
     return { text, summary: `${a.tool} exit ${r.code}` };
   }
 
+  /** Something left on the target: kept apart from the findings, once. */
+  private leave(what: string): void { if (!this.residue.includes(what) && this.residue.length < 50) this.residue.push(what); }
+
   private noteLead(a: z.infer<(typeof TOOL_ARGS)["note.lead"]>) {
     const id = `explore:lead:${sha(`${a.title}|${a.location ?? ""}`).slice(0, 12)}`;
     if (this.claimed.has(id)) return { text: "déjà noté", summary: "duplicate lead" };
@@ -773,6 +783,7 @@ export class Explorer {
       }
     }
     this.d.emit("verdict", { claim, verdict, source: "explore" });
+    if (verdict.left) this.leave(verdict.left);
     const proven = verdict.state === "proven";
     const fc = (this.funnel[a.class] ??= { submitted: 0, proven: 0, lost: {} });
     fc.submitted++;

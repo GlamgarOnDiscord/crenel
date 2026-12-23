@@ -78,6 +78,8 @@ export interface ClaimVerdict {
    * attacker, the same answer for a known and an unknown name, no secret in a served file): a negative result,
    * not a lead. Never set when the test could not be run, nor on a server error or an ambiguous answer. */
   refuted?: true;
+  /** What the probe left on the target and could not take back (an account a sign-up created): for the person who cleans up. */
+  left?: string;
 }
 
 /** Mark an unproven verdict as a negative result when `held` says the application resisted the completed test. */
@@ -1698,8 +1700,8 @@ const exploreUserEnumValidator: Validator = {
       // An unknown name accepted where the known one is refused is a sign-up that has just created an account:
       // the second control would create another. One account is the price of finding out; it is named, not proven.
       if (method !== "GET" && method !== "HEAD" && ok2xx(rA1.status) && !ok2xx(rE.status)) {
-        return no(`the endpoint accepts an unknown name (HTTP ${rA1.status}) and refuses the existing one (HTTP ${rE.status}): taken for a sign-up, so the second control was not sent. If it is one, it created the account "${a1}": remove it. Point the claim at a login or a GET availability check`,
-          { request: `${method} ${pathOnly(url0)} with an existing then one non-existing username`, response: `existing "${existing}" -> HTTP ${rE.status}; non-existing "${a1}" -> HTTP ${rA1.status}` });
+        return { ...no(`the endpoint accepts an unknown name (HTTP ${rA1.status}) and refuses the existing one (HTTP ${rE.status}): taken for a sign-up, so the second control was not sent. If it is one, it created the account "${a1}": remove it. Point the claim at a login or a GET availability check`,
+          { request: `${method} ${pathOnly(url0)} with an existing then one non-existing username`, response: `existing "${existing}" -> HTTP ${rE.status}; non-existing "${a1}" -> HTTP ${rA1.status}` }), left: `account "${a1}" created through ${pathOnly(url0)}` };
       }
       rA2 = await send(a2);
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }

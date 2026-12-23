@@ -74,6 +74,13 @@ requests to the existing cross-actor validators. POST/PUT/PATCH/DELETE and
 `ANY` hints never enter this path. A source hint can increase reach, but it has
 no authority to create a claim or a proof.
 
+`autoprobe` reads the API description the target serves the same way (the
+usual OpenAPI and Swagger paths, or the document embedded in a Swagger UI): its
+GET operations become endpoints, with their query parameters and at most one
+path parameter, and a POST on a login route is kept for the login probes. A
+route with a state-changing name, several path parameters or any other write is
+left out. An API with no web front end is thus probed without a model.
+
 Every finding is proven by a **generic oracle**, never a target-specific
 signature: a differential, a reflection, a computation, an out-of-band callback,
 real execution or a file signature. Each oracle also has guards against false
@@ -180,7 +187,9 @@ not a refusal: it stays a lead. An unproven claim on the route of a proven
 finding of the same class (or a read claim next to a proven read: `replay`,
 `cross-actor`, `data-exposure`) is a repeat and is only counted
 (`superseded`). A lead the model noted is never dropped. None of this touches
-what is proven.
+what is proven. What a run left on the target and could not take back (a test
+object the model created, an account a sign-up probe made) is neither: it is
+listed under `residue`, for whoever cleans the staging box.
 
 A claim whose validator writes (mass-assignment, reuse, stored XSS, an injection
 or SSRF in a body) is gated as a write with its real method: only in `full`
