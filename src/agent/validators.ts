@@ -252,7 +252,7 @@ const authzValidator: Validator = {
     const o = authzOracle({ attacker, owner, control, ownerMarkers: markers });
     const who = actor === "anon" ? "no token at all" : `account ${actor.toUpperCase()}'s token`;
     const evidence: Evidence = {
-      request: `GET ${url}\nauthorization: ${actor === "anon" ? "(none)" : `Bearer <${actor.toUpperCase()}_TOKEN>`}`,
+      request: reqLine("GET", url, actor, env.scope),
       response: `HTTP ${attacker.status}\n${excerpt(attacker.body)}`,
       sha256: sha(attacker.body),
       control: `GET ${controlUrl} -> HTTP ${control.status}${owner ? `; owner (B) -> HTTP ${owner.status}, sha256 ${sha(owner.body).slice(0, 12)}` : ""}`,
@@ -540,7 +540,8 @@ export function namesObject(url: string, id?: string): boolean {
   return u.pathname.split("/").filter(Boolean).some(idLike) || [...u.searchParams.values()].some(idLike);
 }
 
-const reqLine = (method: string, url: string, actor?: Actor) => `${method} ${url}\nauthorization: ${!actor || actor === "anon" ? "(none)" : `Bearer <${actor.toUpperCase()}_TOKEN>`}`;
+/** The request as evidence shows it: the credential under the header and the scheme the scope actually sends. */
+const reqLine = (method: string, url: string, actor?: Actor, scope?: { authHeader?: string; authScheme?: string }) => `${method} ${url}\n${(scope?.authHeader ?? "authorization").toLowerCase()}: ${!actor || actor === "anon" ? "(none)" : `${scope?.authScheme ?? "Bearer"} <${actor.toUpperCase()}_TOKEN>`}`;
 const parseActor = (x: unknown): Actor | undefined => (ACTORS as readonly unknown[]).includes(x) ? (x as Actor) : undefined;
 
 /** A JSON body template as text, whether the claim gave it as a string or as the object itself. */
@@ -590,7 +591,7 @@ const exploreReplayValidator: Validator = {
     const res = await sendAs(req, actor, env, url);
     const status = typeof expect.status === "number" ? expect.status : undefined;
     const missing = includes.filter((s) => !res.body.includes(s));
-    const evidence: Evidence = { request: reqLine(method, url, actor), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body) };
+    const evidence: Evidence = { request: reqLine(method, url, actor, env.scope), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body) };
     if (status !== undefined && res.status !== status) return no(`HTTP ${res.status}, the claim expected ${status}`, evidence);
     if (!ok2xx(res.status)) return no(`HTTP ${res.status}: not a successful read`, evidence);
     if (missing.length) return no(`the body does not contain ${missing.map((s) => `"${s.slice(0, 40)}"`).join(", ")}`, evidence);
@@ -674,7 +675,7 @@ const exploreCrossActorValidator: Validator = {
     const o = authzOracle({ attacker: attackerRes, owner: ownerRes, control: controlRes, ownerMarkers: markers });
     const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}'s token`;
     const evidence: Evidence = {
-      request: reqLine("GET", url, attacker), response: `HTTP ${attackerRes.status}\n${excerpt(attackerRes.body)}`, sha256: sha(attackerRes.body),
+      request: reqLine("GET", url, attacker, env.scope), response: `HTTP ${attackerRes.status}\n${excerpt(attackerRes.body)}`, sha256: sha(attackerRes.body),
       control: `GET ${ctl} -> HTTP ${controlRes.status}; owner (${owner.toUpperCase()}) -> HTTP ${ownerRes.status}, sha256 ${sha(ownerRes.body).slice(0, 12)}`,
     };
     if (o.verdict !== "leak") return refute(no(o.reason, o.verdict === "lead" ? evidence : undefined), o.verdict === "denied" && DENY.has(attackerRes.status));
@@ -703,7 +704,7 @@ const exploreCrossActorValidator: Validator = {
         if (marker && anonRes.body.includes(marker)) {
           const again = await sendAs(req, "anon", env, url);
           if (ok2xx(again.status) && again.body.includes(marker)) {
-            const ev2: Evidence = { request: reqLine("GET", url, "anon"), response: `HTTP ${anonRes.status}\n${excerpt(anonRes.body)}`, sha256: sha(anonRes.body), control: `GET ${ctl} -> HTTP ${controlRes.status}; the anonymous body carries ${owner.toUpperCase()}'s marker` };
+            const ev2: Evidence = { request: reqLine("GET", url, "anon", env.scope), response: `HTTP ${anonRes.status}\n${excerpt(anonRes.body)}`, sha256: sha(anonRes.body), control: `GET ${ctl} -> HTTP ${controlRes.status}; the anonymous body carries ${owner.toUpperCase()}'s marker` };
             return { claimId: claim.id, state: "proven", validator: this.name, reason: `no token at all reads ${owner.toUpperCase()}'s object at ${path}: HTTP ${anonRes.status} and the body carries ${owner.toUpperCase()}'s marker (broken authentication, worse than cross-tenant)`, evidence: ev2, ceiling: "critical" };
           }
         }
@@ -733,7 +734,7 @@ const exploreSecretValidator: Validator = {
     const actor = req.as ?? "anon";
     const res = await sendAs(req, actor, env, url);
     const sent = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`;
-    const evidence = (what: string): Evidence => ({ request: reqLine((req.method ?? "GET").toUpperCase(), url, actor), response: `HTTP ${res.status}\n${what}`, sha256: sha(res.body) });
+    const evidence = (what: string): Evidence => ({ request: reqLine((req.method ?? "GET").toUpperCase(), url, actor, env.scope), response: `HTTP ${res.status}\n${what}`, sha256: sha(res.body) });
     if (!ok2xx(res.status)) return no(`HTTP ${res.status}`, evidence("(no body kept)"));
     for (const p of PATTERNS) {
       if (p.sensitive === false) continue;
@@ -757,7 +758,10 @@ const exploreSecretValidator: Validator = {
         return { claimId: claim.id, state: "proven", validator: this.name, reason: `${p.title} served at ${pathOnly(url)} to ${actor === "anon" ? "anyone" : `account ${actor.toUpperCase()}`}${live}`, evidence: evidence(`${p.title}: ${masked}`), ceiling: p.severity };
       }
     }
-    return refute(no("no secret of a known shape in the response (publishable keys and placeholders do not count)", evidence("(no secret)")), true);
+    // A file served as it is, with nothing of a known shape in it, answers the claim. The answer to a request the
+    // model built (a query, a body) can hold a secret no shape describes: that one stays a lead to read.
+    const plainRead = (req.method ?? "GET").toUpperCase() === "GET" && !req.body && !new URL(url).search;
+    return refute(no("no secret of a known shape in the response (publishable keys and placeholders do not count)", evidence("(no secret)")), plainRead);
   },
 };
 
@@ -781,7 +785,7 @@ const exploreCredentialValidator: Validator = {
     let sent = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`;
     try { sent += ` ${decodeURIComponent(url)}`; } catch { /* keep */ }
     const res = await sendAs(req, actor, env, url);
-    const evidence: Evidence = { request: reqLine(method, url, actor), response: `HTTP ${res.status}\n(body withheld: ${res.body.length} bytes)`, sha256: sha(res.body) };
+    const evidence: Evidence = { request: reqLine(method, url, actor, env.scope), response: `HTTP ${res.status}\n(body withheld: ${res.body.length} bytes)`, sha256: sha(res.body) };
     if (!ok2xx(res.status)) return no(`HTTP ${res.status}: not a successful read`, evidence);
     const cred = foreignCredential(env.options, actor, res.body, sent);
     if (!cred) return no("the response carries no other declared account's password, in clear or as an unsalted digest", evidence);
@@ -1516,7 +1520,7 @@ const exploreTakeoverValidator: Validator = {
     const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
     // The write may have changed the password even when the takeover is not shown: the restore is always reported.
     const tail = session && restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : restoreNote;
-    const evidence: Evidence = { request: `${reqLine(method, url, attacker)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
+    const evidence: Evidence = { request: `${reqLine(method, url, attacker, env.scope)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
     if (r.verdict !== "proven") return no(r.reason + tail, evidence);
     return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
   },
@@ -1790,8 +1794,8 @@ const exploreDataExposureValidator: Validator = {
     // A marker the request itself carries would be an echo, not data the server holds.
     let sent = url.toLowerCase(); try { sent = decodeURIComponent(sent); } catch { /* keep */ }
     const seen = others.filter(([, m]) => res.body.includes(m) && !sent.includes(m.toLowerCase()));
-    if (seen.length < 2) return no(`the response carries ${seen.length} other account's marker(s): not shown to aggregate several tenants (cross-actor covers a single object)`, { request: reqLine("GET", url, actor), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body) });
-    const evidence: Evidence = { request: reqLine("GET", url, actor), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body), control: `markers of ${seen.map(([k]) => k.toUpperCase()).join(", ")} all present` };
+    if (seen.length < 2) return no(`the response carries ${seen.length} other account's marker(s): not shown to aggregate several tenants (cross-actor covers a single object)`, { request: reqLine("GET", url, actor, env.scope), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body) });
+    const evidence: Evidence = { request: reqLine("GET", url, actor, env.scope), response: `HTTP ${res.status}\n${excerpt(res.body)}`, sha256: sha(res.body), control: `markers of ${seen.map(([k]) => k.toUpperCase()).join(", ")} all present` };
     // Boundary: an anonymous read must not get the same aggregate (else it is public, worse).
     if (actor !== "anon") {
       const anon = await sendAs({ url, method: "GET" }, "anon", env, url);
@@ -2095,7 +2099,7 @@ const exploreFlagValidator: Validator = {
     const sent = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`;
     const pattern = (env.options.explore as { flagPattern?: string } | undefined)?.flagPattern;
     const o = flagOracle({ body: res.body, pattern, sent });
-    const evidence: Evidence = { request: reqLine((req.method ?? "GET").toUpperCase(), url, actor), response: `HTTP ${res.status}\n${o.flag ?? "(no flag)"}`, sha256: sha(res.body) };
+    const evidence: Evidence = { request: reqLine((req.method ?? "GET").toUpperCase(), url, actor, env.scope), response: `HTTP ${res.status}\n${o.flag ?? "(no flag)"}`, sha256: sha(res.body) };
     if (o.verdict !== "proven") return no(o.reason, evidence);
     return { claimId: claim.id, state: "proven", validator: this.name, reason: o.reason, evidence, ceiling: "high" };
   },

@@ -35,6 +35,15 @@ test("sqli: error-based is proven", () => {
   assert.equal(r.kind, "sqli-error");
 });
 
+test("sqli: the engine's own tokenizer error is error-based proof; a JSON parser's complaint is not", () => {
+  const base = { status: 200, body: "[]" };
+  const sqlite = sqliOracle({ baseline: base, truthy: { status: 500, body: '{"error":"unrecognized token: \\"\' desc\\""}' }, falsy: { status: 500, body: '{"error":"unrecognized token: \\"\' desc\\""}' } });
+  assert.equal(sqlite.verdict, "proven");
+  assert.equal(sqlite.kind, "sqli-error");
+  const json = { status: 400, body: "Unrecognized token 'name': was expecting (JSON String, Number, Array, Object or token 'null', 'true' or 'false')" };
+  assert.notEqual(sqliOracle({ baseline: base, truthy: json, falsy: json }).verdict, "proven");
+});
+
 test("sqli: boolean-based is proven when TRUE==baseline and FALSE diverges", () => {
   const r = sqliOracle({
     baseline: { status: 200, body: "<h1>Welcome Alice</h1> items: 5" },

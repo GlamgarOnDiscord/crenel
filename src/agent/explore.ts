@@ -822,17 +822,20 @@ const routeOf = (location: string) => {
  * What is left for a human to read. Pure. Proven findings are kept as they are. Among the unproven:
  * a claim its validator refuted (the test ran, the application explicitly refused) is a negative result,
  * and a claim on the target (path and query) of a proven finding of the same kind (or a read claim next to a
- * proven read) repeats it. A lead the model noted, and everything a validator could not test or found ambiguous, stays.
+ * proven read) repeats it, as does a claim of the same kind on the same target that got the same verdict before. A lead the model noted, and everything a validator could not test or found ambiguous, stays.
  */
 export function triageLeads(found: ExploreItem[]): { kept: ExploreItem[]; refuted: RefutedClaim[]; superseded: number } {
   const proven = found.filter((x) => x.f.state === "proven").map((x) => ({ route: routeOf(x.f.location), kind: kindOf(x.f.id) }));
   const kept: ExploreItem[] = [], refuted: RefutedClaim[] = [];
+  const tested = new Set<string>();
   let superseded = 0;
   for (const x of found) {
     if (x.f.state === "proven") { kept.push(x); continue; }
     const route = routeOf(x.f.location), kind = kindOf(x.f.id);
     if (x.v?.refuted) { refuted.push({ title: x.f.title, location: x.f.location, reason: one(x.v.reason, 300) }); continue; }
     if (proven.some((p) => p.route === route && (p.kind === kind || (READ_KINDS.has(p.kind) && READ_KINDS.has(kind))))) { superseded++; continue; }
+    // The same claim tested twice with the same verdict is one thing to read.
+    if (x.v) { const again = `${kind} ${route} ${x.v.reason}`; if (tested.has(again)) { superseded++; continue; } tested.add(again); }
     kept.push(x);
   }
   return { kept, refuted, superseded };

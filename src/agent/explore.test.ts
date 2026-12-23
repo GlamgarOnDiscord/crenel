@@ -425,8 +425,10 @@ test("triageLeads: a refuted claim and a repeat of a proven finding are not lead
     item("explore:cross-actor:5", "unproven", "GET /files/9", { refuted: true, reason: "HTTP 403" }),
     item("explore:cross-actor-write:6", "unproven", "POST /files", { reason: "the owner's create answered HTTP 400" }), // could not be tested
     item("explore:lead:7", "unproven", "/admin"),
+    item("explore:cross-actor-write:9", "unproven", "POST /files", { reason: "the owner's create answered HTTP 400" }), // the same claim, the same verdict
+    item("explore:cross-actor-write:10", "unproven", "POST /files", { reason: "the attacker's DELETE answered HTTP 500" }), // another verdict: kept
   ]);
-  assert.deepEqual(r.kept.map((x) => x.f.id), ["explore:cross-actor:1", "explore:replay:8", "explore:lead:3", "explore:cross-actor-write:6", "explore:lead:7"]);
-  assert.equal(r.superseded, 1);
+  assert.deepEqual(r.kept.map((x) => x.f.id), ["explore:cross-actor:1", "explore:replay:8", "explore:lead:3", "explore:cross-actor-write:6", "explore:lead:7", "explore:cross-actor-write:10"]);
+  assert.equal(r.superseded, 2);
   assert.deepEqual(r.refuted.map((x) => x.location), ["GET /notes/2", "GET /files/9"]);
 });

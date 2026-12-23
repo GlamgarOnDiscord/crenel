@@ -113,6 +113,11 @@ test("secret-in-response: a live secret key is proven and masked; a publishable 
     assert.ok(!JSON.stringify(v).includes(LIVE), "the key never appears whole in the verdict");
     const d = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build" } }), env);
     assert.equal(d.state, "unproven");
+    assert.equal(d.refuted, true, "a file served as it is, with no secret in it, answers the claim");
+    // What a built request returns can hold a secret no shape describes: a lead to read, not a negative result.
+    const q = await validateClaim(claim("explore.secret", { request: { url: "/__ops/build?table=settings" } }), env);
+    assert.equal(q.state, "unproven");
+    assert.equal(q.refuted, undefined);
   });
 });
 
