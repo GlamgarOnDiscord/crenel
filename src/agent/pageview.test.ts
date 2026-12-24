@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formsOf, linksOf, looksHtml, PAGE_VIEW_MAX, pageMap, pageView, sentValues } from "./pageview.js";
+import { formsOf, linksOf, looksHtml, PAGE_VIEW_MAX, pageMap, pageView, sentValues, inlineScripts } from "./pageview.js";
 
 const chrome = `<!doctype html><html><head><title>App</title><style>${"a{}".repeat(400)}</style></head><body><nav>${Array.from({ length: 40 }, (_, i) => `<a href="/section-${i}?tab=1">Section ${i}</a>`).join("\n")}</nav><!-- main -->`;
 const page = (inner: string): string => `${chrome}<main>${inner}</main><script src="/app.js"></script></body></html>`;
@@ -92,6 +92,9 @@ test("formsOf, linksOf: what a browser does not render is not a form or a link; 
   const shown = pageView(inert, { seen: new Set(), max: 3000 })!;
   assert.match(shown, /var live = /);
   assert.doesNotMatch(shown, /inTemplate/);
+  // Markup named inside a script's own string is part of that script, and a script with a source is not inline.
+  assert.deepEqual(inlineScripts(`<script>var t = "<template>kept</template>"; go(t);</script><style>a{} <script>no()</script></style><script src="/x.js"></script><template><script>never()</script></template><script>last()`),
+    [`var t = "<template>kept</template>"; go(t);`, "last()"]);
 });
 
 test("formsOf: fields outside any form are kept apart, an unclosed form ends at the next one", () => {

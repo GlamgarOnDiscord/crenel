@@ -90,6 +90,22 @@ const HTML_ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;
 const written = (v: string): string[] => { const e = v.replace(/[&<>"']/g, (c) => HTML_ESC[c]!), u = encodeURIComponent(v); return [...new Set([v, e, e.replace(/&#39;/g, "&#x27;"), u, u.replace(/%20/g, "+")])]; };
 
 /**
+ * The inline scripts a page runs, read in the order the markup opens its elements: a script written inside a template
+ * or a style sheet is text there and is left out, and markup named inside a script's own string stays part of that
+ * script. Pure.
+ */
+export function inlineScripts(html: string): string[] {
+  const out: string[] = [], open = /<(script|style|template)\b([^>]*)>/gi;
+  for (let m = open.exec(html); m; m = open.exec(html)) {
+    const tag = m[1]!.toLowerCase(), from = open.lastIndex, end = new RegExp(`</${tag}\\s*>`, "i").exec(html.slice(from));
+    const stop = end ? from + end.index : html.length;
+    if (tag === "script" && !/\ssrc\s*=/i.test(` ${m[2] ?? ""}`)) out.push(html.slice(from, stop));
+    open.lastIndex = end ? stop + end[0].length : html.length;
+  }
+  return out;
+}
+
+/**
  * The view of `html`, or null when the page fits in `max` characters or is not HTML. `seen` is read, then filled
  * with what this view shows and nothing else: a line left out for want of room is still new on the next page.
  * `sent` are the values the request carried. Each part has its own room, so a long menu cannot push the form
@@ -122,8 +138,7 @@ export function pageView(html: string, opts: { seen: Set<string>; sent?: string[
   const left = [text.more ? `${text.more} ligne(s) nouvelle(s) non montrée(s) faute de place` : "", text.old ? `${text.old} déjà montrée(s) sur une page précédente` : ""].filter(Boolean).join(", ");
   parts.push(`${text.shown.length ? `Texte nouveau:\n${text.shown.join("\n")}` : "Aucun texte nouveau sur cette page."}${left ? `\n(${left})` : ""}`);
   const bare = uncommented(html), more = (n: number): string => (n ? `\n(et ${n} autre(s), faute de place)` : "");
-  // A script written inside a template or a style sheet is text there, not a script.
-  const scripts = take("s", [...bare.replace(/<(style|template)\b[\s\S]*?<\/\1\s*>/gi, "\n").matchAll(/<script\b(?![^>]*\ssrc\s*=)[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((m) => one(m[1] ?? "", 400)).filter((x) => x.length > 20), ROOM.scripts);
+  const scripts = take("s", inlineScripts(bare).map((x) => one(x, 400)).filter((x) => x.length > 20), ROOM.scripts);
   if (scripts.shown.length || scripts.more) parts.push(`Scripts en ligne nouveaux:\n${scripts.shown.join("\n")}${more(scripts.more)}`);
   const comments = take("c", [...html.matchAll(/<!--([\s\S]*?)-->/g)].map((m) => one(m[1] ?? "", 150)).filter((x) => x.length > 3), ROOM.comments);
   if (comments.shown.length || comments.more) parts.push(`Commentaires nouveaux:\n${comments.shown.join("\n")}${more(comments.more)}`);
