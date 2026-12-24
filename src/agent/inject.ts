@@ -22,6 +22,76 @@ import { createHash } from "node:crypto";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 /** A rate limiter answered instead of the application: that response says nothing about what the request asked. */
+/** The ways a page writes a value it prints back: as sent, HTML-escaped, URL-encoded (as a path, as a form), in a JSON string. */
+const ECHO_FORMS: ((v: string) => string)[] = (() => {
+  const html = (quot: string, apos: string) => (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, quot).replace(/'/g, apos);
+  return [(v) => v, html("&quot;", "&#039;"), html("&quot;", "&#39;"), html("&quot;", "&#x27;"), html("&quot;", "&apos;"), html("&quot;", "'"), html('"', "'"), (v) => encodeURIComponent(v), (v) => encodeURIComponent(v).replace(/%20/g, "+"), (v) => new URLSearchParams({ v }).toString().slice(2), (v) => JSON.stringify(v).slice(1, -1)];
+})();
+/** A body where the value it prints back (a search box that keeps what was typed) is replaced by `by`, written the
+ *  way the page wrote the value, and how many times it stood there. Two answers that differ only by that echo then
+ *  compare equal. Pure. */
+export function withoutEcho(body: string, sent: string, by: string): { body: string; n: number } {
+  if (sent.length < 6) return { body, n: 0 };
+  let n = 0, out = body;
+  const seen = new Set<string>();
+  for (const [from, to] of ECHO_FORMS.map((f) => [f(sent), f(by)] as const).sort((a, b) => b[0].length - a[0].length)) {
+    if (seen.has(from)) continue;
+    seen.add(from);
+    const parts = out.split(from);
+    if (parts.length > 1) { n += parts.length - 1; out = parts.join(to); }
+  }
+  return { body: out, n };
+}
+
+const DELIM = /([\s"'<>=&;,]+)/;
+/** A place where a page changes by itself: the text just before it, and which of that text's occurrences are such
+ *  places (counted from 0 among `of` in the page it was learned from; null when all of them are). */
+export interface Volatile { mark: string; at: number[] | null; of: number }
+/** Where a page changes by itself (a form token issued at every response, a clock, a request id): the same request
+ *  asked twice gives two bodies, and the text just before each place they differ marks that place. Empty when the two
+ *  are equal; null when they differ in shape or in too many places, which no mask steadies. Pure. */
+export function volatileMarks(a: string, b: string): Volatile[] | null {
+  if (a === b) return [];
+  const ta = a.split(DELIM), tb = b.split(DELIM);
+  if (ta.length !== tb.length) return null;
+  const ends = new Map<string, Set<number>>();
+  let off = 0, lastEnd = 0;
+  for (let i = 0; i < ta.length; i++) {
+    if (ta[i] !== tb[i]) {
+      // A delimiter run that differs is a change of shape, and a mark needs enough text to name one place. The mark
+      // stops short of the value that changed just before it, which no other answer repeats.
+      if (i % 2 === 1) return null;
+      const mark = a.slice(Math.max(0, off - 24, lastEnd), off);
+      if (mark.length < 8) return null;
+      if (!ends.has(mark)) ends.set(mark, new Set());
+      ends.get(mark)!.add(off);
+      if (ends.size > 12) return null;
+      lastEnd = off + ta[i]!.length;
+    }
+    off += ta[i]!.length;
+  }
+  const out: Volatile[] = [];
+  for (const [mark, at] of ends) {
+    // The mark may also stand before text that never changes (one row's markup, repeated): only its occurrences
+    // that changed are masked, as long as a page has as many of them as this one.
+    const seen: number[] = [];
+    for (let p = a.indexOf(mark), n = 0; p >= 0; p = a.indexOf(mark, p + mark.length), n++) { if (at.has(p + mark.length)) seen.push(n); }
+    const of = a.split(mark).length - 1;
+    out.push({ mark, at: seen.length === at.size && seen.length < of ? seen : null, of });
+  }
+  return out;
+}
+/** A body with the value that follows each such place blanked, up to the next delimiter. Pure. */
+export function steady(body: string, marks: Volatile[]): string {
+  let out = body;
+  for (const m of marks) {
+    const parts = out.split(m.mark);
+    const all = m.at === null || parts.length - 1 !== m.of;
+    out = parts.map((part, i) => (i === 0 || (!all && !m.at!.includes(i - 1)) ? part : part.replace(/^[^\s"'<>=&;,]*/, ""))).join(m.mark);
+  }
+  return out;
+}
+
 /** A 503 is one only when it says when to retry (throttle.ts): alone, it is a failure of the application. */
 export const throttled = (r: { status: number; retryAfter?: boolean }): boolean => r.status === 429 || (r.status === 503 && r.retryAfter === true);
 type Answer = { status: number; body: string; retryAfter?: boolean };

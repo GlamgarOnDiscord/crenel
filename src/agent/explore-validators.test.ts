@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { controlUrl, isTimeout, probeBreaker, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+import { controlUrl, isTimeout, probeBreaker, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -828,6 +828,193 @@ test("injection: markup reflected in an attribute is proven only when the quote 
     const comment = await at("/in-comment");
     assert.equal(comment.state, "proven", comment.reason);
     assert.match(comment.reason, /closes the HTML comment/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a claim that names its family sends that family's probes only, and proves no more than without it", async () => {
+  let n = 0;
+  const srv = createServer((req, res) => {
+    n++;
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("q") ?? "";
+    if (u.pathname === "/gone") { res.writeHead(404, { "content-type": "text/html" }); return res.end(`<p>no route ${req.url!.replace(/</g, "&lt;")}</p>`); }
+    res.writeHead(200, { "content-type": "text/html" });
+    // One page prints the value as markup, the other escapes it.
+    res.end(u.pathname === "/hello" ? `<p>hello ${v}</p>` : `<p>hello ${v.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</p>`);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-kind-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const all = await validateClaim(claim("explore.injection", { url: "/hello?q=1", param: "q" }), env);
+    const sweep = n; n = 0;
+    assert.equal(all.state, "proven", all.reason);
+    const xss = await validateClaim(claim("explore.injection", { url: "/hello?q=1", param: "q", kind: "xss" }), env);
+    assert.equal(xss.state, "proven", xss.reason);
+    assert.equal(xss.reason, all.reason, "the same proof, from the same oracle");
+    assert.ok(n <= INJECTION_KIND_COST.xss && n * 5 < sweep, `${n} requests with the family named, ${sweep} without`);
+    const wrong = await validateClaim(claim("explore.injection", { url: "/hello?q=1", param: "q", kind: "template" }), env);
+    assert.equal(wrong.state, "unproven");
+    assert.match(wrong.reason, /Only the template probes were sent/);
+    assert.match((await validateClaim(claim("explore.injection", { url: "/gone?q=1", param: "q", kind: "xss" }), env)).reason, /^every probe was answered HTTP 404 at \/gone/);
+    for (const kind of INJECTION_KINDS) assert.equal((await validateClaim(claim("explore.injection", { url: "/safe?q=1", param: "q", kind }), env)).state, "unproven", kind);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a page that issues a new form token at every response is compared without it", async () => {
+  const rows = ["1 espresso", "2 mocha", "3 latte"];
+  let n = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("q") ?? "";
+    const page = (list: string[]) => { res.writeHead(200, { "content-type": "text/html" }); res.end(`<form><input type="hidden" name="_tok" value="t${(++n * 7919).toString(36)}k${n}"><input name="q"></form><ul>${list.map((r) => `<li>${r}</li>`).join("")}</ul>`); };
+    const m = /^([^']*)' (OR|AND) '(\w)'='(\w)$/.exec(v);
+    // WHERE id = '<v>', and the same value looked up as a value.
+    if (u.pathname === "/search" && m) return page(rows.filter((r) => (m[2] === "OR" ? r.startsWith(`${m[1]} `) || m[3] === m[4] : r.startsWith(`${m[1]} `) && m[3] === m[4])));
+    if (u.pathname === "/search" || u.pathname === "/lookup") return page(/'/.test(v) && u.pathname === "/search" ? [] : rows.filter((r) => r.startsWith(`${v} `)));
+    // The value lands in an expression of the server's language: id == '<v>'.
+    if (u.pathname === "/where") { try { return page(rows.filter((r) => runInNewContext(`id == '${v}'`, { id: r.split(" ")[0] }) === true)); } catch { return page([]); } }
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-still-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/search?q=1", param: "q" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /^SQL injection in q/);
+    const s = await validateClaim(claim("explore.injection", { url: "/lookup?q=1", param: "q" }), env);
+    assert.equal(s.state, "unproven", s.reason);
+    // The mask is learned before whichever family compares answers, not by the SQL probes only.
+    const w = await validateClaim(claim("explore.injection", { url: "/where?q=1", param: "q", kind: "code" }), env);
+    assert.equal(w.state, "proven", w.reason);
+    assert.match(w.reason, /^Injection into a server-side expression in q/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a write behind a form's anti-forgery token is replayed with the token its page carries", async () => {
+  const TOK = "q7Lm2ZxP9sVbN4tR8wYk1AcE";
+  let refused = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    let raw = "";
+    req.on("data", (c) => (raw += c)).on("end", () => {
+      const body = new URLSearchParams(raw);
+      const send = (code: number, b: string) => { res.writeHead(code, { "content-type": "text/html" }); res.end(b); };
+      if (u.pathname !== "/guestbook") return send(404, "");
+      if (req.method === "GET") return send(200, `<form method="post"><input type="hidden" name="_tok" value="${TOK}"><input name="q"></form>`);
+      if (body.get("_tok") !== TOK) { refused++; return send(403, "forgery check failed"); }
+      send(200, `<p>${body.get("q") ?? ""}</p>`);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-form-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/guestbook", param: "q", where: "body", method: "POST" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /Reflected XSS in q/);
+    assert.equal(refused, 1, "the token is learned on the first refusal and sent with every probe after it");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a value handed to the language's evaluator is proven by a shell arithmetic it returns, a calculator is not", async () => {
+  // What a POSIX shell prints for "echo <text>$((a*b))", whatever shell the machine running the tests has.
+  const shell = (cmd: string) => cmd.replace(/^echo /, "").replace(/\$\(\((\d+)\*(\d+)\)\)/g, (_m, a: string, b: string) => String(Number(a) * Number(b))) + "\n";
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("expr") ?? "";
+    const send = (code: number, b: string) => { res.writeHead(code, { "content-type": "text/plain" }); res.end(b); };
+    // eval() with what a script of the runtime sees.
+    if (u.pathname === "/calc") { try { return send(200, `= ${String(runInNewContext(v, { require: (m: string) => (m === "child_process" ? { execSync: shell } : {}) }))}`); } catch { return send(500, "error"); } }
+    // The same without anything of the runtime: it computes, loads nothing.
+    if (u.pathname === "/calc-safe") { try { return send(200, `= ${String(runInNewContext(v, {}))}`); } catch { return send(500, "error"); } }
+    // And a page that only prints the value back.
+    if (u.pathname === "/calc-echo") return send(200, `= ${v}`);
+    send(404, "");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-code-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/calc?expr=1%2B1", param: "expr", value: "1+1" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /^Code injection in expr.*evaluated as JavaScript code/);
+    for (const safe of ["/calc-safe?expr=1%2B1", "/calc-echo?expr=1%2B1"]) {
+      const s = await validateClaim(claim("explore.injection", { url: safe, param: "expr", value: "1+1" }), env);
+      assert.doesNotMatch(s.reason, /^Code injection|^OS command/, `${safe}: ${s.reason}`);
+    }
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a search page that prints the value back is compared without that echo, unless the echo is cut for one answer", async () => {
+  const rows = ["1 espresso", "2 mocha", "3 latte"];
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("q") ?? "";
+    const page = (list: string[], shown: string) => { res.writeHead(200, { "content-type": "text/html" }); res.end(`<form><input name="q" value="${esc(shown)}"></form><ul>${list.map((r) => `<li>${r}</li>`).join("")}</ul>`); };
+    // WHERE id = '<v>': the condition is evaluated, and the box keeps what was typed.
+    if (u.pathname === "/search") {
+      const m = /^([^']*)' (OR|AND) '(\w)'='(\w)$/.exec(v);
+      if (!m) return page(/'/.test(v) ? [] : rows.filter((r) => r.startsWith(`${v} `)), v);
+      const cond = m[3] === m[4];
+      return page(rows.filter((r) => (m[2] === "OR" ? r.startsWith(`${m[1]} `) || cond : r.startsWith(`${m[1]} `) && cond)), v);
+    }
+    // The value is looked up as a value. One page keeps it whole, the other keeps its first twelve characters:
+    // the two TRUE forms fit, the FALSE one is cut.
+    if (u.pathname === "/lookup") return page(rows.filter((r) => r.startsWith(`${v} `)), v);
+    if (u.pathname === "/lookup-cut") return page(rows.filter((r) => r.startsWith(`${v} `)), v.slice(0, 12));
+    // And one that says how long the value is: the two TRUE forms are as long as each other, FALSE is longer.
+    if (u.pathname === "/lookup-count") return page([`${v.length} characters`], v);
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-echo-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/search?q=1", param: "q" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /^SQL injection in q/);
+    for (const safe of ["/lookup?q=1", "/lookup-cut?q=1", "/lookup-count?q=1"]) {
+      const s = await validateClaim(claim("explore.injection", { url: safe, param: "q" }), env);
+      assert.doesNotMatch(s.reason, /SQL injection|Injection into a query/, `${safe}: ${s.reason}`);
+    }
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a query language with case-sensitive operators is proven by its lowercase conditions, and not called SQL", async () => {
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("id") ?? "";
+    const send = (code: number, b: string) => { res.writeHead(code, { "content-type": "application/xml" }); res.end(b); };
+    const all = "<release>1.0</release><release>1.1</release><store><code>S-1</code></store>";
+    // //release[@id='<v>']: an XPath engine reads "or" and "and", and fails on "OR" and "AND".
+    if (u.pathname === "/release") {
+      const m = /^([^']*)'(.*)$/s.exec(v);
+      if (!m) return send(200, v === "1.0" ? "<release>1.0</release>" : "");
+      if (/\b(OR|AND)\b|--/.test(m[2]!)) return send(500, "Error processing request");
+      const c = /^ (or|and) '(\w+)'='(\w+)$/.exec(m[2]!);
+      if (!c) return send(500, "Error processing request");
+      const hit = m[1] === "1.0", cond = c[2] === c[3];
+      return send(200, (c[1] === "or" ? hit || cond : hit && cond) ? (c[1] === "or" && cond ? all : "<release>1.0</release>") : "");
+    }
+    // The value is looked up as a value; and a page that echoes it back.
+    if (u.pathname === "/lookup") return send(200, v === "1.0" ? "<release>1.0</release>" : "");
+    if (u.pathname === "/echo") return send(200, `<p>no release ${v.replace(/</g, "&lt;")}</p>`);
+    send(404, "");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-xp-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/release?id=1", param: "id" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /Injection into a query in id.*lowercase operators only/);
+    assert.doesNotMatch(v.reason, /^SQL injection/);
+    assert.equal((await validateClaim(claim("explore.injection", { url: "/lookup?id=1", param: "id" }), env)).state, "unproven");
+    assert.equal((await validateClaim(claim("explore.injection", { url: "/echo?id=1", param: "id" }), env)).state, "unproven");
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

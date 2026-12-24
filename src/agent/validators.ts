@@ -23,7 +23,7 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 // Key shapes that are routinely PUBLIC in a browser context: proven only when liveness shows them usable.
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
-import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, throttled as rateLimited, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, withoutEcho, volatileMarks, steady, type Volatile, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
@@ -46,6 +46,7 @@ import { takeoverOracle } from "./takeover.js";
 import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
+import { writeLikeBrowser } from "./formtoken.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
 
@@ -521,7 +522,8 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
   const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
-  const res = await safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) });
+  // A write goes as a browser would send it: with the anti-forgery token of its form when the server asks for one.
+  const res = await writeLikeBrowser({ run: env.scope, who: actor ?? "anon", url, method, headers, body: req.body, fetchIt: (m, u, h, b) => safeFetch(u, env.scope, { method: m, headers: h, body: b, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) }) });
   // Told once the request was answered, and as an account only if its bearer or a cookie valid for this origin went with it.
   env.onActor?.(actor && actor !== "anon" && (token || cookie) ? actor : "anon");
   return res;
@@ -940,11 +942,18 @@ export function probeBreaker(name: string): { run<T>(send: () => Promise<T>): Pr
   };
 }
 
+/** The families of probes an injection claim may ask for by name (detail.kind), and what each reserves of the request budget. */
+export const INJECTION_KINDS = ["sql", "nosql", "xss", "template", "command", "code"] as const;
+export type InjectionKind = (typeof INJECTION_KINDS)[number];
+export const INJECTION_KIND_COST: Record<InjectionKind, number> = { sql: 42, nosql: 21, xss: 4, template: 5, command: 11, code: 20 };
+/** What the time-based probes add to an injection claim that asks for them (detail.timing): three forms, six samples each. */
+export const INJECTION_TIMING_COST = 18;
+
 const exploreInjectionValidator: Validator = {
   class: "explore.injection",
   name: "injection (generic oracle: differential, reflection, computation)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; value?: unknown; as?: unknown; gql?: unknown; bodyTemplate?: unknown; body?: unknown; timing?: unknown };
+    const d = claim.detail as { kind?: unknown; url?: unknown; param?: unknown; where?: unknown; method?: unknown; value?: unknown; as?: unknown; gql?: unknown; bodyTemplate?: unknown; body?: unknown; timing?: unknown };
     const no = (reason: string, ev?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence: ev });
     const gql = typeof d.gql === "string" && d.gql.includes("__INJECT__") ? d.gql : null;
     const hasParam = typeof d.param === "string" && d.param.length > 0;
@@ -969,9 +978,11 @@ const exploreInjectionValidator: Validator = {
     const tplOnly = !gql && !hasParam && !!template;
     // Once a rate limiter has answered, the probes stop: more of them tell nothing and feed the limiter.
     let limited = 0;
+    const statuses = new Set<number>();
     const probe = async (req: ExploreRequest, url: string) => {
       if (limited) throw new Error("rate limited");
       const res = await send(req, actor, env, url);
+      statuses.add(res.status);
       const retryAfter = res.headers.has("retry-after");
       if (rateLimited({ status: res.status, retryAfter })) limited = res.status;
       return { status: res.status, body: res.body, retryAfter, contentType: res.headers.get("content-type") ?? "", csp: res.headers.get("content-security-policy") };
@@ -984,26 +995,54 @@ const exploreInjectionValidator: Validator = {
     };
     const ev = (what: string): Evidence => ({ request: `${tplOnly ? (typeof d.method === "string" ? d.method : "POST") : (base.method ?? "GET")} ${pathOnly(url0)} (${tplOnly ? template : `${pname}=…`})`, response: what });
     const leads: string[] = [];
+    // detail.kind names one family of probes: only its probes are sent, for a fraction of the requests. The oracles
+    // decide as they do without it; a wrong kind proves nothing, it never proves more.
+    const kind = typeof d.kind === "string" && (INJECTION_KINDS as readonly string[]).includes(d.kind) ? d.kind as InjectionKind : null;
+    const want = (...k: InjectionKind[]) => !kind || k.includes(kind);
+
+    // A page that changes by itself (a form token issued at every response, a clock) never answers twice the same:
+    // before any family that compares answers, the baseline is asked twice, and what differs between the two without
+    // a cause is masked in every answer compared.
+    let marks: Volatile[] = [];
+    let base0: Awaited<ReturnType<typeof fetchWith>> | null = null;
+    const still = <A extends { body: string }>(a: A): A => (marks.length ? { ...a, body: steady(a.body, marks) } : a);
+    if (want("sql", "nosql", "code")) { try { base0 = await fetchWith(baseVal); marks = volatileMarks(base0.body, (await fetchWith(baseVal)).body) ?? []; } catch { base0 = null; /* each family reports its own failure */ } }
 
     // Multi-field JSON (e.g. a login {user, pass:"__INJECT__"}): the model gives a
     // full body with the quoted marker "__INJECT__" at the injectable field; the
     // validator substitutes an operator object there. Keeps the other fields intact.
-    if (template) {
+    if (template && want("nosql")) {
       try {
         const sub = (v: unknown) => template.replace('"__INJECT__"', JSON.stringify(v));
         const jtSend = (v: unknown) => probe({ url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: sub(v), as: actor }, url0);
-        const r = nosqlOracle({ baseline: await jtSend(baseVal), truthy: await jtSend({ $ne: imp0 }), falsy: await jtSend({ $in: [] }) });
+        const r = nosqlOracle({ baseline: still(await jtSend(baseVal)), truthy: still(await jtSend({ $ne: imp0 })), falsy: still(await jtSend({ $in: [] })) });
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (JSON body template, {$ne} vs {$in: []}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead") leads.push(`nosql template: ${r.reason}`);
       } catch (e) { leads.push(`nosql template probe failed: ${(e as Error).message}`); }
     }
 
+    // Code evaluation: the whole value is handed to the language's own evaluator (eval of a "formula", a deserialised
+    // expression). The value is an expression of that language that runs the same shell arithmetic as the command
+    // probes and returns its output: nonce+"49" in the answer means the evaluator reached the operating system. An
+    // arithmetic or sandboxed evaluator computes 7*7 but loads no module and starts no process, so it never proves.
+    const codeEval = async (): Promise<ClaimVerdict | null> => {
+      for (const [lang, form] of [["Python", `__import__('os').popen('echo T$((7*7))').read()`], ["JavaScript", `require('child_process').execSync('echo T$((7*7))').toString()`], ["JavaScript", `process.mainModule.require('child_process').execSync('echo T$((7*7))').toString()`], ["PHP", `system('echo T$((7*7))')`], ["Ruby", `%x(echo T$((7*7)))`]] as const) {
+        try {
+          const t = nonce(pname + form);
+          const res = await fetchWith(form.replace("T", t));
+          const r = templateOracle({ token: t, product: "49", body: res.body });
+          if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Code injection in ${pname} at ${pathOnly(url0)}: the value is evaluated as ${lang} code, which ran a shell command (${r.reason})`, evidence: ev(r.reason), ceiling: "critical" };
+        } catch (e) { leads.push(`code probe failed: ${(e as Error).message}`); }
+      }
+      return null;
+    };
+
     // 1. SQL injection — boolean/error differential (strongest, hardest to fake).
     // Try standard breakout contexts (string with different closers, and numeric):
     // generic SQLi technique, not a signature for any target. First clean proof wins.
-    try {
-      const baseline = await fetchWith(baseVal);
-      const contexts: Array<{ t: string; f: string }> = [
+    if (want("sql")) try {
+      const baseline = still(base0 ?? await fetchWith(baseVal));
+      const contexts: Array<{ t: string; f: string; cs?: boolean }> = [
         { t: `${baseVal}' OR '1'='1`, f: `${baseVal}' AND '1'='2` },           // string, single quote
         { t: `${baseVal}' OR 1=1-- `, f: `${baseVal}' AND 1=2-- ` },           // string, commented tail
         { t: `${baseVal}') OR ('1'='1`, f: `${baseVal}') AND ('1'='2` },       // one paren
@@ -1018,22 +1057,46 @@ const exploreInjectionValidator: Validator = {
         { t: `${baseVal}%' AND '1'='1`, f: `${baseVal}%' AND '1'='2` },
         { t: `${baseVal}%') AND 1=1-- `, f: `${baseVal}%') AND 1=2-- ` },
         { t: `${baseVal}%')) AND 1=1-- `, f: `${baseVal}%')) AND 1=2-- ` },
+        // The same conditions with lowercase operators, last: SQL reads both cases and was decided above, so a
+        // differential that only shows here comes from a query language whose operators are case-sensitive (XPath).
+        { t: `${baseVal}' or '1'='1`, f: `${baseVal}' and '1'='2`, cs: true },
+        { t: `${baseVal}" or "1"="1`, f: `${baseVal}" and "1"="2`, cs: true },
       ];
       let decided = false;
       for (const c of contexts) {
-        const truthy = await fetchWith(c.t);
-        const falsy = await fetchWith(c.f);
-        let r = sqliOracle({ baseline, truthy, falsy });
+        const truthy = still(await fetchWith(c.t));
+        const falsy = still(await fetchWith(c.f));
+        // A page that prints the value back (a search box that keeps what was typed) differs by that echo alone. It is
+        // read as if it had printed the baseline's value, but only when every answer compared printed its own value
+        // the same number of times: an echo that is cut or filtered for one of them leaves the answers as they came.
+        const eT = withoutEcho(truthy.body, c.t, baseVal), eF = withoutEcho(falsy.body, c.f, baseVal);
+        const echoed = eT.n > 0 && eT.n === eF.n;
+        const T = echoed ? { ...truthy, body: eT.body } : truthy, F = echoed ? { ...falsy, body: eF.body } : falsy;
+        let r = sqliOracle({ baseline, truthy: T, falsy: F });
         // TRUE and FALSE differ but TRUE is not the baseline: ask the same TRUE written differently.
         if (r.verdict === "lead") {
           const t2 = c.t.replace("1=1", "2=2").replace("'1'='1", "'2'='2").replace('"1"="1', '"2"="2');
-          if (t2 !== c.t) r = sqliOracle({ baseline, truthy, falsy, truthy2: await fetchWith(t2) });
+          if (t2 !== c.t) {
+            const second = still(await fetchWith(t2)), e2 = withoutEcho(second.body, t2, baseVal);
+            if (!echoed) r = sqliOracle({ baseline, truthy, falsy, truthy2: second });
+            else if (e2.n === eT.n) r = sqliOracle({ baseline, truthy: T, falsy: F, truthy2: { ...second, body: e2.body } });
+          }
         }
         // A boolean proof must be stable: TRUE asked again, after FALSE, answers as it first did. A limiter or a
         // state change that sets in between two probes reads as a differential.
         // A bypass answers with a fresh session each time: there, TRUE asked again must still be accepted.
-        const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? await fetchWith(c.t) : null;
+        const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? still(await fetchWith(c.t)) : null;
         if (again && (r.kind === "sqli-boolean" ? !sameAnswer(truthy, again) : again.status !== truthy.status)) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
+        // Read without its echo, a page that reacts to the length of what was typed (a counter, a cut) also answers
+        // the two TRUE forms alike and FALSE differently. TRUE padded to FALSE's length must still answer as TRUE.
+        if (echoed && r.verdict === "proven" && r.kind === "sqli-boolean" && c.f.length > c.t.length) {
+          const pad = c.t.replace(/ (OR|AND|or|and) /, (m) => m + " ".repeat(c.f.length - c.t.length));
+          const padded = pad.length === c.f.length ? still(await fetchWith(pad)) : null, eP = padded ? withoutEcho(padded.body, pad, baseVal) : null;
+          if (!padded || !eP || eP.n !== eT.n || !sameAnswer(T, { ...padded, body: eP.body })) { if (!decided) { leads.push("TRUE and FALSE differ once the echoed value is set aside, but TRUE written at FALSE's length answers differently: the page reacts to the length of the value"); decided = true; } continue; }
+        }
+        // An error text of a database is no proof of this other language: its boolean answer or a bypass is.
+        if (c.cs && r.verdict === "proven" && r.kind === "sqli-error") continue;
+        if (c.cs && r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a query in ${pname} at ${pathOnly(url0)}: ${r.reason.replace("(1=1, 2=2)", "('1'='1', '2'='2')").replace("(1=2)", "('1'='2')")}. The conditions are evaluated with lowercase operators only (or, and): a query language whose operators are case-sensitive, such as XPath, or SQL behind a filter on uppercase keywords`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SQL injection in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !decided) { leads.push(r.reason); decided = true; }
       }
@@ -1041,14 +1104,16 @@ const exploreInjectionValidator: Validator = {
 
     // 1b. The same differential where the value lands in a server-side expression instead of SQL (a MongoDB $where, a
     // filter evaluated as JavaScript): that language's closers and operators, TRUE written twice (inject.ts).
-    try {
+    if (want("nosql", "code")) try {
       for (const q of ["'", '"', ""]) {
         const cond = (op: string, l: string, r: string) => `${baseVal}${q} ${op} ${q}${l}${q}==${q}${r}`;
-        const truthy = await fetchWith(cond("||", "1", "1"));
-        const falsy = await fetchWith(cond("&&", "1", "2"));
+        const truthy = still(await fetchWith(cond("||", "1", "1")));
+        const falsy = still(await fetchWith(cond("&&", "1", "2")));
         if (truthy.status === falsy.status && truthy.body === falsy.body) continue;
-        const r = expressionOracle({ truthy, truthy2: await fetchWith(cond("||", "2", "2")), falsy });
-        if (r.verdict === "proven" && !sameAnswer(truthy, await fetchWith(cond("||", "1", "1")))) { leads.push("expression: TRUE asked again answers differently: the route is not stable enough for a differential"); continue; }
+        const r = expressionOracle({ truthy, truthy2: still(await fetchWith(cond("||", "2", "2"))), falsy });
+        if (r.verdict === "proven" && !sameAnswer(truthy, still(await fetchWith(cond("||", "1", "1"))))) { leads.push("expression: TRUE asked again answers differently: the route is not stable enough for a differential"); continue; }
+        // A value evaluated as an expression may be evaluated by the whole language: that is the graver finding.
+        if (r.verdict === "proven") { const code = await codeEval(); if (code) return code; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: ${r.reason}: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !leads.some((l) => l.startsWith("expression: "))) leads.push(`expression: ${r.reason}`);
       }
@@ -1056,7 +1121,7 @@ const exploreInjectionValidator: Validator = {
 
     // 2. Reflected XSS — unescaped markup.
     let reflected: ClaimVerdict | null = null;
-    try {
+    if (want("xss")) try {
       const t = nonce(pname);
       let res = await fetchWith(`<svg/onload=1>${t}`);
       let r = xssOracle({ token: t, body: res.body, status: res.status });
@@ -1081,7 +1146,7 @@ const exploreInjectionValidator: Validator = {
     } catch (e) { leads.push(`xss probe failed: ${(e as Error).message}`); }
 
     // 3. Template / expression injection — a computation the server performed.
-    for (const form of ["${N}", "{{N}}", "#{N}", "<%= N %>"]) {
+    if (want("template")) for (const form of ["${N}", "{{N}}", "#{N}", "<%= N %>"]) {
       try {
         const t = nonce(pname + form);
         const res = await fetchWith(`${t}${form.replace("N", "7*7")}`);
@@ -1094,7 +1159,7 @@ const exploreInjectionValidator: Validator = {
     // 4. OS command injection — the shell computed an arithmetic tied to the nonce.
     // Generic shell break-outs (not a signature); $((7*7)) is evaluated to 49 only
     // if the value reaches a shell. The template oracle proves nonce+"49" adjacency.
-    for (const form of [`; echo T$((7*7))`, `| echo T$((7*7))`, `$(echo T$((7*7)))`, `\`echo T$((7*7))\``, `&& echo T$((7*7))`]) {
+    if (want("command")) for (const form of [`; echo T$((7*7))`, `| echo T$((7*7))`, `$(echo T$((7*7)))`, `\`echo T$((7*7))\``, `&& echo T$((7*7))`]) {
       try {
         const t = nonce(pname + form);
         const res = await fetchWith(`${baseVal}${form.replace("T", t)}`);
@@ -1104,6 +1169,9 @@ const exploreInjectionValidator: Validator = {
       } catch (e) { leads.push(`command probe failed: ${(e as Error).message}`); }
     }
 
+    // 4b. Code evaluation (above).
+    if (want("command", "code")) { const code = await codeEval(); if (code) return code; }
+
     if (reflected) return reflected;
 
     // 5. NoSQL injection — operator injection ($ne always-true vs an always-false
@@ -1111,12 +1179,13 @@ const exploreInjectionValidator: Validator = {
     // or form body (param[$ne]=…, falsy param[$eq]=<fresh nonce>), or an operator
     // object in a JSON body (falsy {$in: []}, which matches nothing). Generic
     // document-store technique; the boolean differential or a new parse error decides.
-    if (gql === null && hasParam && !inPath) {
+    if (want("nosql") && gql === null && hasParam && !inPath) {
       const imp = `crenel-${nonce(pname)}`;
       if (where !== "json") {
         const opSend = (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); return probe({ ...req, as: actor }, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); };
         try {
-          const r = nosqlOracle({ baseline: await fetchWith(baseVal), truthy: await opSend("$ne"), falsy: await opSend("$eq") });
+          // Asked again here: the probes sent since the first baseline may have changed what the route answers.
+          const r = nosqlOracle({ baseline: still(await fetchWith(baseVal)), truthy: still(await opSend("$ne")), falsy: still(await opSend("$eq")) });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (${where} operators ${pname}[$ne] vs ${pname}[$eq]=<fresh nonce>): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
           if (r.verdict === "lead") leads.push(`nosql ${where}: ${r.reason}`);
         } catch (e) { leads.push(`nosql ${where} probe failed: ${(e as Error).message}`); }
@@ -1126,7 +1195,7 @@ const exploreInjectionValidator: Validator = {
         if (typeof d.body === "string") { try { const p = JSON.parse(d.body); if (p && typeof p === "object" && !Array.isArray(p)) obj = p as Record<string, unknown>; } catch { /* fresh */ } }
         const jSend = (v: unknown) => probe({ url: d.url as string, method: base.method, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...obj, [d.param as string]: v }), as: actor }, url0);
         try {
-          const r = nosqlOracle({ baseline: await jSend(baseVal), truthy: await jSend({ $ne: imp }), falsy: await jSend({ $in: [] }) });
+          const r = nosqlOracle({ baseline: still(await jSend(baseVal)), truthy: still(await jSend({ $ne: imp })), falsy: still(await jSend({ $in: [] })) });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (JSON operators {$ne} vs {$in: []}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
           if (r.verdict === "lead") leads.push(`nosql json: ${r.reason}`);
         } catch (e) { leads.push(`nosql json probe failed: ${(e as Error).message}`); }
@@ -1135,7 +1204,7 @@ const exploreInjectionValidator: Validator = {
     // 6. Time-based blind SQLi (opt-in: detail.timing true). A matched fast/slow pair
     // at the same point; the oracle needs clean separation, so a slow endpoint cannot
     // fool it. Only when the model asks, since it adds seconds of latency per context.
-    if (d.timing === true && (hasParam || inPath)) {
+    if (want("sql") && d.timing === true && (hasParam || inPath)) {
       const sleepMs = 1500, samples = 3;
       // Fast uses sleep(0), slow uses sleep(1.5s); same shape, so latency cancels.
       const forms: Array<{ fast: string; slow: string }> = [
@@ -1157,7 +1226,10 @@ const exploreInjectionValidator: Validator = {
     }
     if (breaker.halted()) return no(`not tested to the end: ${breaker.halted()}`, ev(leads.slice(0, 2).join(" | ")));
     if (limited) return no(`a rate limiter answered (HTTP ${limited}) while the probes were sent: nothing can be concluded from them. Replay this claim later, once the limit has passed`);
-    return no(leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)", ev(leads.slice(0, 2).join(" | ")));
+    const only = kind ? ` Only the ${kind} probes were sent (detail.kind): submit it without kind to send every family.` : "";
+    // A route that is not there answers every probe alike, and its error page often prints the URL back.
+    if (statuses.size === 1 && statuses.has(404)) return no(`every probe was answered HTTP 404 at ${pathOnly(url0)}, the baseline value included: nothing can be read from it. If the route may be wrong, read the page that links to it and submit the claim with the URL and method its form really uses`);
+    return no((leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)") + only, ev(leads.slice(0, 2).join(" | ")));
   },
 };
 

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, markupContext, cspForbidsInline } from "./inject.js";
+import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, markupContext, cspForbidsInline, withoutEcho, volatileMarks, steady } from "./inject.js";
 
 test("nonce is unique and url-safe", () => {
   const a = nonce("x"), b = nonce("x");
@@ -244,3 +244,35 @@ test("csp: several policies all apply, one that forbids inline script is enough"
   assert.equal(cspForbidsInline("script-src 'self' 'unsafe-inline', img-src *"), false);
 });
 
+
+test("withoutEcho: the value a page prints back is replaced in each form a page writes it, and counted", () => {
+  const sent = "1' or '1'='1";
+  assert.deepEqual(withoutEcho(`<input value="${sent}">`, sent, "1"), { body: '<input value="1">', n: 1 });
+  assert.deepEqual(withoutEcho("<input value=\"1&#039; or &#039;1&#039;=&#039;1\"> q=1'%20or%20'1'%3D'1", sent, "1"), { body: '<input value="1"> q=1', n: 2 });
+  assert.equal(withoutEcho("<p>nothing of it</p>", sent, "1").n, 0);
+  assert.deepEqual(withoutEcho("q=1%27+or+%271%27%3D%271", sent, "1"), { body: "q=1", n: 1 }, "as a form encodes it");
+  assert.deepEqual(withoutEcho('<input value="a&#39;b or &#39;1&#39;=&#39;1">', "a'b or '1'='1", "a'b"), { body: '<input value="a&#39;b">', n: 1 }, "the replacement is written as the page wrote the value");
+  assert.equal(withoutEcho("a 1 b 1", "1", "x").n, 0, "a short value is left alone: it stands in pages for other reasons");
+});
+
+test("volatileMarks: what a page changes by itself is found by asking twice, and masked wherever it stands", () => {
+  const page = (tok: string, rows: string) => `<form><input type="hidden" name="_tok" value="${tok}"><input name="q"></form><ul>${rows}</ul>`;
+  const marks = volatileMarks(page("aaa111", "<li>x</li>"), page("bbb222", "<li>x</li>"))!;
+  assert.equal(marks.length, 1);
+  assert.equal(steady(page("ccc333", "<li>x</li>"), marks), steady(page("ddd444", "<li>x</li>"), marks), "two answers that differ by the token alone compare equal");
+  assert.notEqual(steady(page("ccc333", "<li>x</li>"), marks), steady(page("ddd444", ""), marks), "what the request changed still differs");
+  assert.deepEqual(volatileMarks("same", "same"), []);
+  assert.equal(volatileMarks("<ul><li>a</li><li>b</li></ul>", "<ul><li>b</li></ul>"), null, "another shape is not a page that changes by itself");
+  assert.equal(volatileMarks("x1 rest", "x2 rest"), null, "no text before the place to name it");
+  // The same markup stands before a value that changes by itself and before one the request decides: only the
+  // occurrence that changed is masked, so the answer to the request is still read.
+  const rows = (stamp: string, answer: string) => `<table><tr></tr><tr><td class="cell">${stamp}</td></tr><tr><td class="cell">${answer}</td></tr></table>`;
+  const m2 = volatileMarks(rows("t1001", "found"), rows("t1002", "found"))!;
+  assert.deepEqual(m2.map((m) => [m.at, m.of]), [[[0], 2]]);
+  assert.equal(steady(rows("t1003", "found"), m2), steady(rows("t1004", "found"), m2));
+  assert.notEqual(steady(rows("t1003", "found"), m2), steady(rows("t1004", "nothing"), m2), "the second cell is not masked");
+  // Two values that change side by side: the second mark does not reach into the first value.
+  const two = (x: string, y: string) => `<input name="first" value="${x}"><i id="n" v="${y}">`;
+  const m3 = volatileMarks(two("aaaa1111", "bbbb2222"), two("cccc3333", "dddd4444"))!;
+  assert.equal(steady(two("eeee5555", "ffff6666"), m3), steady(two("gggg7777", "hhhh8888"), m3));
+});
