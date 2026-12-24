@@ -58,9 +58,10 @@ export function volatileMarks(a: string, b: string): Volatile[] | null {
   let off = 0, lastEnd = 0;
   for (let i = 0; i < ta.length; i++) {
     if (ta[i] !== tb[i]) {
-      // A delimiter run that differs is a change of shape, and a mark needs enough text to name one place. The mark
-      // stops short of the value that changed just before it, which no other answer repeats.
-      if (i % 2 === 1) return null;
+      // A delimiter run that differs is a change of shape, and so is a name: a tag (the text after "<") or an
+      // attribute or key (the text before "="). Only a value or a text changes by itself. A mark needs enough text
+      // to name one place, and stops short of the value that changed just before it, which no other answer repeats.
+      if (i % 2 === 1 || (ta[i - 1] ?? "").endsWith("<") || (ta[i + 1] ?? "").startsWith("=")) return null;
       const mark = a.slice(Math.max(0, off - 24, lastEnd), off);
       if (mark.length < 8) return null;
       if (!ends.has(mark)) ends.set(mark, new Set());

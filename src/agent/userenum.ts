@@ -12,6 +12,8 @@
 // echoes the input back is never mistaken for a leak. Mechanism only, no target
 // string. Pure, so it is tested without a network.
 
+import { volatileMarks, steady } from "./inject.js";
+
 const sha = (s: string) => s; // bodies are compared after normalization, below
 export interface Observed { status: number; body: string; /** The answer carries Retry-After. */ retryAfter?: boolean }
 
@@ -46,9 +48,15 @@ export function userEnumOracle(input: {
   if ([existing, absent1, absent2].some((r) => r.status === 429 || (r.status === 503 && r.retryAfter === true))) {
     return { verdict: "lead", reason: "a probe was answered by a rate limiter (HTTP 429, or 503 with Retry-After), not by the endpoint: nothing can be concluded, replay it later" };
   }
-  const nE = normalize(existing.body, input.existingName);
-  const nA1 = normalize(absent1.body, input.absentName1);
-  const nA2 = normalize(absent2.body, input.absentName2);
+  let nE = normalize(existing.body, input.existingName);
+  let nA1 = normalize(absent1.body, input.absentName1);
+  let nA2 = normalize(absent2.body, input.absentName2);
+  // A page that changes by itself (a form token issued at every response): what differs between the two absent
+  // answers, in the same shape, is masked in all three. Answers of another shape stay noisy.
+  if (absent1.status === absent2.status && nA1 !== nA2) {
+    const marks = volatileMarks(nA1, nA2);
+    if (marks?.length) { nE = steady(nE, marks); nA1 = steady(nA1, marks); nA2 = steady(nA2, marks); }
+  }
   // The two non-existing probes must answer identically, or the endpoint is just noisy.
   if (absent1.status !== absent2.status || nA1 !== nA2) {
     return { verdict: "lead", reason: `the two non-existing usernames get different answers (HTTP ${absent1.status} vs ${absent2.status}): the endpoint is noisy, not a clean enumeration` };
