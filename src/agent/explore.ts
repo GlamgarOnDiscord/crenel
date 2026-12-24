@@ -109,7 +109,7 @@ const requestOrLine = z.preprocess((v) => {
   return m ? { method: m[1]!.toUpperCase(), url: m[2]! } : { url: v.trim() };
 }, requestShape);
 const severity = z.enum(["info", "low", "medium", "high", "critical"]);
-const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "no-rate-limit": "explore.no-rate-limit", "weak-credential": "explore.weak-credential", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag", "error-disclosure": "explore.error-disclosure", "throttle-bypass": "explore.throttle-bypass" } as const;
+const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "no-rate-limit": "explore.no-rate-limit", "weak-credential": "explore.weak-credential", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag", "error-disclosure": "explore.error-disclosure", "throttle-bypass": "explore.throttle-bypass", csrf: "explore.csrf" } as const;
 const TOOL_ARGS = {
   "http.request": requestShape,
   "code.search": z.object({ pattern: z.string().min(1).max(200), glob: z.string().max(100).optional(), ignoreCase: z.boolean().optional() }),
@@ -416,6 +416,7 @@ export class Explorer {
         `   bfla: {url, privileged: le compte à qui la fonction est destinée (doit être marqué accounts.<x>.privileged dans la config), normal:"a", method?, body?}. Autorisation au niveau fonction: le validateur appelle la fonction avec le compte privilégié et le compte normal, prouve si le normal l'atteint comme le privilégié alors que l'anonyme et une variante absurde sont refusés.`,
         `   error-disclosure: {url: la lecture GET qui échoue, control?: une lecture bien formée sur la MÊME route qui répond sans trace, as?} OU, quand c'est un formulaire ou un appel avec corps qui échoue, {url, method:"POST", body: le corps (chaîne) qui fait échouer, controlBody: un corps bien formé pour la même requête, contentType?, as?}. Trace d'exécution servie dans une réponse (fichiers, numéros de ligne, pile d'appels: une vraie pile, pas un simple message d'erreur): le validateur relit les deux et prouve si url porte une pile que control ne porte pas. Donne control dès que la réponse fautive n'est pas un statut 4xx/5xx (lecture seule).`,
         `   throttle-bypass: {request:{method?,url,as?,headers?,body?}}. Limite de débit contournable: quand un endpoint répond 429 (ou finit par le faire quand on le répète), soumets la requête telle quelle, de préférence une qui ne change rien quand on la répète. Le validateur la répète jusqu'au refus puis teste lui-même les en-têtes d'adresse client (X-Forwarded-For, X-Real-IP, …, que tu ne peux pas envoyer): prouvé si la requête refusée repasse avec une autre adresse dans l'en-tête, reste refusée avec un en-tête quelconque, et est de nouveau refusée sans.`,
+        `   csrf: {url, method?:"POST"|"GET", body: les champs du formulaire en objet, avec "__UNIQUE__" à la place de la valeur écrite, bodyType?:"form"|"text", readUrl: la page où le compte relit ce qui a été écrit, as?:"a"|"b"}. Requête falsifiée depuis un autre site (CSRF): une écriture faite avec la session PAR COOKIE d'un compte, que le serveur accepte sans jeton anti-CSRF ni contrôle de l'origine. Le validateur l'envoie comme la page d'un autre site (Origin étrangère, aucun en-tête à toi, seuls les cookies qu'un navigateur y joint selon SameSite, toute valeur de jeton remplacée), d'abord sans cookie (témoin) puis avec, et prouve si seule la seconde laisse sa valeur dans readUrl. Ne mets pas de jeton dans body. Sans objet quand la session est un jeton Bearer, quand l'écriture passe déjà sans session, ou pour PUT/PATCH/DELETE et un corps JSON. Mode actif requis.`,
         `   cors: {url}. Mauvaise config CORS: le validateur envoie deux origines attaquantes distinctes et prouve si Access-Control-Allow-Origin les reflète toutes deux avec Allow-Credentials: true (lecture seule).`,
         `   reuse: {url, body, controlBody, successMarkers:["texte présent seulement si l'artefact est appliqué"], method?, contentType?, as?}. Logique métier (coupon/crédit/invite à usage unique): le validateur applique DEUX fois le même artefact (body) et une fois un invalide (controlBody); prouvé si les deux applications réussissent et que l'invalide est rejeté. Mutant, mode actif requis.`,
         `   redirect: {url, param, as?} (ou __INJECT__ dans url; as = le compte qui atteint la route quand elle est derrière un login). Open redirect: le validateur injecte DEUX hôtes sentinelles distincts sous .invalid dans le paramètre et prouve si la cible de la redirection (Location 3xx, ou meta-refresh) reprend les deux: un paramètre ignoré, ou une route qui redirige toujours au même endroit, n'est jamais prouvé (lecture seule, redirection lue sans la suivre). Redirection APRÈS connexion (le formulaire de login porte un champ next/url/returnTo): {url: la route de login du compte, param, as, method:"POST"}: le validateur rejoue lui-même le login du compte "as" avec le paramètre en champ supplémentaire (tu n'as jamais le mot de passe), mode actif requis.`,
@@ -926,7 +927,7 @@ const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unkno
   // The time-based probes are sent with the SQL family, when the claim asks for them.
   return (kind ? INJECTION_KIND_COST[kind] : CLAIM_COST.injection!) + (detail.timing === true && (!kind || kind === "sql") ? INJECTION_TIMING_COST : 0);
 };
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {
@@ -946,6 +947,8 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
     case "bfla": method = m(d.method) ?? "GET"; break;
     case "throttle-bypass": method = m((d.request as { method?: unknown } | undefined)?.method) ?? "GET"; break;
     case "error-disclosure": method = m(d.method) ?? "GET"; break;
+    // A forged write is gated as a write even when the route takes it as a GET.
+    case "csrf": method = "POST"; break;
     case "stored-xss": method = m(d.storeMethod) ?? "POST"; break;
     case "injection": case "ssrf": case "lfi":
       // A request the model wrote itself (ssrf, lfi): its own method, POST when it has a body.
@@ -1004,6 +1007,11 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
     }
     const urls = [d.createUrl, d.objectUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
     return urls.length === 2 ? urls : null;
+  }
+  // The forged write (first: it is the one gated as a write) and the account's read of what it left.
+  if (cls === "csrf") {
+    const pair = [typeof d.url === "string" ? d.url.split("__UNIQUE__").join("x") : undefined, d.readUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
+    return pair.length === 2 ? pair : null;
   }
   if (cls === "priv-escalation") {
     const urls = [d.updateUrl, d.gateUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
