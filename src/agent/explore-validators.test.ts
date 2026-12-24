@@ -363,6 +363,8 @@ test("explore.ssrf proves SSRF out-of-band and denies a param the server does no
     assert.equal((await validateClaim(xml("/import-safe"), active)).state, "unproven");
     assert.match((await validateClaim(xml("/import"), env)).reason, /allowActiveTesting/);
     assert.match((await validateClaim({ id: "s", class: "explore.ssrf", source: "llm", detail: { request: { method: "POST", url: "/import", body: "<r/>" } } }, active)).reason, /__CALLBACK_URL__/);
+    // Another declared host is not where a request the model wrote may go.
+    assert.match((await validateClaim({ id: "s", class: "explore.ssrf", source: "llm", detail: { request: { method: "POST", url: "http://127.0.0.1:9/import", body: "__CALLBACK_URL__" } } }, active)).reason, /only to the declared stagingUrl's origin/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -430,6 +432,8 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
       });
       return;
     }
+    // A redirect that follows the parameter to a page which happens to print the file: the request itself reads nothing.
+    if (u.pathname === "/jump") { res.writeHead(302, { location: u.searchParams.get("to") === "/etc/passwd" ? "/always" : "/safe" }); res.end(); return; }
     if (u.pathname === "/list") { res.writeHead(200, { "content-type": "text/html" }); res.end(`<ul>${stored.map((x) => `<li>${x}</li>`).join("")}</ul>`); return; }
     res.writeHead(200); res.end("static"); // /safe ignores file
   });
@@ -463,6 +467,9 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
     // The file's content now sits in the list: a second claim cannot tell its own read from the old one.
     assert.match((await validateClaim(xml("/xml-store", { readUrl: "/list" }), active)).reason, /already served/);
     assert.match((await validateClaim({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "POST", url: "/xml", body: "<r/>" } } }, active)).reason, /__FILE__/);
+    const jump = await validateClaim({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "GET", url: "/jump?to=__FILE__" } } }, env);
+    assert.equal(jump.state, "unproven", "the page a redirect leads to is not the request's answer");
+    assert.match(jump.reason, /redirects are not followed/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

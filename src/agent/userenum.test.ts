@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { userEnumOracle } from "./userenum.js";
+import { userEnumOracle, wholeValues } from "./userenum.js";
 
 const o = (status: number, body: string) => ({ status, body });
 
@@ -43,4 +43,19 @@ test("user-enum: a read that returns the account it is asked for is a lookup, no
   assert.equal(userEnumOracle(search).verdict, "enum");
   // A read that says only whether the name is taken returns no account: still an enumeration.
   assert.equal(userEnumOracle({ ...search, read: true, existing: { status: 200, body: '{"available":false}' }, absent1: { status: 200, body: '{"available":true}' }, absent2: { status: 200, body: '{"available":true}' } }).verdict, "enum");
+  // A sentence that contains the name is not the account's record: an availability check stays an enumeration.
+  assert.equal(userEnumOracle({ ...search, read: true, existing: { status: 200, body: '{"message":"alice is already taken"}' }, absent1: { status: 200, body: '{"message":"available"}' }, absent2: { status: 200, body: '{"message":"available"}' } }).verdict, "enum");
+  // A search page that echoes the query in its field: the echo counts for every name, the result row only for the real one.
+  const page = (q: string, rows: string) => ({ status: 200, body: `<input name="q" value="${q}"><table>${rows}</table>` });
+  assert.equal(userEnumOracle({ ...search, read: true, existing: page("alice", "<tr><td>alice</td><td>7</td></tr>"), absent1: page("zz1", ""), absent2: page("zz2", "") }).verdict, "lead");
+  // The same page with no row for anybody and another sentence for a known name: the echo alone is not a record.
+  assert.equal(userEnumOracle({ ...search, read: true, existing: page("alice", "<tr><td>This account is private</td></tr>"), absent1: page("zz1", ""), absent2: page("zz2", "") }).verdict, "enum");
+});
+
+test("wholeValues counts a name that stands alone, not one inside a sentence or a longer word", () => {
+  assert.equal(wholeValues('{"login":"alice","note":"alice is here","mail":"alice@example.test"}', "alice"), 1);
+  assert.equal(wholeValues("<td> alice </td><td>malice</td><a title='alice'>x</a>", "alice"), 2);
+  assert.equal(wholeValues("anything", ""), 0);
+  assert.equal(wholeValues('"a.b"', "a.b"), 1, "the name is text, not a pattern");
+  assert.equal(wholeValues('"axb"', "a.b"), 0);
 });

@@ -28,6 +28,13 @@ function normalize(body: string, injected: string): string {
     .trim();
 }
 
+/** How many times `name` stands alone as a value in a body: between quotes, or as the whole text between two tags. */
+export function wholeValues(body: string, name: string): number {
+  if (!name) return 0;
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return (body.match(new RegExp(`(?:["'>]|&quot;)\\s*${n}\\s*(?=["'<]|&quot;)`, "g")) ?? []).length;
+}
+
 export function userEnumOracle(input: {
   existingName: string; absentName1: string; absentName2: string;
   existing: Observed; absent1: Observed; absent2: Observed;
@@ -50,9 +57,15 @@ export function userEnumOracle(input: {
   }
   // A read that answers with the account it was asked for (a search, a profile, a directory) is a lookup: its purpose
   // is to say who exists. Whether it should be readable is a question of access, which other classes judge; it is not
-  // the side channel of a login or a reset that this class is about.
-  if (input.read && existing.body.includes(input.existingName) && !absent1.body.includes(input.absentName1) && !absent2.body.includes(input.absentName2)) {
-    return { verdict: "lead", reason: "this read returns the account it is asked for: a lookup or a search, not an enumeration side channel (whether it should be readable is a question of access)" };
+  // the side channel of a login or a reset that this class is about. The account is "returned" when the name stands
+  // as a whole value (a JSON string, a text node, an attribute) more often than a name that does not exist does in
+  // its own answer: an echoed query counts for both, and a sentence that merely contains the name ("alice is
+  // taken") is not a record.
+  if (input.read) {
+    const e = wholeValues(existing.body, input.existingName);
+    if (e > wholeValues(absent1.body, input.absentName1) && e > wholeValues(absent2.body, input.absentName2)) {
+      return { verdict: "lead", reason: "this read returns the account it is asked for: a lookup or a search, not an enumeration side channel (whether it should be readable is a question of access)" };
+    }
   }
   const signal = statusDiff
     ? `existing -> HTTP ${existing.status}, non-existing -> HTTP ${absent1.status}`

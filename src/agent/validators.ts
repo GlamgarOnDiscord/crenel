@@ -1166,6 +1166,8 @@ const exploreSsrfValidator: Validator = {
     if (!tpl && !gql && typeof d.param !== "string") return no("need detail.param (REST) or detail.gql with __INJECT__ or __CALLBACK_URL__ (GraphQL)");
     const url0 = resolveExploreUrl(target, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
+    // A request the model wrote whole goes to the declared staging origin only, as for a file read.
+    if (tpl && (!env.stagingUrl || new URL(url0).origin !== new URL(env.stagingUrl).origin)) return no("detail.request goes only to the declared stagingUrl's origin");
     const opts = (env.options.explore as { ssrfCallbackHost?: string; ssrfCallbackPort?: number; ssrfCollectorUrl?: string } | undefined) ?? {};
     // The callback host is operator config only: never let a claim point the target
     // at an arbitrary third-party host (that would turn Crenel into an SSRF relay).
@@ -1371,8 +1373,9 @@ const exploreLfiValidator: Validator = {
       const send = async (file: string) => {
         const u = resolveExploreUrl(tpl.url.replace(/__FILE__/g, file), env.stagingUrl);
         if (!u || new URL(u).origin !== origin) throw new Error("the request goes only to the declared stagingUrl's origin");
-        const r = await sendAs({ url: u, method: tpl.method, headers: tpl.headers, body: tpl.body?.replace(/__FILE__/g, file), as: actor }, actor, env, u);
-        return readUrl ? sendAs({ url: readUrl, method: "GET", as: actor }, actor, env, readUrl) : r;
+        // Redirects are not followed: the page a redirect leads to is not this request's answer (readUrl names it).
+        const r = await sendAs({ url: u, method: tpl.method, headers: tpl.headers, body: tpl.body?.replace(/__FILE__/g, file), as: actor }, actor, env, u, undefined, false);
+        return readUrl ? sendAs({ url: readUrl, method: "GET", as: actor }, actor, env, readUrl, undefined, false) : r;
       };
       const all = traversalPayloads();
       const files = [{ file: "/etc/passwd", marker: all[0]!.marker }, { file: "C:/Windows/win.ini", marker: all[all.length - 1]!.marker }];
@@ -1387,7 +1390,7 @@ const exploreLfiValidator: Validator = {
           const left = readUrl ? `; what was read stays in the record ${pathOnly(readUrl)} shows: delete it` : "";
           return { claimId: claim.id, state: "proven", validator: this.name, reason: `Arbitrary file read through ${tpl.method} ${shown}: the request returns the content of ${f.file} when it names it${readUrl ? ` (served at ${pathOnly(readUrl)})` : ""}, and not when it names a file that cannot exist${left}`, evidence: { request: `${tpl.method} ${shown} with __FILE__ = ${f.file}${tpl.body === undefined ? "" : `\n${tpl.body.slice(0, 400)}`}`, response: `HTTP ${res.status}\n${res.body.slice(Math.max(0, at.index - 40), at.index + 160)}`, sha256: sha(res.body), control: `the same request naming a file that cannot exist -> HTTP ${ctl.status}, no file content` }, ceiling: "high" };
         }
-        return no("the request did not return a system file's content");
+        return no(`the request did not return a system file's content${!readUrl && ctl.status >= 300 && ctl.status < 400 ? ` (it answers HTTP ${ctl.status} and redirects are not followed: name the page that shows the result in detail.readUrl)` : ""}`);
       } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     }
     // A file named by a path segment: detail.url carries __INJECT__ where the name goes.
