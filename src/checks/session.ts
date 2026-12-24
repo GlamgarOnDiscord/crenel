@@ -137,8 +137,8 @@ export function cookiesAfter(sent: string, setCookies: string[], url: string, no
   for (const sc of setCookies) {
     const c = cookieFor(sc, at, at, now);
     if (!c || c.dropped) continue;
-    if (c.off) { if (!c.gone && c.value && !jar.has(c.name)) jar.set(c.name, c.value); continue; }
-    if (c.gone || !c.value) jar.delete(c.name); else jar.set(c.name, c.value);
+    if (c.off) { if (!c.gone && !jar.has(c.name)) jar.set(c.name, c.value); continue; }
+    if (c.gone) jar.delete(c.name); else jar.set(c.name, c.value);
   }
   return jar.size ? [...jar].map(([k, v]) => `${k}=${v}`).join("; ") : undefined;
 }

@@ -246,6 +246,8 @@ test("cookiesAfter: what was sent, replaced, deleted and added by the answer, as
   // Max-Age wins over a stale Expires, and any Expires in the past deletes, not only the epoch.
   assert.equal(cookiesAfter("sess=s1", ["sess=s2; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT"], at, now), "sess=s2");
   assert.equal(cookiesAfter("sess=s1", ["sess=x; Expires=Mon, 01 Jan 2024 00:00:00 GMT"], at, now), undefined);
+  // An empty value is a value: only an expiry deletes a cookie.
+  assert.equal(cookiesAfter("sess=s1; flag=on", ["flag=; Path=/"], at, now), "sess=s1; flag=");
   // A namesake set for another path or another host is another cookie: the one the form carried stays.
   assert.equal(cookiesAfter("sess=s1", ["sess=admin-area; Path=/admin", "sess=; Path=/admin; Max-Age=0"], at, now), "sess=s1");
   assert.equal(cookiesAfter("sess=s1", ["sess=elsewhere; Domain=other.test"], at, now), "sess=s1");
