@@ -168,6 +168,18 @@ target never reuses it; whatever the login gives is carried: a bearer, a
 session cookie, or both. A cookie-only session has no token to read an
 identity from, and a write behind a CSRF token is not handled.
 
+**Forms with an anti-forgery token.** A write the server refuses (HTTP 403, 419 or
+422) is sent once more with what a browser would have sent: the hidden fields of
+the route's own page that hold a long opaque value, the token its `meta` tag gives
+scripts (as `X-CSRF-Token`), and the cookies that page set
+(`src/agent/formtoken.ts`). The page is read with the same session, then the page
+the request names as its referer, on the same origin only. A field the request
+already sets is never replaced. Once known, a route's tokens go with every write to
+it; a token good for one write is read before each write; a route whose refusals
+outlive fresh tokens refuses for its own reasons and is left alone. This applies to
+the model's own requests and to every validator, controls included: it carries no
+proof, it only lets the request reach the application.
+
 Several personal emails plus an anonymous denial are not, by themselves, a PII
 proof: a gated member directory can be legitimate. `data-exposure.pii: true`
 therefore emits a lead. A proven PII finding requires an explicit `owner-only`

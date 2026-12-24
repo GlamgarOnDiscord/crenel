@@ -831,6 +831,33 @@ test("injection: markup reflected in an attribute is proven only when the quote 
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a write behind a form's anti-forgery token is replayed with the token its page carries", async () => {
+  const TOK = "q7Lm2ZxP9sVbN4tR8wYk1AcE";
+  let refused = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    let raw = "";
+    req.on("data", (c) => (raw += c)).on("end", () => {
+      const body = new URLSearchParams(raw);
+      const send = (code: number, b: string) => { res.writeHead(code, { "content-type": "text/html" }); res.end(b); };
+      if (u.pathname !== "/guestbook") return send(404, "");
+      if (req.method === "GET") return send(200, `<form method="post"><input type="hidden" name="_tok" value="${TOK}"><input name="q"></form>`);
+      if (body.get("_tok") !== TOK) { refused++; return send(403, "forgery check failed"); }
+      send(200, `<p>${body.get("q") ?? ""}</p>`);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-form-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/guestbook", param: "q", where: "body", method: "POST" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /Reflected XSS in q/);
+    assert.equal(refused, 1, "the token is learned on the first refusal and sent with every probe after it");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("injection: a value handed to the language's evaluator is proven by a shell arithmetic it returns, a calculator is not", async () => {
   const { execSync } = await import("node:child_process");
   const srv = createServer((req, res) => {

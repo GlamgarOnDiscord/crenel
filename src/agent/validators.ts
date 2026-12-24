@@ -46,6 +46,7 @@ import { takeoverOracle } from "./takeover.js";
 import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
+import { writeLikeBrowser } from "./formtoken.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
 
@@ -521,7 +522,8 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
   const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
-  const res = await safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) });
+  // A write goes as a browser would send it: with the anti-forgery token of its form when the server asks for one.
+  const res = await writeLikeBrowser({ run: env.scope, who: actor ?? "anon", url, method, headers, body: req.body, fetchIt: (m, u, h, b) => safeFetch(u, env.scope, { method: m, headers: h, body: b, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) }) });
   // Told once the request was answered, and as an account only if its bearer or a cookie valid for this origin went with it.
   env.onActor?.(actor && actor !== "anon" && (token || cookie) ? actor : "anon");
   return res;

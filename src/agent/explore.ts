@@ -20,6 +20,7 @@
 // toolbox with free arguments and writes under the gate, larger budget).
 
 import { FOOTHOLD_CLASSES } from "./validators.js";
+import { writeLikeBrowser } from "./formtoken.js";
 import { apiOperations, describeOperations, untested, type ApiOperation } from "./apidoc.js";
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
@@ -547,7 +548,7 @@ export class Explorer {
     let res: SafeResponse;
     try {
       const cookie = as === "anon" ? undefined : sessionCookie(((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[as], Date.now(), url, this.d.config.scope.stagingUrl);
-      res = await safeFetch(url, this.scope, { method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, maxBytes: 256 * 1024 });
+      res = await writeLikeBrowser({ run: this.scope, who: as, url, method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, fetchIt: (m, u, h, b) => safeFetch(u, this.scope, { method: m, headers: h, body: b, maxBytes: 256 * 1024 }) });
     } catch (err) {
       this.log.push({ method, url, as, refused: (err as Error).message });
       const down = await this.targetDown(`${method} ${pathOf(url)}`);
