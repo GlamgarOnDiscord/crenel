@@ -32,7 +32,7 @@ export function fieldValue(body: string, field: string): string | undefined {
 /** The scalar itself (typed: true stays a boolean), for restoring it. Pure. */
 export function fieldRaw(body: string, field: string): string | number | boolean | null | undefined {
   let root: unknown;
-  try { root = JSON.parse(body); } catch { return undefined; }
+  try { root = JSON.parse(body); } catch { return formField(body, field); }
   // A dotted name ("user.admin") is a path from the root; an answer that wraps or unwraps differently is searched for its last part.
   if (field.includes(".")) {
     let at: unknown = root;
@@ -58,6 +58,34 @@ export function fieldRaw(body: string, field: string): string | number | boolean
     return undefined;
   };
   return walk(root);
+}
+
+const unescapeHtml = (t: string) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (_, d: string | undefined, h: string | undefined, n: string | undefined) => d ? String.fromCodePoint(Number(d)) : h ? String.fromCodePoint(parseInt(h, 16)) : ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[n!.toLowerCase()]!);
+
+/** A server-rendered page shows an object to its owner as a form: the value of the control named `field` (an input's
+ * value, a textarea's text, a select's chosen option). Undefined when no control has that name, or when two hold
+ * different values (which one is the object's cannot be told). Pure. */
+export function formField(html: string, field: string): string | undefined {
+  if (!html.includes("<")) return undefined;
+  const attr = (tag: string, name: string): string | undefined => { const m = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i").exec(tag); return m ? unescapeHtml(m[1] ?? m[2] ?? m[3] ?? "") : undefined; };
+  const found: string[] = [];
+  for (const m of html.matchAll(/<(input|textarea|select)\b[^>]*>/gi)) {
+    const tag = m[0], kind = m[1]!.toLowerCase();
+    if (attr(tag, "name") !== field) continue;
+    if (kind === "input") {
+      const type = (attr(tag, "type") ?? "text").toLowerCase();
+      if ((type === "checkbox" || type === "radio") && !/\schecked\b/i.test(tag)) continue;
+      if (type === "password" || type === "file" || type === "submit" || type === "button") continue;
+      found.push(attr(tag, "value") ?? "");
+    } else {
+      const end = html.toLowerCase().indexOf(`</${kind}`, m.index! + tag.length);
+      if (end < 0) continue;
+      const inner = html.slice(m.index! + tag.length, end);
+      if (kind === "textarea") found.push(unescapeHtml(inner.replace(/^\r?\n/, "")));
+      else { const o = /<option\b[^>]*\sselected\b[^>]*>([^<]*)/i.exec(inner); if (o) found.push(attr(o[0].slice(0, o[0].indexOf(">") + 1), "value") ?? unescapeHtml(o[1]!.trim())); }
+    }
+  }
+  return found.length && found.every((v) => v === found[0]) ? found[0] : undefined;
 }
 
 /** Canonical string form of a value the model supplied (so "true"/true/1 compare

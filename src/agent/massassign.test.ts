@@ -2,6 +2,22 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { massAssignOracle, fieldValue, canonical, buildBody } from "./massassign.js";
 
+test("fieldValue reads a server-rendered form: the control named like the field", () => {
+  const page = `<html><form method="post"><input type="hidden" name="id" value="7"><input name='email' type="text" value="a&amp;b@example.test">
+    <input type="password" name="password" value="x"><textarea name="bio">\nline &lt;1&gt;</textarea>
+    <select name="plan"><option value="free">Free</option><option value="pro" selected>Pro</option></select>
+    <input type="radio" name="tier" value="1"><input type="radio" name="tier" value="2" checked></form></html>`;
+  assert.equal(fieldValue(page, "email"), "a&b@example.test");
+  assert.equal(fieldValue(page, "id"), "7");
+  assert.equal(fieldValue(page, "bio"), "line <1>");
+  assert.equal(fieldValue(page, "plan"), "pro");
+  assert.equal(fieldValue(page, "tier"), "2");
+  assert.equal(fieldValue(page, "password"), undefined, "a password box is never the object's value");
+  assert.equal(fieldValue(page, "missing"), undefined);
+  assert.equal(fieldValue(`<input name="q" value="a"><input name="q" value="b">`, "q"), undefined, "two controls, two values: which is the object's cannot be told");
+  assert.equal(fieldValue("email: a@example.test", "email"), undefined, "plain text is not a form");
+});
+
 test("fieldValue reads scalars at any depth", () => {
   assert.equal(fieldValue('{"role":"user"}', "role"), "user");
   assert.equal(fieldValue('{"user":{"isAdmin":false}}', "isAdmin"), "false");

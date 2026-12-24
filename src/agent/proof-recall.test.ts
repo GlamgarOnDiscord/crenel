@@ -50,6 +50,20 @@ function fixture() {
         res.writeHead(302, { location: ok && u.pathname === "/form-session" ? "/home" : u.pathname, "set-cookie": `sid=${sid}; Path=/; HttpOnly` });
         return res.end();
       }
+      // An account page and its form, as a server-rendered site has them: the account is named by an id in the body,
+      // and every answer is a 200 page. /account-form takes any id, /safe-account-form only the sender's own, and
+      // /all-account-form sets every account's password whatever the id.
+      if (u.pathname === "/me-form") { res.writeHead(who ? 200 : 401, { "content-type": "text/html" }); return res.end(who ? `<form><input type="hidden" name="id" value="${who}"><input type="password" name="password"></form>` : "sign in"); }
+      const af = /^\/(account-form|safe-account-form|all-account-form)$/.exec(u.pathname);
+      if (af && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = Object.keys(ids).find((k) => String(ids[k]) === f.get("id"));
+        res.writeHead(200, { "content-type": "text/html" });
+        if (!who) return res.end("<p>sign in</p>");
+        if (af[1] === "all-account-form") { for (const k of ["ana", "ben"]) pw[k] = f.get("password") ?? ""; return res.end("<p>saved</p>"); }
+        if (!user || (af[1] === "safe-account-form" && ids[user] !== who)) return res.end("<p>no such account</p>");
+        pw[user] = f.get("password") ?? "";
+        return res.end("<p>saved</p>");
+      }
       if (u.pathname === "/session" && req.method === "POST") {
         logins++;
         const user = String(body.username ?? "");
@@ -289,6 +303,27 @@ test("form login that sets a cookie whatever the password: a session is told by 
     assert.match(to.reason, /restored/);
     assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), form)).state, "unproven");
     assert.match((await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), same)).reason, /accepts anything/);
+  });
+});
+
+test("account-takeover on a form: the victim named by the id it reads on its own page, every answer a 200 page", async () => {
+  await withFixture(async (env) => {
+    const form = formLoginAt(env, "/form-session");
+    const d = { method: "POST", bodyType: "form", body: { id: "__VICTIM_ID__", password: "__PASSWORD__" }, idFrom: { url: "/me-form", field: "id" }, attacker: "a", victim: "b" };
+    const v = await validateClaim(claim("explore.account-takeover", { ...d, url: "/account-form" }), form);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /left the victim's login refusing that value/);
+    assert.match(v.reason, /restored/);
+    assert.ok(!JSON.stringify(v).includes(PW_B), "no password in the verdict");
+    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-account-form" }), form)).state, "unproven");
+    // A write that sets the password whoever it names: the control catches it, and the password is put back.
+    const all = await validateClaim(claim("explore.account-takeover", { ...d, url: "/all-account-form" }), form);
+    assert.equal(all.state, "unproven");
+    assert.match(all.reason, /does not go to the account it names/);
+    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/account-form" }), form)).state, "proven", "the declared password logs in again");
+    assert.match((await validateClaim(claim("explore.account-takeover", { ...d, idFrom: undefined, url: "/account-form" }), form)).reason, /idFrom/);
+    assert.match((await validateClaim(claim("explore.account-takeover", { ...d, idFrom: { url: "/me-form", field: "nope" }, url: "/account-form" }), form)).reason, /its id is not known/);
+    assert.match((await validateClaim(claim("explore.account-takeover", { ...d, body: { password: "__PASSWORD__" }, url: "/account-form" }), form)).reason, /need the victim named/);
   });
 });
 

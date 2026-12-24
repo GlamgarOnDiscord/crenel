@@ -1530,11 +1530,17 @@ const exploreTakeoverValidator: Validator = {
   class: "explore.account-takeover",
   name: "account takeover (another account's password set, proven by the victim's login)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; method?: unknown; body?: unknown; attacker?: unknown; victim?: unknown };
+    const d = claim.detail as { url?: unknown; method?: unknown; body?: unknown; bodyType?: unknown; idFrom?: unknown; attacker?: unknown; victim?: unknown };
     const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
-    if (typeof d.url !== "string" || !d.url.includes(":victim")) return no('need detail.url with ":victim" where the victim\'s login name goes');
     const bodyTpl = typeof d.body === "string" ? d.body : d.body && typeof d.body === "object" ? JSON.stringify(d.body) : "";
+    // The victim is named where the application reads it: in the path or the query (":victim"), or in the body, by its
+    // login name ("__VICTIM__") or by its id ("__VICTIM_ID__", read by the victim itself from its own page: idFrom).
+    const byId = bodyTpl.includes("__VICTIM_ID__") || (typeof d.url === "string" && d.url.includes(":victimId"));
+    if (typeof d.url !== "string" || !(d.url.includes(":victim") || bodyTpl.includes("__VICTIM__") || byId)) return no('need the victim named: ":victim" in detail.url, or "__VICTIM__" (its login name) or "__VICTIM_ID__" (its id, with detail.idFrom) in detail.body');
     if (!bodyTpl.includes("__PASSWORD__")) return no('need detail.body with "__PASSWORD__" where the new password goes');
+    const idFrom = d.idFrom && typeof d.idFrom === "object" ? (d.idFrom as { url?: unknown; field?: unknown }) : undefined;
+    if (byId && !(typeof idFrom?.url === "string" && typeof idFrom.field === "string")) return no("need detail.idFrom {url, field}: the page or the answer where the victim reads its own id, and the name of the field");
+    const form = d.bodyType === "form";
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
     if (!["PUT", "PATCH", "POST"].includes(method)) return no("the write must be PUT, PATCH or POST");
     const attacker = parseActor(d.attacker) ?? "a", victim = parseActor(d.victim) ?? "b";
@@ -1545,11 +1551,27 @@ const exploreTakeoverValidator: Validator = {
     const name = spec ? (spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username) : undefined;
     if (!spec || !old || !name) return no(`account ${victim.toUpperCase()} needs a declared login flow (username and passwordEnv): its own login is the proof, and its password is restored from it`);
     if (attacker !== "anon" && !actorCred(env.options, attacker)) return no(`no session for account ${attacker.toUpperCase()}`);
-    const at = (who: string) => resolveExploreUrl((d.url as string).replace(/:victim/g, encodeURIComponent(who)), env.stagingUrl);
-    const url = at(name), ctl = at(`crenel-nonexistent-${randomBytes(6).toString("hex")}`);
+    // The victim's id is the one the victim reads on its own page: nothing the model says about it is taken.
+    let id = "";
+    if (byId) {
+      const src = resolveExploreUrl(idFrom!.url as string, env.stagingUrl);
+      if (!src || !env.stagingUrl || new URL(src).origin !== new URL(env.stagingUrl).origin) return no("detail.idFrom.url must be on the declared stagingUrl's origin");
+      const page = await sendAs({ url: src, method: "GET" }, victim, env, src);
+      const v = ok2xx(page.status) ? fieldRaw(page.body, idFrom!.field as string) : undefined;
+      if (v === undefined || v === null || String(v) === "") return no(`account ${victim.toUpperCase()} does not read "${String(idFrom!.field).slice(0, 60)}" at ${pathOnly(src)} (HTTP ${page.status}): its id is not known`);
+      id = String(v);
+    }
+    const who = { name, id }, nobody = { name: `crenel-nonexistent-${randomBytes(6).toString("hex")}`, id: /^\d+$/.test(id) ? String(900000000 + randomBytes(3).readUIntBE(0, 3)) : `crenel-nonexistent-${randomBytes(6).toString("hex")}` };
+    type Target = typeof who;
+    const at = (t: Target) => resolveExploreUrl((d.url as string).replace(/:victimId/g, encodeURIComponent(t.id)).replace(/:victim/g, encodeURIComponent(t.name)), env.stagingUrl);
+    const url = at(who), ctl = at(nobody);
     if (!url || !ctl || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the write goes only to the declared stagingUrl's origin");
     const fresh = `Cr-${randomBytes(12).toString("base64url")}`;
-    const body = (pw: string) => bodyTpl.replace(/__PASSWORD__/g, () => JSON.stringify(pw).slice(1, -1));
+    const fill = (t: string, pw: string, to: Target, esc: (x: string) => string) => t.replace(/__PASSWORD__/g, () => esc(pw)).replace(/__VICTIM_ID__/g, () => esc(to.id)).replace(/__VICTIM__/g, () => esc(to.name));
+    const body = (pw: string, to: Target = who) => form && d.body && typeof d.body === "object" && !Array.isArray(d.body)
+      ? new URLSearchParams(Object.entries(d.body as Record<string, unknown>).map(([k, v]) => [k, fill(String(v ?? ""), pw, to, (x) => x)] as [string, string])).toString()
+      : fill(bodyTpl, pw, to, form ? encodeURIComponent : (x) => JSON.stringify(x).slice(1, -1));
+    const contentType = form ? "application/x-www-form-urlencoded" : "application/json";
     // A login that answers below 500 without a session REFUSED the password. A 5xx, a network or a scope
     // failure says nothing about the password: it is an error of the proof, never a refusal.
     // A login that sets a cookie whatever the password: a session is then the answer the victim's own password gets
@@ -1565,35 +1587,40 @@ const exploreTakeoverValidator: Validator = {
       try { return await login({ stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, spec, { ...process.env, [spec.passwordEnv]: pw }); }
       catch (e) { const m = /answered (\d+) with no token/.exec((e as Error).message); if (m && Number(m[1]) < 500) return null; throw e; }
     };
-    const write = (to: string, pw: string, as: Actor) => sendAs({ url: to, method, headers: { "content-type": "application/json" }, body: body(pw), as }, as, env, to);
+    const write = (to: string, pw: string, as: Actor, target: Target = who) => sendAs({ url: to, method, headers: { "content-type": contentType }, body: body(pw, target), as }, as, env, to);
     const oldWorkedBefore = !!(await tryLogin(old)), newWorkedBefore = !!(await tryLogin(fresh));
     if (!oldWorkedBefore || newWorkedBefore) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: 0, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
-    const control = await write(ctl, fresh, attacker);
-    if (ok2xx(control.status)) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
+    const control = await write(ctl, fresh, attacker, nobody);
     // From here the password may have changed: whatever fails, the restore below runs and is reported.
-    let res: SafeResponse | undefined, session: Awaited<ReturnType<typeof tryLogin>> = null, oldWorksAfter = true, failure = "";
+    let res: SafeResponse | undefined, session: Awaited<ReturnType<typeof tryLogin>> = null, oldWorksAfter = true, failure = "", newWorksAfterControl: boolean | undefined;
     try {
-      res = await write(url, fresh, attacker);
-      session = await tryLogin(fresh);
-      oldWorksAfter = !!(await tryLogin(old));
+      // A site that answers 200 to every form (the error is in the page) says nothing by its status: the control is
+      // then the victim's login itself, which must still refuse the probe value after the write that names nobody.
+      if (ok2xx(control.status)) { session = await tryLogin(fresh); newWorksAfterControl = !!session; }
+      if (!ok2xx(control.status) || newWorksAfterControl === false) {
+        res = await write(url, fresh, attacker);
+        session = await tryLogin(fresh);
+        oldWorksAfter = !!(await tryLogin(old));
+      }
     } catch (e) { failure = (e as Error).message; }
+    if (newWorksAfterControl) return no(`${takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason}; ${await (async () => { try { await write(url, old, attacker); return (await tryLogin(old)) ? `${victim.toUpperCase()}'s declared password logs in again; a write that sets a password whoever it names may have changed other accounts: check them by hand` : `${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`; } catch { return `${victim.toUpperCase()}'s declared password may not log in any more: check it by hand`; } })()}`);
     // Put the password back: as the victim (its new session), else by the same write the attacker used.
     let restored = false;
     try {
-      if (session) await safeFetch(url, env.scope, { method, headers: { "content-type": "application/json", ...(session.token ? { authorization: `Bearer ${session.token}` } : {}), ...(session.cookie ? { cookie: session.cookie } : {}) }, body: body(old) });
+      if (session) await safeFetch(url, env.scope, { method, headers: { "content-type": contentType, ...(session.token ? { authorization: `Bearer ${session.token}` } : {}), ...(session.cookie ? { cookie: session.cookie } : {}) }, body: body(old) });
       if (!(await tryLogin(old))) { await write(url, old, attacker); restored = !!(await tryLogin(old)); } else restored = true;
     } catch { restored = false; }
     // The victim's held session may have been revoked by the change: the next probe logs in again.
     forgetSession(spec);
     const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`;
     if (failure || !res) return no(`the proof could not finish (${failure || "no answer to the write"})${restoreNote}`);
-    const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
-    const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
+    const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
+    const by = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
     // The write may have changed the password even when the takeover is not shown: the restore is always reported.
     const tail = session && restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : restoreNote;
     const evidence: Evidence = { request: `${reqLine(method, url, attacker, env)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
     if (r.verdict !== "proven") return no(r.reason + tail, evidence);
-    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${by} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
   },
 };
 
