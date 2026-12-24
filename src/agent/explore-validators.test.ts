@@ -1868,6 +1868,49 @@ test("secret: a Google/Firebase AIza key is a lead (public by design) unless liv
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("jwt-forge: a server that reads the claims and checks no signature is proven, by a wrong signature and by a changed claim", async () => {
+  const { createHmac } = await import("node:crypto");
+  const strong = "k".repeat(48);
+  const sign = (payload: object, secret = strong) => { const input = `${Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}`; return `${input}.${createHmac("sha256", secret).update(input).digest("base64url")}`; };
+  const claims = (h: string | undefined): Record<string, unknown> | null => { try { const p = (h ?? "").replace(/^Bearer /, "").split("."); return p.length === 3 ? JSON.parse(Buffer.from(p[1]!, "base64url").toString("utf8")) as Record<string, unknown> : null; } catch { return null; } };
+  const verified = (h: string | undefined): Record<string, unknown> | null => { const t = (h ?? "").replace(/^Bearer /, ""), p = t.split("."); if (p.length !== 3) return null; return createHmac("sha256", strong).update(`${p[0]}.${p[1]}`).digest("base64url") === p[2] ? claims(h) : null; };
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    const json = (s: number, b: unknown) => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+    // /loose/*: the claims are read, the signature never. /strict/*: the signature is checked first.
+    const m = /^\/(loose|strict|any)\/(me|admin)$/.exec(u.pathname);
+    if (!m) return json(404, {});
+    if (m[1] === "any") return req.headers.authorization ? json(200, { ok: true }) : json(401, {});
+    const c = m[1] === "loose" ? claims(req.headers.authorization) : verified(req.headers.authorization);
+    if (!c || typeof c.sub !== "string") return json(401, { error: "token required" });
+    if (m[2] === "admin" && c.admin !== true) return json(403, { error: "admins only" });
+    return json(200, { sub: c.sub, admin: c.admin === true });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-jwtu-"));
+  try {
+    const token = sign({ sub: "ana", admin: false });
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { token } } } } };
+    const me = await validateClaim(claim("explore.jwt-forge", { url: "/loose/me", as: "a" }), env);
+    assert.equal(me.state, "proven", me.reason);
+    assert.match(me.reason, /signature not verified.*also with a changed payload/);
+    assert.ok(!JSON.stringify(me).includes(token.split(".")[2]!), "no token in the verdict");
+    // Where the account's own token is refused, the changed claim under the old signature opens the gate.
+    const admin = await validateClaim(claim("explore.jwt-forge", { url: "/loose/admin", as: "a", override: { admin: true } }), env);
+    assert.equal(admin.state, "proven", admin.reason);
+    assert.match(admin.reason, /account's own token is refused \(HTTP 403\)/);
+    // The same gate without a claim to change: nothing to try, and nothing proven.
+    assert.equal((await validateClaim(claim("explore.jwt-forge", { url: "/loose/admin", as: "a" }), env)).state, "unproven");
+    // A server that checks the signature, and one that takes any bearer: never proven.
+    assert.equal((await validateClaim(claim("explore.jwt-forge", { url: "/strict/me", as: "a" }), env)).state, "unproven");
+    assert.equal((await validateClaim(claim("explore.jwt-forge", { url: "/strict/admin", as: "a", override: { admin: true } }), env)).state, "unproven");
+    const any = await validateClaim(claim("explore.jwt-forge", { url: "/any/me", as: "a" }), env);
+    assert.equal(any.state, "unproven");
+    assert.match(any.reason, /takes any bearer/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("jwt-forge: a correctly-implemented HS256 server (strong secret) yields no forgery", async () => {
   const crypto = await import("node:crypto");
   const secret = crypto.randomBytes(32).toString("hex");

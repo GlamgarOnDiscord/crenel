@@ -10,6 +10,10 @@
 // GARBAGE signature is REJECTED (so the endpoint does verify signatures, just
 // broken) and the two responses differ. The validator re-encodes the model's own
 // token; it never invents claims beyond an optional override.
+//
+// A server that accepts the garbage signature too verifies nothing: that case has
+// its own oracle (jwtUnverifiedOracle), whose controls are the request without a
+// token and a bearer that is not a token.
 
 import { createHmac, createPublicKey } from "node:crypto";
 
@@ -115,12 +119,47 @@ export function jwtForgeOracle(input: { forged: Observed; control: Observed; val
   return { verdict: "proven", reason: `the forged token is accepted (HTTP ${forged.status}) while a corrupted-signature token is rejected (HTTP ${control.status})` };
 }
 
-/** Corrupt a token's signature (flip the last char) for the negative control. */
+/** Corrupt a token's signature for the negative control. The FIRST character changes, so the decoded bytes always
+ *  differ: the last character of a base64url signature ends in padding bits a lenient decoder ignores, and a
+ *  change there can leave the signature the server checks untouched. */
 export function corruptSig(token: string): string {
   const i = token.lastIndexOf(".");
   if (i < 0 || i === token.length - 1) return token + "x";
-  const last = token[token.length - 1]!;
-  return token.slice(0, -1) + (last === "a" ? "b" : "a");
+  return token.slice(0, i + 1) + (token[i + 1] === "A" ? "B" : "A") + token.slice(i + 2);
+}
+
+/** The same token with claims added or changed and its signature left as it was: it no longer matches the payload. */
+export function withClaims(jwt: string, claims: Record<string, unknown>): string | null {
+  const parts = jwt.split("."), payload = payloadOf(jwt);
+  if (parts.length !== 3 || !parts[2] || !payload) return null;
+  return `${parts[0]}.${b64url(JSON.stringify({ ...payload, ...claims }))}.${parts[2]}`;
+}
+
+/**
+ * A signature that is not verified at all: the server reads the claims and never checks what signs them. Two
+ * shapes, under the same two controls (no token is refused, and a bearer that is not a token is refused, so the
+ * endpoint is gated and does not take any bearer):
+ *  - the account's own token is accepted, and so are that token with a signature that does not match (`wrongSig`)
+ *    and that token with a changed payload under the old signature (`changed`);
+ *  - the account's own token is refused there, and the token with a changed claim under the old signature opens it.
+ * Pure: it decides from the five answers alone.
+ */
+export function jwtUnverifiedOracle(input: { anon: Observed; opaque: Observed; valid: Observed; wrongSig: Observed; changed: Observed }): { verdict: "proven" | "lead" | "denied"; reason: string } {
+  const { anon, opaque, valid, wrongSig, changed } = input;
+  const gate = DENY.has(valid.status);
+  if (!gate && !ok2xx(valid.status)) return { verdict: "denied", reason: `the account's own token is answered HTTP ${valid.status}: nothing to compare` };
+  if (gate ? !ok2xx(changed.status) : !ok2xx(wrongSig.status)) return { verdict: "denied", reason: "a token whose signature does not match is refused" };
+  if (ok2xx(anon.status)) return { verdict: "lead", reason: "the endpoint also answers without any token: not auth-gated, review by hand" };
+  if (!DENY.has(anon.status)) return { verdict: "lead", reason: `a token whose signature does not match is accepted, but the control without a token is inconclusive (HTTP ${anon.status})` };
+  if (ok2xx(opaque.status)) return { verdict: "lead", reason: "a bearer that is not a token is accepted too: the endpoint takes any bearer, review by hand" };
+  if (!DENY.has(opaque.status)) return { verdict: "lead", reason: `a token whose signature does not match is accepted, but the control with a bearer that is not a token is inconclusive (HTTP ${opaque.status})` };
+  const controls = `no token (HTTP ${anon.status}) and a bearer that is not a token (HTTP ${opaque.status}) are refused`;
+  if (gate) {
+    if (ok2xx(wrongSig.status)) return { verdict: "lead", reason: "the account's own token is refused but the same claims under a wrong signature are accepted: inconclusive, review by hand" };
+    return { verdict: "proven", reason: `a token with a changed claim, under a signature that no longer matches, is accepted (HTTP ${changed.status}) where the account's own token is refused (HTTP ${valid.status}); ${controls}: the signature is not verified, the claim alone decides` };
+  }
+  if (!ok2xx(changed.status)) return { verdict: "lead", reason: `a token whose signature does not match is accepted (HTTP ${wrongSig.status}) but refused once its payload changes (HTTP ${changed.status}): review by hand` };
+  return { verdict: "proven", reason: `a token whose signature does not match is accepted (HTTP ${wrongSig.status}), also with a changed payload (HTTP ${changed.status}), where ${controls}: the signature is not verified` };
 }
 
 export { headerOf, payloadOf };
