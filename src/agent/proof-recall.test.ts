@@ -71,6 +71,17 @@ function fixture() {
       // /form-session (below) gives the session a new one. /greeting and /about answer 200 to everyone, the first
       // with another page for a signed-in account.
       const visitor = /(?:^|; )sid=([^;]+)/.exec(req.headers.cookie ?? "")?.[1];
+      // /split-session: the visitor's cookie comes from the home page, on the answer that redirects to the form, and
+      // the form's own page gives only a form token. The login keeps the cookie it is sent, as /kept-session does.
+      if (u.pathname === "/" && req.method === "GET") { res.writeHead(302, { location: "/split-session", ...(visitor ? {} : { "set-cookie": `sid=v${Math.random().toString(36).slice(2)}; Path=/` }) }); return res.end(); }
+      if (u.pathname === "/split-session" && req.method === "GET") { res.writeHead(200, { "set-cookie": `form=f${Math.random().toString(36).slice(2)}; Path=/split-session` }); return res.end("<form>sign in</form>"); }
+      if (u.pathname === "/split-session" && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = f.get("username") ?? "", ok = pw[user] !== undefined && f.get("password") === pw[user];
+        const sid = visitor ?? `s${Math.random().toString(36).slice(2)}`;
+        if (ok) issued.set(sid, ids[user]!);
+        res.writeHead(302, { location: ok ? "/home" : u.pathname, ...(visitor ? {} : { "set-cookie": `sid=${sid}; Path=/` }) });
+        return res.end();
+      }
       if ((u.pathname === "/kept-session" || u.pathname === "/form-session") && req.method === "GET") { res.writeHead(200, visitor ? {} : { "set-cookie": `sid=v${Math.random().toString(36).slice(2)}; Path=/` }); return res.end("<form>sign in</form>"); }
       if (u.pathname === "/kept-session" && req.method === "POST") {
         const f = new URLSearchParams(raw), user = f.get("username") ?? "";
@@ -488,6 +499,11 @@ test("session-fixation: a visitor's cookie that the login turns into the account
     // The same on a page that answers 200 to everyone: its words tell the account from a visitor.
     const byWords = await validateClaim(claim("explore.session-fixation", { as: "a", url: "/greeting" }), kept);
     assert.equal(byWords.state, "proven", byWords.reason);
+    // The cookie comes from the home page, set by the answer that redirects; the login page adds one that never
+    // leaves its own path. The proof follows the first and leaves the second at home.
+    const split = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-form" }), formLoginAt(env, "/split-session"));
+    assert.equal(split.state, "proven", split.reason);
+    assert.match(split.reason, /already had \(sid\)/);
     // A login that gives the session a new identifier: a negative result.
     const safe = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-form" }), renewed);
     assert.equal(safe.state, "unproven", safe.reason);
@@ -497,8 +513,10 @@ test("session-fixation: a visitor's cookie that the login turns into the account
     const blind = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/about" }), kept);
     assert.match(blind.reason, /answered alike/);
     assert.equal(blind.refuted, undefined);
-    // The default login returns a token and no visitor is given a cookie: nothing to follow.
-    assert.match((await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-form" }), env)).reason, /gives a visitor a cookie before the login/);
+    // The default login returns a token: the visitor's cookie is not what the session rides on.
+    const token = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-form" }), env);
+    assert.match(token.reason, /session is a token its client holds/);
+    assert.equal(token.refuted, true);
     assert.match((await validateClaim(claim("explore.session-fixation", { as: "anon", url: "/me-form" }), kept)).reason, /need detail\.as/);
     assert.match((await validateClaim(claim("explore.session-fixation", { as: "b" }), kept)).reason, /need detail\.url/);
   });

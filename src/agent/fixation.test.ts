@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fixationOracle, readerOf, type Page } from "./fixation.js";
+import { fixationOracle, heldCookies, readerOf, type Page } from "./fixation.js";
 
 const page = (status: number, body = "", location?: string): Page => ({ status, body, location });
 
@@ -32,4 +32,26 @@ test("fixationOracle proves only a visitor's cookie that the login turned into t
   assert.equal(fixationOracle({ ...ok, before: "account" }).verdict, "lead");
   assert.equal(fixationOracle({ ...ok, victim: "visitor" }).verdict, "lead");
   assert.equal(fixationOracle({ ...ok, other: "account" }).verdict, "lead");
+});
+
+test("readerOf asks for the account's own name when its page shows it and a visitor's does not", () => {
+  const mine = `<nav>dashboard</nav><b>solveig5b</b>`, theirs = `<p>visitor</p>`;
+  const byWords = readerOf([page(200, mine), page(200, mine)], [page(200, theirs), page(200, theirs)], ["solveig5b"])!;
+  assert.equal(byWords(page(200, mine)), "account");
+  // A public page with the account page's words and no name on it was not served to the account.
+  assert.equal(byWords(page(200, `<nav>dashboard</nav>`)), "neither");
+  const byStatus = readerOf([page(200, mine), page(200, mine)], [page(302, "", "/login"), page(302, "", "/login")], ["solveig5b"])!;
+  assert.equal(byStatus(page(200, `<h1>welcome</h1>`)), "neither");
+  assert.equal(byStatus(page(200, mine)), "account");
+});
+
+test("heldCookies keeps what a browser brings to the login and to the page alike", () => {
+  const at = "https://app.test/auth/login", to = [at, "https://app.test/account"];
+  assert.deepEqual([...heldCookies(["sid=v1; Path=/", "form=f1; Path=/auth", "x=1; Domain=other.test"], at, to)], [["sid", "v1"]]);
+  // The directory of the page that set it, when the cookie names no path.
+  assert.deepEqual([...heldCookies(["sid=v1"], at, to)], []);
+  assert.deepEqual([...heldCookies(["sid=v1"], "https://app.test/", to)], [["sid", "v1"]]);
+  // A later answer replaces a value and deletes a cookie it expires.
+  const jar = heldCookies(["sid=v1; Path=/", "csrf=c1; Path=/"], at, to);
+  assert.deepEqual([...heldCookies(["sid=v2; Path=/", "csrf=; Max-Age=0; Path=/"], at, to, jar)], [["sid", "v2"]]);
 });

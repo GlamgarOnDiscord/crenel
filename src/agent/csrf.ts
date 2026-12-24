@@ -20,6 +20,28 @@ export const SIMPLE_TYPES = ["application/x-www-form-urlencoded", "multipart/for
 const LOOPBACK = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
 
 /**
+ * One Set-Cookie line, set by `src`, as a browser holding it treats a request to `dst`: `gone` when the line
+ * deletes the cookie, `dropped` when the browser never stores it (a Domain the setting host is not under), `off`
+ * when it is stored but stays home for this request (another host, another path, Secure over plain http). Pure.
+ */
+export function cookieFor(sc: string, src: URL, dst: URL): { name: string; value: string; gone: boolean; dropped: boolean; off?: string; secure: boolean; sameSite?: string } | null {
+  const [pair = "", ...attrs] = sc.split(";");
+  const eq = pair.indexOf("=");
+  if (eq <= 0) return null;
+  const name = pair.slice(0, eq).trim(), value = pair.slice(eq + 1).trim();
+  const attr = (key: string) => attrs.map((a) => new RegExp(`^\\s*${key}\\s*=\\s*(.*?)\\s*$`, "i").exec(a)?.[1]).find((x) => x !== undefined);
+  const gone = !value || /^(0|-\d+)$/.test(attr("max-age") ?? "") || /^thu, 01 jan 1970/i.test(attr("expires") ?? "");
+  const domain = attr("domain")?.replace(/^\./, "").toLowerCase(), path = attr("path"), secure = attrs.some((a) => a.trim().toLowerCase() === "secure");
+  const within = (host: string, d: string) => host === d || host.endsWith(`.${d}`);
+  const cut = src.pathname.lastIndexOf("/"), scope = path?.startsWith("/") ? path : cut > 0 ? src.pathname.slice(0, cut) : "/";
+  const under = dst.pathname === scope || (dst.pathname.startsWith(scope) && (scope.endsWith("/") || dst.pathname[scope.length] === "/"));
+  const off = (domain ? !within(dst.hostname, domain) : dst.hostname !== src.hostname) ? "not for this host"
+    : !under ? "not for this path"
+    : secure && !(dst.protocol === "https:" || LOOPBACK.test(dst.hostname)) ? "Secure, over plain http" : undefined;
+  return { name, value, gone, dropped: !!domain && !within(src.hostname, domain), off, secure, sameSite: attr("samesite")?.toLowerCase() };
+}
+
+/**
  * The cookies of a login's answer (set by `from`, the login's URL) that a browser adds to a request for `to` made
  * from another site. A cookie goes only where it applies: its host or Domain, its Path, and https (or a loopback
  * host) when it is Secure. Then SameSite decides: None or no attribute goes, Lax only on a GET, Strict never.
@@ -29,30 +51,19 @@ const LOOPBACK = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
  */
 export function crossSiteCookies(setCookies: string[], method: "GET" | "POST", from: string, to: string): { cookie: string; unset: string[]; withheld: string[]; unsure: string[] } {
   const src = new URL(from), dst = new URL(to);
-  const cut = src.pathname.lastIndexOf("/"), defaultPath = cut > 0 ? src.pathname.slice(0, cut) : "/";
-  const under = (path: string) => dst.pathname === path || (dst.pathname.startsWith(path) && (path.endsWith("/") || dst.pathname[path.length] === "/"));
-  const within = (host: string, domain: string) => host === domain || host.endsWith(`.${domain}`);
-  const trusted = dst.protocol === "https:" || LOOPBACK.test(dst.hostname);
   const sent = new Map<string, string>(), unset = new Set<string>(), withheld = new Map<string, string>(), unsure = new Set<string>();
   for (const sc of setCookies) {
-    const [pair = "", ...attrs] = sc.split(";");
-    const eq = pair.indexOf("=");
-    if (eq <= 0) continue;
-    const name = pair.slice(0, eq).trim(), value = pair.slice(eq + 1).trim();
-    const attr = (key: string) => attrs.map((a) => new RegExp(`^\\s*${key}\\s*=\\s*(.*?)\\s*$`, "i").exec(a)?.[1]).find((x) => x !== undefined);
+    const c = cookieFor(sc, src, dst);
+    if (!c) continue;
+    const { name } = c;
     sent.delete(name); unset.delete(name); withheld.delete(name); unsure.delete(name);
-    if (!value || /^(0|-\d+)$/.test(attr("max-age") ?? "") || /^thu, 01 jan 1970/i.test(attr("expires") ?? "")) continue;
-    const domain = attr("domain")?.replace(/^\./, "").toLowerCase(), path = attr("path"), secure = attrs.some((a) => a.trim().toLowerCase() === "secure");
-    // A Domain the login's own host is not under is dropped when it is set; a cookie without one goes back to that host alone.
-    if (domain ? !within(src.hostname, domain) : false) continue;
-    if (domain ? !within(dst.hostname, domain) : dst.hostname !== src.hostname) { withheld.set(name, "not for this host"); continue; }
-    if (!under(path?.startsWith("/") ? path : defaultPath)) { withheld.set(name, "not for this path"); continue; }
-    if (secure && !trusted) { withheld.set(name, "Secure, over plain http"); continue; }
+    if (c.gone || c.dropped) continue;
+    if (c.off) { withheld.set(name, c.off); continue; }
     // An attribute that is there with a value no browser knows is not an absent one: taken as Lax, the stricter reading.
-    const said = attr("samesite")?.toLowerCase(), same = said === undefined || said === "none" || said === "strict" ? said : "lax";
-    if (same === "none" && !secure) { unsure.add(name); continue; }
+    const said = c.sameSite, same = said === undefined || said === "none" || said === "strict" ? said : "lax";
+    if (same === "none" && !c.secure) { unsure.add(name); continue; }
     if (same === "strict" || (same === "lax" && method !== "GET")) { withheld.set(name, `SameSite=${same === "strict" ? "Strict" : "Lax"}`); continue; }
-    sent.set(name, value);
+    sent.set(name, c.value);
     if (same !== "none" && same !== "lax") unset.add(name);
   }
   return { cookie: [...sent].map(([k, v]) => `${k}=${v}`).join("; "), unset: [...unset], withheld: [...withheld].map(([k, why]) => `${k} (${why})`), unsure: [...unsure] };
