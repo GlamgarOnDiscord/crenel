@@ -269,7 +269,7 @@ test("account-takeover: a change the proof cannot undo keeps the victim's sessio
     const b = (env.options["authz-matrix"] as { accounts: { b: SessionAccount } }).accounts.b;
     const v = await validateClaim(claim("explore.account-takeover", { method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b", url: "/once-people/:victim/pass" }), env);
     assert.equal(v.state, "proven", v.reason);
-    assert.match(v.reason, /does NOT log in any more: reset it by hand \(its session is kept for this run/);
+    assert.match(v.reason, /does NOT log in any more: reset it by hand \(the session the proof's value opens is kept until it expires/);
     assert.ok(!JSON.stringify(v).includes(PW_B), "no password in the verdict");
     // The declared password is dead, yet a later proof still has the account: it is not lost to the run.
     const later = await validateClaim(claim("explore.cross-actor", { url: "/safe-people/ben", attacker: "a", owner: "b" }), env);

@@ -1352,6 +1352,10 @@ test("graphql: an endpoint behind a session is probed as the account the claim n
     assert.equal(v.state, "proven", v.reason);
     assert.match(v.reason, /as account A/);
     assert.ok(!JSON.stringify(v).includes("tok-a"), "no token in the verdict");
+    // Refused as an account too: the verdict still names it.
+    env.options = { "authz-matrix": { accounts: { a: { token: "tok-other" } } } };
+    assert.match((await validateClaim(claim("explore.graphql", { url: "/graphql", as: "a" }), env)).reason, /did not answer as GraphQL as account A \(HTTP 401\)/);
+    env.options = { "authz-matrix": { accounts: { a: { token: "tok-a" } } } };
     // An account with no session is said so, and the session never leaves the staging origin.
     assert.match((await validateClaim(claim("explore.graphql", { url: "/graphql", as: "b" }), env)).reason, /no session for account B/);
     assert.match((await validateClaim(claim("explore.graphql", { url: base.replace("127.0.0.1", "localhost") + "/graphql", as: "a" }), env)).reason, /stagingUrl's origin only/);

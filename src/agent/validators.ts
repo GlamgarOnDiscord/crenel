@@ -1859,10 +1859,12 @@ const exploreTakeoverValidator: Validator = {
     forgetSession(spec);
     // A change the proof could not undo (a one-time code, a write that works once) leaves the declared password
     // useless, and every later proof of the run would lose this account. The proof knows the value it set: the
-    // session that value opens is held for the rest of the run.
+    // session that value opens is held until it expires (it cannot be renewed, the declared login being dead).
+    // An account that also declares a token keeps sending that token, which comes first: nothing is held for it.
     let kept = false;
-    if (!restored) { try { kept = holdSession(spec, await tryLogin(fresh), env.stagingUrl); } catch { /* the account is lost for this run */ } }
-    const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand${kept ? " (its session is kept for this run, opened with the value the proof set)" : ""}`;
+    const declaresToken = !!(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[victim] as { token?: string } | undefined)?.token;
+    if (!restored && !declaresToken) { try { kept = holdSession(spec, await tryLogin(fresh), env.stagingUrl); } catch { /* the account is lost for this run */ } }
+    const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand${kept ? " (the session the proof's value opens is kept until it expires)" : ""}`;
     if (failure || !res) return no(`the proof could not finish (${failure || "no answer to the write"})${restoreNote}`);
     const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
     const by = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
@@ -2486,7 +2488,7 @@ const exploreGraphqlValidator: Validator = {
         if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL field suggestions at ${pathOnly(url)}${who}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} ${probe}${who}`, response: o.reason }, ceiling: "low" };
         if (o.verdict === "lead") lead = o.reason;
         // Not a GraphQL answer: the endpoint does not speak GraphQL, the other probes would only hit a REST route.
-        else return no(`${pathOnly(url)} did not answer as GraphQL (HTTP ${r.status}): no more probes sent${actor === "anon" && (r.status === 401 || r.status === 403) ? "; an endpoint behind a session is probed as an account: name it in detail.as" : ""}`);
+        else return no(`${pathOnly(url)} did not answer as GraphQL${who} (HTTP ${r.status}): no more probes sent${actor === "anon" && (r.status === 401 || r.status === 403) ? "; an endpoint behind a session is probed as an account: name it in detail.as" : ""}`);
       } catch (e) {
         if (/^no session for account/.test((e as Error).message)) return no((e as Error).message);
         lead = `probe failed: ${(e as Error).message}`;
@@ -2504,7 +2506,7 @@ const exploreGraphqlValidator: Validator = {
         if (o.verdict === "lead" && !lead) lead = o.reason;
       } catch (e) { if (!lead) lead = `batch probe failed: ${(e as Error).message}`; }
     }
-    return no(lead ?? "no GraphQL field suggestion or batching");
+    return no(`${lead ?? "no GraphQL field suggestion or batching"}${who}`);
   },
 };
 

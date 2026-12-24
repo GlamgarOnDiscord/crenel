@@ -94,7 +94,8 @@ const credOf = (spec: LoginSpec, env: NodeJS.ProcessEnv): string => {
 /**
  * Hold a session a proof opened itself, for an account whose declared password no longer opens one (a password
  * change the proof could not undo). Without it every later proof of the run loses that account. The session
- * lasts as long as its token says, or as a cookie is held; it is never renewed, the declared login being dead.
+ * lasts as long as its token says, or as a cookie is held; it is never renewed, the declared login being dead,
+ * so a long run may still lose the account once it expires. A token the account declares comes before it.
  */
 export function holdSession(spec: LoginSpec | undefined, s: { token?: string; cookie?: string } | null | undefined, stagingUrl: string | undefined, env: NodeJS.ProcessEnv = process.env, now = Date.now()): boolean {
   if (!spec || !stagingUrl || (!s?.token && !s?.cookie)) return false;
