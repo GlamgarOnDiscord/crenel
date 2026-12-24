@@ -1562,6 +1562,72 @@ test("priv-escalation: A's access to an admin gate flips from 403 to 200 after A
   }
 });
 
+test("priv-escalation: a page application refuses by redirect; the flip after a form write is proven and the field is put back", async () => {
+  // The admin page sends a non-admin to its home page and an anonymous visitor to the login page (302), never a 403.
+  // The profile form accepts every field; the account's own read does not show "admin".
+  for (const vulnerable of [true, false]) {
+    const admin: Record<string, boolean> = { a: false };
+    const srv = createServer((req, res) => {
+      const who = req.headers.authorization === "Bearer tok-a" ? "a" : null;
+      const send = (st: number, b: string, h: Record<string, string> = {}) => { res.writeHead(st, { "content-type": "text/html", ...h }); res.end(b); };
+      const u = new URL(req.url!, "http://x");
+      if (u.pathname === "/login" || u.pathname === "/home") return send(200, `<html>${u.pathname}</html>`);
+      if (u.pathname === "/users/8.json" && req.method === "GET") return who ? send(200, JSON.stringify({ id: 8, first_name: "A" }), { "content-type": "application/json" }) : send(302, "", { location: "/login" });
+      if (u.pathname === "/users/8.json" && req.method === "PATCH") {
+        if (!who) return send(302, "", { location: "/login" });
+        let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => { const v = new URLSearchParams(c).get("user[admin]"); if (vulnerable && v !== null) admin[who] = v === "true"; send(200, JSON.stringify({ msg: "success" }), { "content-type": "application/json" }); });
+        return;
+      }
+      if (u.pathname === "/admin/8/dashboard") return !who ? send(302, "", { location: "/login" }) : admin[who] ? send(200, "<html>all users</html>") : send(302, "", { location: "/home" });
+      return send(404, "nope");
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-pe-redir-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { token: "tok-a" } } } } };
+      const v = await validateClaim(claim("explore.priv-escalation", { updateUrl: "/users/8.json", method: "PATCH", bodyType: "form", update: { "user[id]": "8" }, field: "user[admin]", value: "true", gateUrl: "/admin/8/dashboard", as: "a" }), env);
+      assert.equal(v.state, vulnerable ? "proven" : "unproven", v.reason);
+      if (vulnerable) { assert.match(v.reason, /HTTP 302 to \/home, twice/); assert.match(v.reason, /restored to false/); assert.doesNotMatch(v.reason, /WARNING/); }
+      assert.equal(admin.a, false, "the account is not left an administrator");
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("priv-escalation: a refused write proves nothing, and a privilege that cannot be taken back is said so", async () => {
+  // "refused": the profile write is answered 403, and the gate opens by itself after three reads (a timed grant).
+  // "sticky": the write is stored, but the server never lets the flag go back to false.
+  for (const mode of ["refused", "sticky"] as const) {
+    let admin = false, reads = 0;
+    const srv = createServer((req, res) => {
+      const who = req.headers.authorization === "Bearer tok-a";
+      const json = (st: number, b: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+      if (req.url === "/api/me" && req.method === "GET") return who ? json(200, { name: "A", admin }) : json(401, {});
+      if (req.url === "/api/me" && req.method === "PUT") {
+        if (!who) return json(401, {});
+        if (mode === "refused") { req.resume(); return json(403, { error: "read-only profile" }); }
+        let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => { let b: any = {}; try { b = JSON.parse(c); } catch {} if (b.admin === true) admin = true; json(200, { admin }); });
+        return;
+      }
+      if (req.url === "/api/admin/stats") {
+        if (!who) return json(401, {});
+        if (mode === "refused") return ++reads > 2 ? json(200, { users: 99 }) : json(403, {});
+        return admin ? json(200, { users: 99 }) : json(403, {});
+      }
+      return json(404, {});
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-pe-held-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { token: "tok-a" } } } } };
+      const v = await validateClaim(claim("explore.priv-escalation", { updateUrl: "/api/me", update: {}, field: "admin", value: true, gateUrl: "/api/admin/stats", as: "a" }), env);
+      if (mode === "refused") { assert.equal(v.state, "unproven", v.reason); assert.match(v.reason, /after a write the server refused \(HTTP 403\)/); }
+      else { assert.equal(v.state, "proven", v.reason); assert.match(v.reason, /WARNING: "admin" was written back to false but the gate still answers the account/); }
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 test("data-exposure: a list returning two tenants' markers to A is surfaced as a lead (not proven); a single object or one marker is not", async () => {
   const srv = createServer((req, res) => {
     const who = req.headers.authorization === "Bearer tok-a" ? "a" : null;

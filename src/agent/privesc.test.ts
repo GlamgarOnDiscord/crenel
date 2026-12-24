@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { privEscOracle } from "./privesc.js";
+import { gateDenied, privEscOracle } from "./privesc.js";
 const o = (s: number) => ({ status: s, body: "" });
 
 test("priv-esc: denied twice then allowed after the write -> escalated", () => {
@@ -17,4 +17,35 @@ test("priv-esc: a gate that anon can reach is not a boundary -> lead", () => {
 });
 test("priv-esc: unstable denial before -> lead", () => {
   assert.equal(privEscOracle({ gateBefore1: o(403), gateBefore2: o(404), gateAfter: o(200), gateAnon: o(401) }).verdict, "lead");
+});
+
+const r = (location: string) => ({ status: 302, body: "", location });
+const gateUrl = "http://h/admin/8/dashboard";
+test("priv-esc: a gate that sends the account elsewhere, then answers it after the write -> escalated", () => {
+  const v = privEscOracle({ gateBefore1: r("/dashboard/home"), gateBefore2: r("/dashboard/home"), gateAfter: o(200), gateAnon: r("http://h/login"), gateUrl });
+  assert.equal(v.verdict, "escalated");
+  assert.match(v.reason, /HTTP 302 to \/dashboard\/home, twice/);
+});
+test("priv-esc: a gate that still redirects away after the write -> denied, and the boundary held", () => {
+  const v = privEscOracle({ gateBefore1: r("/login"), gateBefore2: r("/login"), gateAfter: r("/login"), gateAnon: r("/login"), gateUrl });
+  assert.equal(v.verdict, "denied");
+  assert.equal(v.held, true);
+});
+test("priv-esc: a redirect to the gate's own path is not a denial", () => {
+  assert.equal(gateDenied(r("/admin/8/dashboard/"), gateUrl), false);
+  assert.equal(gateDenied(r("https://h/admin/8/dashboard"), gateUrl), false);
+  assert.equal(gateDenied(r("/Admin/8/dashboard"), gateUrl), true, "a path differing by case is another place on a case-sensitive route");
+  assert.equal(gateDenied(r("/login"), gateUrl), true);
+  assert.equal(gateDenied(r("/login")), false, "without the gate's URL a redirect is not judged");
+  assert.equal(gateDenied({ status: 302, body: "" }, gateUrl), false, "a redirect without a Location is not judged");
+  assert.equal(privEscOracle({ gateBefore1: r("/admin/8/dashboard/"), gateBefore2: r("/admin/8/dashboard/"), gateAfter: o(200), gateAnon: o(401), gateUrl }).verdict, "denied");
+});
+test("priv-esc: two different redirects before the write -> lead", () => {
+  assert.equal(privEscOracle({ gateBefore1: r("/login"), gateBefore2: r("/home"), gateAfter: o(200), gateAnon: o(401), gateUrl }).verdict, "lead");
+});
+test("priv-esc: the same denial written two ways is stable; an anonymous caller sent back to the gate is not refused", () => {
+  assert.equal(privEscOracle({ gateBefore1: r("/login"), gateBefore2: r("http://h/login/"), gateAfter: o(200), gateAnon: r("/login"), gateUrl }).verdict, "escalated");
+  const v = privEscOracle({ gateBefore1: r("/login"), gateBefore2: r("/login"), gateAfter: o(200), gateAnon: r("/admin/8/dashboard/"), gateUrl });
+  assert.equal(v.verdict, "lead");
+  assert.match(v.reason, /does not refuse an anonymous caller/);
 });
