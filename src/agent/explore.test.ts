@@ -43,6 +43,13 @@ function app() {
     // An account record (it names the account) and an object whose owner field holds an account's id.
     if (u.pathname === "/api/users/me") return who ? json(200, { id: who === "t_a" ? 1 : 2, username: who === "t_a" ? "ana" : "bob" }) : json(401, { error: "auth" });
     if (u.pathname === "/rpc/results.get") return !who ? json(401, { error: "auth" }) : u.searchParams.get("id") === "56" ? json(200, { exam: "Physics", user: 2, score: "75.00" }) : json(404, { error: "no result" });
+    // Server-rendered pages: a chrome longer than what a cut answer keeps, then the part that matters.
+    if (u.pathname.startsWith("/pages/")) {
+      const chrome = `<!doctype html><html><head><style>${".x{color:red}".repeat(300)}</style></head><body><nav>${Array.from({ length: 30 }, (_, i) => `<a href="/pages/topic-${i}">Topic ${i}</a>`).join("")}</nav>`;
+      const inner = u.pathname === "/pages/lookup" ? `<h1>Lookup</h1><form method="post" action="/pages/lookup"><input name="hostname"><input type="hidden" name="step" value="2"></form>` : `<h1>${u.pathname.slice(7)}</h1><p>Nothing here for ${u.searchParams.get("q") ?? "nobody"}</p>`;
+      res.writeHead(200, { "content-type": "text/html" });
+      return res.end(`${chrome}<main>${inner}</main></body></html>`);
+    }
     json(404, { error: "not found" });
   });
   return { srv, hits };
@@ -215,6 +222,25 @@ test("explore: the request budget stops exploration, not the run", async () => {
     assert.equal(t.hits.length, 3);
     assert.ok(events(t.run, "explore.stop").some((e) => String(e.reason).includes("request budget")));
     assert.equal(t.llm.prompts.length, 1, "no second model call once the budget is spent");
+  } finally { t.close(); }
+});
+
+test("explore: a long page is shown by its form and by what is new on it, and its map outlives the history", async () => {
+  const get = (url: string) => ({ tool: "http.request", args: { url, as: "a" } });
+  const t = await setup({ script: [turn([get("/pages/home")]), turn([get("/pages/lookup"), get("/pages/other?q=zq7probe")]), turn([], true)] });
+  try {
+    await t.run.start();
+    const second = t.llm.prompts[1]!, third = t.llm.prompts[2]!;
+    assert.match(second, /Page HTML trop longue[^\n]*\n[^\n]*\n(?:[^\n]*\n)*?Topic 0\n/, "the first page shows its menu");
+    assert.doesNotMatch(second, /\.x\{color:red\}/, "the style sheet is not what the model reads");
+    // The form sits past the chrome: it is shown with its method, its action and its fields.
+    assert.match(third, /Formulaires:\nPOST \/pages\/lookup: hostname, step \(hidden\)="2"/);
+    // The value the request sent is shown where the page wrote it back.
+    assert.match(third, /Tes valeurs dans la réponse \(brut\):\n…[^\n]*Nothing here for zq7probe/);
+    // The menu of the first page is not repeated in the later views, and stays in the map the prompt keeps.
+    const laterViews = third.slice(third.lastIndexOf("→ http.request", third.indexOf("Formulaires:")));
+    assert.doesNotMatch(laterViews, /Topic 0\n/);
+    assert.match(third, /Carte des pages lues[^\n]*\n[^\n]*\nPOST \/pages\/lookup: hostname, step \(hidden\)="2"\n[^\n]*\/pages\/topic-0 /);
   } finally { t.close(); }
 });
 
