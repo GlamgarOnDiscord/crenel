@@ -28,6 +28,20 @@ test("user-enum: two absent answers differing -> lead (noisy)", () => {
   assert.equal(r.verdict, "lead");
 });
 
+test("user-enum: a form token issued at every response does not make the endpoint noisy, and hides no difference", () => {
+  const page = (tok: string, msg: string) => `<form method="post"><input type="hidden" name="_tok" value="${tok}"><input name="user"></form><p class="msg">${msg}</p>`;
+  const r = userEnumOracle({ existingName: "alice", absentName1: "zzx1", absentName2: "qqy2",
+    existing: o(200, page("t9f3a1", "wrong password")), absent1: o(200, page("k2b7c4", "no such user")), absent2: o(200, page("m5d8e6", "no such user")) });
+  assert.equal(r.verdict, "enum", r.reason);
+  const same = userEnumOracle({ existingName: "alice", absentName1: "zzx1", absentName2: "qqy2",
+    existing: o(200, page("t9f3a1", "invalid credentials")), absent1: o(200, page("k2b7c4", "invalid credentials")), absent2: o(200, page("m5d8e6", "invalid credentials")) });
+  assert.equal(same.verdict, "denied", same.reason);
+  // Two absent answers of another shape are still noise.
+  const noisy = userEnumOracle({ existingName: "alice", absentName1: "zzx1", absentName2: "qqy2",
+    existing: o(200, page("t9f3a1", "wrong password")), absent1: o(200, page("k2b7c4", "no such user")), absent2: o(200, page("m5d8e6", "no such user, try again later")) });
+  assert.equal(noisy.verdict, "lead", noisy.reason);
+});
+
 test("user-enum: same answer for existing and absent -> denied", () => {
   const r = userEnumOracle({ existingName: "alice", absentName1: "zzx1", absentName2: "qqy2",
     existing: o(401, "wrong credentials"), absent1: o(401, "wrong credentials"), absent2: o(401, "wrong credentials") });
