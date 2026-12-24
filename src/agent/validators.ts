@@ -1021,6 +1021,24 @@ const exploreInjectionValidator: Validator = {
       }
     } catch (e) { leads.push(`sqli probe failed: ${(e as Error).message}`); }
 
+    // 1b. The same differential where the value lands in a server-side expression instead of SQL (a MongoDB $where, a
+    // filter evaluated as JavaScript): that language's closers and operators. Only the boolean differential counts
+    // here, with TRUE written twice; an error message proves nothing about an expression.
+    try {
+      // A store asked for every record without a sort may return them in another order each time: two answers are
+      // compared by their lines, whatever the order.
+      const lines = (r: { status: number; body: string }) => ({ status: r.status, body: r.body.split("\n").sort().join("\n") });
+      for (const [q, eq] of [["'", "=="], ['"', "=="], ["", "=="]] as const) {
+        const cond = (op: string, l: string, r: string) => q ? `${baseVal}${q} ${op} ${q}${l}${q}${eq}${q}${r}` : `${baseVal} ${op} ${l}${eq}${r}`;
+        const truthy = lines(await fetchWith(cond("||", "1", "1")));
+        const falsy = lines(await fetchWith(cond("&&", "1", "2")));
+        if (truthy.status === falsy.status && truthy.body === falsy.body) continue;
+        // No baseline: only "TRUE written twice answers the same, FALSE differently" may prove here.
+        const r = sqliOracle({ baseline: { status: -1, body: "" }, truthy, falsy, truthy2: lines(await fetchWith(cond("||", "2", "2"))) });
+        if (r.verdict === "proven" && r.kind === "sqli-boolean") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: two differently written TRUE conditions (${q}1${q}${eq}${q}1${q}, ${q}2${q}${eq}${q}2${q}) joined with || give the same response while a FALSE one joined with && differs: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev("TRUE twice the same, FALSE different (expression operators || and &&)"), ceiling: "high" };
+      }
+    } catch (e) { leads.push(`expression probe failed: ${(e as Error).message}`); }
+
     // 2. Reflected XSS — unescaped markup.
     let reflected: ClaimVerdict | null = null;
     try {
@@ -2199,9 +2217,11 @@ const exploreRedirectValidator: Validator = {
   class: "explore.redirect",
   name: "open redirect (parameter becomes the redirect target)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     if (typeof d.url !== "string") return no("need detail.url");
+    // A redirect behind a login is read as the account that reaches it (detail.as); anonymous otherwise.
+    const actor: Actor = d.as === "a" || d.as === "b" || d.as === "c" ? d.as : "anon";
     const tmpl = d.url.includes("__INJECT__");
     if (!tmpl && typeof d.param !== "string") return no("need detail.param (the redirect parameter) or __INJECT__ in detail.url");
     const url0 = resolveExploreUrl(tmpl ? d.url.replace(/__INJECT__/g, "x") : d.url, env.stagingUrl);
@@ -2216,13 +2236,13 @@ const exploreRedirectValidator: Validator = {
     const u1 = inject(s1), u2 = inject(s2);
     if (!u1 || !u2) return no("could not build the probe URL");
     const probe = async (u: string): Promise<RedirectResp> => {
-      const r = await safeFetch(u, env.scope, { method: "GET", followRedirects: false, maxBytes: 64 * 1024 });
+      const r = await sendAs({ method: "GET", url: u }, actor, env, u, undefined, false);
       return { status: r.status, location: r.headers.get("location"), body: r.body };
     };
     let r1, r2;
     try { r1 = await probe(u1); r2 = await probe(u2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     const v = redirectOracle({ reqUrl: u1, s1, r1, s2, r2 });
-    if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(u1)} (redirect read, not followed)`, response: v.reason }, ceiling: v.ceiling };
+    if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(u1)}${actor === "anon" ? "" : ` as account ${actor.toUpperCase()}`} (redirect read, not followed)`, response: v.reason }, ceiling: v.ceiling };
     return no(v.reason);
   },
 };

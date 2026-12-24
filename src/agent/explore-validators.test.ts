@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -687,6 +688,54 @@ test("redirect: a route that redirects to the ?next= value is proven; one that i
       else assert.equal(v.state, "unproven", v.reason);
     } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+test("injection: a value evaluated as a server-side expression is proven by TRUE written twice and FALSE, a literal comparison is not", async () => {
+  const rows = [{ owner: "ana", stocks: 10 }, { owner: "bob", stocks: 40 }, { owner: "cy", stocks: 70 }];
+  let turn = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), t = u.searchParams.get("threshold") ?? "0";
+    // Like a store read without a sort, the rows come in another order at each request.
+    const page = (list: typeof rows) => { turn++; res.writeHead(200, { "content-type": "text/html" }); res.end(`<ul>\n${list.map((_, i) => list[(i + turn) % list.length]!).map((r) => `<li>${r.owner} ${r.stocks}</li>`).join("\n")}\n</ul>`); };
+    // The value is pasted into the condition the store evaluates for each row.
+    if (u.pathname === "/where") { try { return page(rows.filter((r) => runInNewContext(`owner == 'ana' && stocks > '${t}'`, { owner: r.owner, stocks: r.stocks }))); } catch { res.writeHead(500); return res.end("error"); } }
+    // The value is compared as a value; and a page that echoes it back.
+    if (u.pathname === "/literal") return page(rows.filter((r) => r.owner === "ana" && r.stocks > Number(t)));
+    if (u.pathname === "/echo") { res.writeHead(200, { "content-type": "text/plain" }); return res.end(`no result for ${t}`); }
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-expr-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/where?threshold=1", param: "threshold" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /server-side expression/);
+    assert.doesNotMatch(v.reason, /SQL injection/);
+    assert.equal((await validateClaim(claim("explore.injection", { url: "/literal?threshold=1", param: "threshold" }), env)).state, "unproven");
+    assert.equal((await validateClaim(claim("explore.injection", { url: "/echo?threshold=1", param: "threshold" }), env)).state, "unproven", "an echoed value differs between the two TRUE forms");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("redirect: a route behind a login is read as the account that reaches it", async () => {
+  const srv = createServer((req, res) => {
+    const next = new URL(req.url!, "http://x").searchParams.get("to") ?? "";
+    // Without the session every request goes to the login page, whatever the parameter says.
+    res.writeHead(302, { location: req.headers.authorization === "Bearer tok-a" && next ? next : "/login" });
+    res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-redir-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { token: "tok-a" } } } } };
+    assert.equal((await validateClaim(claim("explore.redirect", { url: "/go", param: "to" }), env)).state, "unproven", "anonymous: the login page, not the parameter");
+    const v = await validateClaim(claim("explore.redirect", { url: "/go", param: "to", as: "a" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.evidence?.request ?? "", /as account A/);
+    assert.match((await validateClaim(claim("explore.redirect", { url: "/go", param: "to", as: "b" }), env)).reason, /no session for account B/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("cross-actor: an endpoint public to anon that carries the owner's marker escalates to a proven anonymous leak", async () => {
