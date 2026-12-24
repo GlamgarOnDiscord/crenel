@@ -48,7 +48,8 @@ export function crossSiteCookies(setCookies: string[], method: "GET" | "POST", f
     if (domain ? !within(dst.hostname, domain) : dst.hostname !== src.hostname) { withheld.set(name, "not for this host"); continue; }
     if (!under(path?.startsWith("/") ? path : defaultPath)) { withheld.set(name, "not for this path"); continue; }
     if (secure && !trusted) { withheld.set(name, "Secure, over plain http"); continue; }
-    const same = attr("samesite")?.toLowerCase();
+    // An attribute that is there with a value no browser knows is not an absent one: taken as Lax, the stricter reading.
+    const said = attr("samesite")?.toLowerCase(), same = said === undefined || said === "none" || said === "strict" ? said : "lax";
     if (same === "none" && !secure) { unsure.add(name); continue; }
     if (same === "strict" || (same === "lax" && method !== "GET")) { withheld.set(name, `SameSite=${same === "strict" ? "Strict" : "Lax"}`); continue; }
     sent.set(name, value);

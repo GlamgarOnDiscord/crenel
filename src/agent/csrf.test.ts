@@ -17,6 +17,9 @@ test("crossSiteCookies sends what a browser sends from another site, by SameSite
   assert.equal(get.cookie, "sid=s1; pref=dark; lax=l1");
   assert.deepEqual(get.withheld, ["strict (SameSite=Strict)"]);
   assert.equal(crossSiteCookies(["sid=s1; SameSite=Strict"], "GET", LOGIN, WRITE).cookie, "");
+  // A SameSite value no browser knows is read as Lax, never as an absent attribute.
+  assert.deepEqual(crossSiteCookies(["sid=s1; SameSite=garbage"], "POST", LOGIN, WRITE), { cookie: "", unset: [], withheld: ["sid (SameSite=Lax)"], unsure: [] });
+  assert.deepEqual(crossSiteCookies(["sid=s1; SameSite=garbage"], "GET", LOGIN, WRITE).unset, []);
   // The last header for a name wins, as in a browser.
   assert.equal(crossSiteCookies(["sid=old", "sid=new; SameSite=Lax"], "POST", LOGIN, WRITE).cookie, "");
 });
