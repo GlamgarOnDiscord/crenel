@@ -831,6 +831,40 @@ test("injection: markup reflected in an attribute is proven only when the quote 
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("injection: a search page that prints the value back is compared without that echo, unless the echo is cut for one answer", async () => {
+  const rows = ["1 espresso", "2 mocha", "3 latte"];
+  const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("q") ?? "";
+    const page = (list: string[], shown: string) => { res.writeHead(200, { "content-type": "text/html" }); res.end(`<form><input name="q" value="${esc(shown)}"></form><ul>${list.map((r) => `<li>${r}</li>`).join("")}</ul>`); };
+    // WHERE id = '<v>': the condition is evaluated, and the box keeps what was typed.
+    if (u.pathname === "/search") {
+      const m = /^([^']*)' (OR|AND) '(\w)'='(\w)$/.exec(v);
+      if (!m) return page(/'/.test(v) ? [] : rows.filter((r) => r.startsWith(`${v} `)), v);
+      const cond = m[3] === m[4];
+      return page(rows.filter((r) => (m[2] === "OR" ? r.startsWith(`${m[1]} `) || cond : r.startsWith(`${m[1]} `) && cond)), v);
+    }
+    // The value is looked up as a value. One page keeps it whole, the other keeps its first twelve characters:
+    // the two TRUE forms fit, the FALSE one is cut.
+    if (u.pathname === "/lookup") return page(rows.filter((r) => r.startsWith(`${v} `)), v);
+    if (u.pathname === "/lookup-cut") return page(rows.filter((r) => r.startsWith(`${v} `)), v.slice(0, 12));
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-echo-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/search?q=1", param: "q" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /^SQL injection in q/);
+    for (const safe of ["/lookup?q=1", "/lookup-cut?q=1"]) {
+      const s = await validateClaim(claim("explore.injection", { url: safe, param: "q" }), env);
+      assert.doesNotMatch(s.reason, /SQL injection|Injection into a query/, `${safe}: ${s.reason}`);
+    }
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("injection: a query language with case-sensitive operators is proven by its lowercase conditions, and not called SQL", async () => {
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x"), v = u.searchParams.get("id") ?? "";

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, markupContext, cspForbidsInline } from "./inject.js";
+import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, markupContext, cspForbidsInline, withoutEcho } from "./inject.js";
 
 test("nonce is unique and url-safe", () => {
   const a = nonce("x"), b = nonce("x");
@@ -244,3 +244,11 @@ test("csp: several policies all apply, one that forbids inline script is enough"
   assert.equal(cspForbidsInline("script-src 'self' 'unsafe-inline', img-src *"), false);
 });
 
+
+test("withoutEcho: the value a page prints back is replaced in each form a page writes it, and counted", () => {
+  const sent = "1' or '1'='1";
+  assert.deepEqual(withoutEcho(`<input value="${sent}">`, sent, "1"), { body: '<input value="1">', n: 1 });
+  assert.deepEqual(withoutEcho("<input value=\"1&#039; or &#039;1&#039;=&#039;1\"> q=1'%20or%20'1'%3D'1", sent, "1"), { body: '<input value="1"> q=1', n: 2 });
+  assert.equal(withoutEcho("<p>nothing of it</p>", sent, "1").n, 0);
+  assert.equal(withoutEcho("a 1 b 1", "1", "x").n, 0, "a short value is left alone: it stands in pages for other reasons");
+});

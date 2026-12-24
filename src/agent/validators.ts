@@ -23,7 +23,7 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 // Key shapes that are routinely PUBLIC in a browser context: proven only when liveness shows them usable.
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
-import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, throttled as rateLimited, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, withoutEcho, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
@@ -1027,11 +1027,21 @@ const exploreInjectionValidator: Validator = {
       for (const c of contexts) {
         const truthy = await fetchWith(c.t);
         const falsy = await fetchWith(c.f);
-        let r = sqliOracle({ baseline, truthy, falsy });
+        // A page that prints the value back (a search box that keeps what was typed) differs by that echo alone. It is
+        // read as if it had printed the baseline's value, but only when every answer compared printed its own value
+        // the same number of times: an echo that is cut or filtered for one of them leaves the answers as they came.
+        const eT = withoutEcho(truthy.body, c.t, baseVal), eF = withoutEcho(falsy.body, c.f, baseVal);
+        const echoed = eT.n > 0 && eT.n === eF.n;
+        const T = echoed ? { ...truthy, body: eT.body } : truthy, F = echoed ? { ...falsy, body: eF.body } : falsy;
+        let r = sqliOracle({ baseline, truthy: T, falsy: F });
         // TRUE and FALSE differ but TRUE is not the baseline: ask the same TRUE written differently.
         if (r.verdict === "lead") {
           const t2 = c.t.replace("1=1", "2=2").replace("'1'='1", "'2'='2").replace('"1"="1', '"2"="2');
-          if (t2 !== c.t) r = sqliOracle({ baseline, truthy, falsy, truthy2: await fetchWith(t2) });
+          if (t2 !== c.t) {
+            const second = await fetchWith(t2), e2 = withoutEcho(second.body, t2, baseVal);
+            if (!echoed) r = sqliOracle({ baseline, truthy, falsy, truthy2: second });
+            else if (e2.n === eT.n) r = sqliOracle({ baseline, truthy: T, falsy: F, truthy2: { ...second, body: e2.body } });
+          }
         }
         // A boolean proof must be stable: TRUE asked again, after FALSE, answers as it first did. A limiter or a
         // state change that sets in between two probes reads as a differential.
