@@ -2454,27 +2454,38 @@ const exploreRedirectValidator: Validator = {
 // off). Universal near-miss probes of __typename; a "Did you mean" in a parsed
 // GraphQL error proves it. Read-only (a query-only POST); the probes stop at the
 // first response that is not GraphQL. In active mode, query batching too.
+// An endpoint behind a session is probed as the account the claim names (`as`).
 // Generic protocol behaviour. See graphql.test.ts.
 const exploreGraphqlValidator: Validator = {
   class: "explore.graphql",
   name: "GraphQL disclosure (field suggestions, query batching)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown };
+    const d = claim.detail as { url?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     if (typeof d.url !== "string") return no("need detail.url (the GraphQL endpoint)");
     const url = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url)) return no("off-scope host");
+    // An endpoint behind a session answers 401 to a bare probe: the probes go as the account the claim names.
+    const actor = parseActor(d.as) ?? "anon";
+    if (actor !== "anon" && (!env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin)) return no("an account's session goes to the declared stagingUrl's origin only");
+    const who = actor === "anon" ? "" : ` as account ${actor.toUpperCase()}`;
+    const post = (body: string): Promise<SafeResponse> => actor === "anon"
+      ? safeFetch(url, env.scope, { method: "POST", headers: { "content-type": "application/json" }, body, maxBytes: 128 * 1024 })
+      : sendAs({ url, method: "POST", headers: { "content-type": "application/json" }, body, as: actor }, actor, env, url);
     let lead: string | undefined;
     for (const probe of SUGGESTION_PROBES) {
       try {
-        const r = await safeFetch(url, env.scope, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: probe }), maxBytes: 128 * 1024 });
+        const r = await post(JSON.stringify({ query: probe }));
         const o = graphqlSuggestionsOracle({ status: r.status, body: r.body });
-        if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL field suggestions at ${pathOnly(url)}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} ${probe}`, response: o.reason }, ceiling: "low" };
+        if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL field suggestions at ${pathOnly(url)}${who}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} ${probe}${who}`, response: o.reason }, ceiling: "low" };
         if (o.verdict === "lead") lead = o.reason;
         // Not a GraphQL answer: the endpoint does not speak GraphQL, the other probes would only hit a REST route.
-        else return no(`${pathOnly(url)} did not answer as GraphQL (HTTP ${r.status}): no more probes sent`);
-      } catch (e) { lead = `probe failed: ${(e as Error).message}`; }
+        else return no(`${pathOnly(url)} did not answer as GraphQL (HTTP ${r.status}): no more probes sent${actor === "anon" && (r.status === 401 || r.status === 403) ? "; an endpoint behind a session is probed as an account: name it in detail.as" : ""}`);
+      } catch (e) {
+        if (/^no session for account/.test((e as Error).message)) return no((e as Error).message);
+        lead = `probe failed: ${(e as Error).message}`;
+      }
     }
     // Query batching (needs active mode: a JSON array body is not a read). A batch
     // of N identical queries that runs as N successful results proves batching is accepted.
@@ -2482,9 +2493,9 @@ const exploreGraphqlValidator: Validator = {
       try {
         const n = 5;
         const batch = JSON.stringify(Array.from({ length: n }, () => ({ query: "{ __typename }" })));
-        const r = await safeFetch(url, env.scope, { method: "POST", headers: { "content-type": "application/json" }, body: batch, maxBytes: 128 * 1024 });
+        const r = await post(batch);
         const o = graphqlBatchOracle({ status: r.status, body: r.body, sent: n });
-        if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL query batching at ${pathOnly(url)}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} [${n}× { __typename }]`, response: o.reason }, ceiling: "medium" };
+        if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL query batching at ${pathOnly(url)}${who}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} [${n}× { __typename }]${who}`, response: o.reason }, ceiling: "medium" };
         if (o.verdict === "lead" && !lead) lead = o.reason;
       } catch (e) { if (!lead) lead = `batch probe failed: ${(e as Error).message}`; }
     }
