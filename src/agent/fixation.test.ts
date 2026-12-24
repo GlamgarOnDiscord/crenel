@@ -74,6 +74,9 @@ test("heldCookies: a deletion removes the cookie of its own path only, and follo
   assert.equal(held("sid=v; Path=/; Max-Age=-1; Expires=Fri, 01 Jan 2100 00:00:00 GMT"), "");
   assert.equal(held("sid=v; Path=/; Expires=not a date"), "sid=v");
   assert.equal(held("flag=; Path=/"), "flag=");
+  // A replaced cookie keeps its place among cookies of the same path length.
+  const order = heldCookies(["sid=host; Path=/", "sid=wide; Path=/; Domain=app.test"], at, to, new Map(), now);
+  assert.equal(cookieHeader(heldCookies(["sid=host2; Path=/"], at, to, order, now)), "sid=host2; sid=wide");
   // Two cookies of one name both go, the longer path first.
   assert.equal(cookieHeader(heldCookies(["sid=root; Path=/", "sid=deep; Path=/account"], "https://app.test/", ["https://app.test/account"], new Map(), now)), "sid=deep; sid=root");
 });

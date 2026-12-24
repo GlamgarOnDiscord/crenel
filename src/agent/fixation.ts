@@ -34,13 +34,14 @@ export function heldCookies(setCookies: string[], from: string, to: string[], he
     const c = seen[0];
     if (!c || c.dropped) continue;
     // A Set-Cookie replaces or deletes the cookie of its own name, host and path, never a namesake set elsewhere.
-    held.delete(c.slot);
+    // A replacement keeps the place of the cookie it replaces: a browser keeps its creation time, and orders by it.
     if (!c.gone && seen.every((x) => x && !x.off)) held.set(c.slot, { name: c.name, value: c.value, path: c.path });
+    else held.delete(c.slot);
   }
   return held;
 }
 
-/** The Cookie header of a jar: the longer path first, as a browser orders two cookies of one name. Pure. */
+/** The Cookie header of a jar: the longer path first, then the older cookie, as a browser orders them. Pure. */
 export const cookieHeader = (jar: Jar): string => [...jar.values()].sort((a, b) => b.path.length - a.path.length).map((c) => `${c.name}=${c.value}`).join("; ");
 
 /**
