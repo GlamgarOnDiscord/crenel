@@ -167,7 +167,7 @@ export function extraFields(spec: Pick<LoginSpec, "extra" | "extraEnv">, env: No
   return out;
 }
 
-export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number; location?: string }> {
+export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number; location?: string; /** The Location header as sent, host included. */ locationRaw?: string }> {
   const fields = { ...extraFields(spec, env), [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
   const form = spec.format === "form";
   const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(nested(fields));
@@ -177,7 +177,7 @@ export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username:
   // that tells a session from a refusal.
   let location: string | undefined;
   try { const l = res.headers.get("location"); if (l) { const to = new URL(l, loginUrl(ctx, spec)); location = to.pathname + to.search; } } catch { /* not a URL */ }
-  return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0, location };
+  return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0, location, locationRaw: res.headers.get("location") ?? undefined };
 }
 
 /** How a login answered: its status and where it redirects. Many form logins set a cookie whatever the password;
