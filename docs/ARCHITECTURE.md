@@ -144,12 +144,15 @@ is dropped, and the claim is judged as if the owner had none.
 
 **A marker the application publishes.** A read with no token is told from
 public content by the owner's marker, so the marker must be the owner's alone.
-Before `explore.cross-actor` proves an anonymous read, it reads the entry page
-without a token and the pages of the same origin that one links to (twelve at
-most). If one of them shows the marker, the application publishes it (a post
-on a public wall, a public profile): the claim stays a lead that names the
-page, whether the claimed address is that page or another route to the same
-data (`src/agent/published.ts`).
+When a staging URL is configured, before `explore.cross-actor` proves an
+anonymous read it reads the page at that URL without a token and, if it is
+HTML, the pages of the same origin it links to (twelve at most). If one of them
+shows the marker, the application publishes it (a post on a public wall, a
+public profile): the claim stays a lead that names the page, whether the claimed
+address is that page or another route to the same data. It also stays a lead
+when one of those pages could not be read whole, since the marker may be in the
+part that was not read. A page that answers from another origin is not counted
+(`src/agent/published.ts`). Without a staging URL the check is not made.
 
 **Ownership without a marker.** `explore.cross-actor` with no marker rests on "the
 attacker gets the owner's own body". That proves a cross-account read only for a

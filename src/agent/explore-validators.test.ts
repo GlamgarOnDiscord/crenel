@@ -1255,12 +1255,23 @@ test("cross-actor: an endpoint public to anon that carries the owner's marker es
 test("cross-actor: a marker the application shows to any visitor through its own links proves no anonymous leak", async () => {
   // A public wall: the entry page redirects to /wall, which links each member's page; a member's page and its JSON
   // twin show that member's posts to everyone. /private/6 is B's too, and nothing public leads to its marker.
+  // `mode` changes what the entry leads to: a page too long to be read whole, a link that answers from another
+  // origin, or an entry that is JSON with a link-shaped string in it.
+  let mode: "wall" | "long" | "away" | "json" = "wall";
+  const other = createServer((_req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<p>secret_of_bob_mk</p>"); });
+  await new Promise<void>((r) => other.listen(0, "127.0.0.1", r));
+  const elsewhere = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     const send = (s: number, type: string, b: string, h: Record<string, string> = {}) => { res.writeHead(s, { "content-type": type, ...h }); res.end(b); };
     const html = (b: string) => send(200, "text/html", `<!doctype html><html><body>${b}</body></html>`);
-    if (u.pathname === "/") return send(302, "text/html", "", { location: "/wall" });
+    if (u.pathname === "/") return mode === "json" ? send(200, "application/json", JSON.stringify({ menu: `<a href="/shown">shown</a>` })) : send(302, "text/html", "", { location: "/wall" });
+    if (u.pathname === "/wall" && mode === "long") return html(`<a href="/long">a long page</a>`);
+    if (u.pathname === "/wall" && mode === "away") return html(`<a href="/go">moved</a>`);
     if (u.pathname === "/wall") return html(`<h1>Wall</h1><a href="/about">About</a> <a href="https://elsewhere.invalid/x">Elsewhere</a> <a href="/wall/bob">bob</a> <a href="/wall/ana">ana</a>`);
+    if (u.pathname === "/long") return html(`<p>${"x".repeat(2 * 1024 * 1024 + 64)}</p><p>secret_of_bob_mk</p>`);
+    if (u.pathname === "/go") return send(302, "text/html", "", { location: `${elsewhere}/shown` });
+    if (u.pathname === "/shown") return html("<p>secret_of_bob_mk</p>");
     if (u.pathname === "/about") return html("<p>about this wall</p>");
     if (u.pathname === "/wall/bob") return html("<p>post_of_bob_mk</p>");
     if (u.pathname === "/wall/ana") return html("<p>post_of_ana_mk</p>");
@@ -1289,7 +1300,21 @@ test("cross-actor: a marker the application shows to any visitor through its own
       assert.equal(v.state, "proven", `${attacker}: ${v.reason}`);
       assert.match(v.reason, /no token at all/i);
     }
-  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+    const priv = () => validateClaim(claim("explore.cross-actor", { url: "/private/6", attacker: "anon", owner: "b", id: "6" }), env("secret_of_bob_mk"));
+    // A linked page too long to be read whole may show the marker past the cut: nothing is proven on what was not read.
+    mode = "long";
+    const cut = await priv();
+    assert.equal(cut.state, "unproven", cut.reason);
+    assert.match(cut.reason, /^\/long, a page the application leads any visitor to, could not be read whole/);
+    // A link that answers from another origin is not a page of the application, whatever it shows.
+    mode = "away";
+    const away = await priv();
+    assert.equal(away.state, "proven", away.reason);
+    // An entry that is not HTML has no links to follow: a link-shaped string in JSON leads nowhere.
+    mode = "json";
+    const json = await priv();
+    assert.equal(json.state, "proven", json.reason);
+  } finally { srv.close(); other.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("injection: NoSQL operator injection on a single-param endpoint is proven via the boolean differential", async () => {

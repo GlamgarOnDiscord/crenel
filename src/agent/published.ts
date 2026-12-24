@@ -7,18 +7,24 @@
  */
 import { linksOf } from "./pageview.js";
 
-/** The pages of the same origin a page links to: absolute addresses, in page order, once each, at most `max`. Pure. */
+/**
+ * The pages of the same origin a page links to: absolute http(s) addresses, in page order, once each, at most `max`.
+ * Links are resolved as a browser resolves them, against the document's `<base href>` when it has one. Pure.
+ */
 export function linkedPages(html: string, from: string, max = 12): string[] {
-  let base: URL;
-  try { base = new URL(from); } catch { return []; }
-  const out: string[] = [], self = base.origin + base.pathname + base.search;
+  let page: URL;
+  try { page = new URL(from); } catch { return []; }
+  let base = page;
+  const declared = /<base\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(html);
+  if (declared) { try { base = new URL((declared[1] ?? declared[2] ?? declared[3] ?? "").trim(), page); } catch { /* an unusable base: the page's own address */ } }
+  const out: string[] = [], self = page.origin + page.pathname + page.search;
   for (const href of linksOf(html)) {
+    if (out.length >= max) break;
     let u: URL;
     try { u = new URL(href, base); } catch { continue; }
-    const page = u.origin + u.pathname + u.search;
-    if (u.origin !== base.origin || page === self || out.includes(page)) continue;
-    out.push(page);
-    if (out.length >= max) break;
+    const to = u.origin + u.pathname + u.search;
+    if (!/^https?:$/.test(u.protocol) || u.origin !== page.origin || to === self || out.includes(to)) continue;
+    out.push(to);
   }
   return out;
 }
