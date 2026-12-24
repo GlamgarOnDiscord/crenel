@@ -109,3 +109,22 @@ test("a cookie-only login is carried: both accounts act through their cookie, an
     assert.ok(seen.every((s) => /^(ana|bob|anon):/.test(s)), seen.join(","));
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); delete process.env.CK_PW_A; delete process.env.CK_PW_B; }
 });
+
+test("a session cookie the config declares stands for the account, on the staging origin only", async () => {
+  const seen: string[] = [];
+  const srv = createServer((req, res) => { seen.push(`${req.url} ${req.headers.cookie ?? "-"}`); res.writeHead(req.headers.cookie === "sid=by-hand; level=low" ? 200 : 302, req.headers.cookie ? {} : { location: "/signin" }); res.end("ok"); });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  try {
+    const accounts = { a: { cookie: "sid=by-hand; level=low" }, b: { token: "tok-b", cookie: "sid=unused" } };
+    assert.equal(sessionCredential(accounts.a), "cookie sid=by-hand; level=low");
+    assert.equal(sessionCookie(accounts.a, Date.now(), `${base}/x`, base), "sid=by-hand; level=low");
+    assert.equal(sessionCookie(accounts.a, Date.now(), "https://other.example/x", base), undefined, "another declared host never receives it");
+    assert.equal(sessionCookie(accounts.a, Date.now(), `${base}/x`), undefined, "no staging origin to bind it to: not sent");
+    assert.equal(sessionCookie(accounts.b, Date.now(), `${base}/x`, base), undefined, "a declared token wins");
+    const env = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), stagingUrl: base, options: { "authz-matrix": { accounts } } };
+    const { sendAs } = await import("./validators.js");
+    assert.equal((await sendAs({ url: "/private" }, "a", env as never)).status, 200);
+    assert.ok(seen.includes("/private sid=by-hand; level=low"), seen.join(","));
+  } finally { srv.close(); }
+});

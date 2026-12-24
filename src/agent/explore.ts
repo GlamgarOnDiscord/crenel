@@ -546,7 +546,7 @@ export class Explorer {
     const token = actorToken(this.d.config.options, as);
     let res: SafeResponse;
     try {
-      const cookie = as === "anon" ? undefined : sessionCookie(((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[as]);
+      const cookie = as === "anon" ? undefined : sessionCookie(((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[as], Date.now(), url, this.d.config.scope.stagingUrl);
       res = await safeFetch(url, this.scope, { method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, maxBytes: 256 * 1024 });
     } catch (err) {
       this.log.push({ method, url, as, refused: (err as Error).message });
@@ -724,7 +724,7 @@ export class Explorer {
       if (this.ac.signal.aborted) return;
       const read = async (k: "a" | "b" | "c" | "anon") => {
         const token = k === "anon" ? undefined : actorToken(this.options, k);
-        const cookie = k === "anon" ? undefined : sessionCookie(((this.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[k]);
+        const cookie = k === "anon" ? undefined : sessionCookie(((this.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[k], Date.now(), url, this.d.config.scope.stagingUrl);
         try { const r = await safeFetch(url, this.scope, { headers: { accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, maxBytes: 64 * 1024 }); return { status: r.status, body: r.body }; }
         catch { return { status: 0, body: "" }; }
       };

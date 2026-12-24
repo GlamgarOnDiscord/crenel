@@ -515,7 +515,7 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   const token = actorToken(env.options, actor);
   if (actor && actor !== "anon" && !actorCred(env.options, actor)) throw new Error(`no session for account ${actor.toUpperCase()}`);
   // A login that set a cookie next to its bearer needs both: the same session carries them together.
-  const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url) : undefined;
+  const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url, env.stagingUrl) : undefined;
   // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
   const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();

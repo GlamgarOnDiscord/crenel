@@ -20,7 +20,7 @@ import { login, type LoginSpec } from "../checks/session.js";
 import type { Scope } from "../core/scope.js";
 import type { CheckContext } from "../core/types.js";
 
-export interface SessionAccount { token?: string; login?: LoginSpec }
+export interface SessionAccount { token?: string; cookie?: string; login?: LoginSpec }
 interface Held { token: string; cookie?: string; exp?: number; cred: string; origin: string }
 
 const held = new WeakMap<LoginSpec, Held>();
@@ -68,13 +68,16 @@ export function sessionCredential(acc: SessionAccount | undefined, now = Date.no
   return c ? `cookie ${c}` : undefined;
 }
 
-/** The cookie the account's login set next to its bearer, if any (never for a declared token). */
-export function sessionCookie(acc: SessionAccount | undefined, now = Date.now(), url?: string): string | undefined {
+/** The account's session cookie (never for a declared token): the one its login set, else the one the config
+ *  declares (accounts.<x>.cookie, a session the operator took by hand, as the authorization matrix uses it). */
+export function sessionCookie(acc: SessionAccount | undefined, now = Date.now(), url?: string, home?: string): string | undefined {
   const h = acc?.token ? undefined : live(acc, now);
-  if (!h?.cookie) return undefined;
-  // A cookie belongs to the origin whose login set it: another declared host never receives it.
-  if (url) { try { if (new URL(url).origin !== h.origin) return undefined; } catch { return undefined; } }
-  return h.cookie;
+  const cookie = h?.cookie ?? (acc?.token ? undefined : acc?.cookie || undefined);
+  if (!cookie) return undefined;
+  // A cookie belongs to the origin whose login set it, and a declared one to the staging origin (`home`): another
+  // declared host never receives it.
+  if (url) { try { const own = h?.cookie ? h.origin : home ? new URL(home).origin : undefined; if (!own || new URL(url).origin !== own) return undefined; } catch { return undefined; } }
+  return cookie;
 }
 
 /** Drop the session a login obtained (after a proof changed the account's credentials). */
