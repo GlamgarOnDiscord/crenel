@@ -74,7 +74,7 @@ function fixture() {
         if (pw[user] === undefined || f.get("password") !== pw[user]) { res.writeHead(302, { location: u.pathname }); return res.end(); }
         const sid = `s${Math.random().toString(36).slice(2)}`;
         issued.set(sid, ids[user]!);
-        res.writeHead(302, { location: "/home", "set-cookie": `sid=${sid}; Path=/; HttpOnly; SameSite=${ss[1]![0]!.toUpperCase()}${ss[1]!.slice(1)}` });
+        res.writeHead(302, { location: "/home", "set-cookie": `sid=${sid}; Path=/; HttpOnly; SameSite=${ss[1]![0]!.toUpperCase()}${ss[1]!.slice(1)}${ss[1] === "none" ? "; Secure" : ""}` });
         return res.end();
       }
       // Notes an account writes and reads back. /notes asks for the session and nothing else; /token-notes also for
@@ -472,7 +472,7 @@ test("csrf: SameSite and a bearer session decide what a browser sends from anoth
     const strict = await validateClaim(claim("explore.csrf", note), formLoginAt(env, "/strict-session"));
     assert.equal(strict.state, "unproven", strict.reason);
     assert.equal(strict.refuted, true);
-    assert.match(strict.reason, /SameSite keeps sid back/);
+    assert.match(strict.reason, /keeps back sid \(SameSite=Strict\)/);
     assert.equal((await validateClaim(claim("explore.csrf", byGet), formLoginAt(env, "/strict-session"))).refuted, true);
     // Lax keeps the cookie back on a POST and lets it go with a GET that writes.
     assert.equal((await validateClaim(claim("explore.csrf", note), formLoginAt(env, "/lax-session"))).refuted, true);

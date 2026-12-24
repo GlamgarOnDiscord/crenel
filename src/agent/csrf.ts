@@ -16,45 +16,112 @@ export const FOREIGN_ORIGIN = "https://crenel-cross-site.invalid";
 /** The body types a form can send. Anything else needs a preflight the foreign page does not pass by itself. */
 export const SIMPLE_TYPES = ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"] as const;
 
+/** A host a browser trusts as it trusts https: a Secure cookie goes there over plain http too. */
+const LOOPBACK = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
+
 /**
- * The cookies of a login's answer that a browser adds to a request made from another site: every one for a
- * SameSite=None cookie or one with no attribute, a Lax one only on a GET, a Strict one never. `unset` names the
- * cookies sent for want of an attribute (a browser that defaults to Lax keeps those back on a POST after two
- * minutes), `withheld` the ones SameSite keeps back. Pure.
+ * The cookies of a login's answer (set by `from`, the login's URL) that a browser adds to a request for `to` made
+ * from another site. A cookie goes only where it applies: its host or Domain, its Path, and https (or a loopback
+ * host) when it is Secure. Then SameSite decides: None or no attribute goes, Lax only on a GET, Strict never.
+ * `unset` names the cookies sent for want of an attribute (a browser that defaults to Lax keeps those back on a
+ * POST after two minutes), `withheld` the ones kept back and why, `unsure` the SameSite=None cookies without
+ * Secure, which the browsers that enforce the rule drop and the others send everywhere: those are not sent. Pure.
  */
-export function crossSiteCookies(setCookies: string[], method: "GET" | "POST"): { cookie: string; unset: string[]; withheld: string[] } {
-  const sent = new Map<string, string>(), unset = new Set<string>(), withheld = new Set<string>();
+export function crossSiteCookies(setCookies: string[], method: "GET" | "POST", from: string, to: string): { cookie: string; unset: string[]; withheld: string[]; unsure: string[] } {
+  const src = new URL(from), dst = new URL(to);
+  const cut = src.pathname.lastIndexOf("/"), defaultPath = cut > 0 ? src.pathname.slice(0, cut) : "/";
+  const under = (path: string) => dst.pathname === path || (dst.pathname.startsWith(path) && (path.endsWith("/") || dst.pathname[path.length] === "/"));
+  const within = (host: string, domain: string) => host === domain || host.endsWith(`.${domain}`);
+  const trusted = dst.protocol === "https:" || LOOPBACK.test(dst.hostname);
+  const sent = new Map<string, string>(), unset = new Set<string>(), withheld = new Map<string, string>(), unsure = new Set<string>();
   for (const sc of setCookies) {
     const [pair = "", ...attrs] = sc.split(";");
     const eq = pair.indexOf("=");
     if (eq <= 0) continue;
     const name = pair.slice(0, eq).trim(), value = pair.slice(eq + 1).trim();
-    sent.delete(name); unset.delete(name); withheld.delete(name);
-    if (!value || attrs.some((a) => /^\s*max-age\s*=\s*(0|-\d+)\s*$/i.test(a) || /^\s*expires\s*=\s*thu, 01 jan 1970/i.test(a))) continue;
-    const same = attrs.map((a) => /^\s*samesite\s*=\s*(\w+)\s*$/i.exec(a)?.[1]?.toLowerCase()).find((x) => x);
-    if (same === "strict" || (same === "lax" && method !== "GET")) { withheld.add(name); continue; }
+    const attr = (key: string) => attrs.map((a) => new RegExp(`^\\s*${key}\\s*=\\s*(.*?)\\s*$`, "i").exec(a)?.[1]).find((x) => x !== undefined);
+    sent.delete(name); unset.delete(name); withheld.delete(name); unsure.delete(name);
+    if (!value || /^(0|-\d+)$/.test(attr("max-age") ?? "") || /^thu, 01 jan 1970/i.test(attr("expires") ?? "")) continue;
+    const domain = attr("domain")?.replace(/^\./, "").toLowerCase(), path = attr("path"), secure = attrs.some((a) => a.trim().toLowerCase() === "secure");
+    // A Domain the login's own host is not under is dropped when it is set; a cookie without one goes back to that host alone.
+    if (domain ? !within(src.hostname, domain) : false) continue;
+    if (domain ? !within(dst.hostname, domain) : dst.hostname !== src.hostname) { withheld.set(name, "not for this host"); continue; }
+    if (!under(path?.startsWith("/") ? path : defaultPath)) { withheld.set(name, "not for this path"); continue; }
+    if (secure && !trusted) { withheld.set(name, "Secure, over plain http"); continue; }
+    const same = attr("samesite")?.toLowerCase();
+    if (same === "none" && !secure) { unsure.add(name); continue; }
+    if (same === "strict" || (same === "lax" && method !== "GET")) { withheld.set(name, `SameSite=${same === "strict" ? "Strict" : "Lax"}`); continue; }
     sent.set(name, value);
     if (same !== "none" && same !== "lax") unset.add(name);
   }
-  return { cookie: [...sent].map(([k, v]) => `${k}=${v}`).join("; "), unset: [...unset], withheld: [...withheld] };
+  return { cookie: [...sent].map(([k, v]) => `${k}=${v}`).join("; "), unset: [...unset], withheld: [...withheld].map(([k, why]) => `${k} (${why})`), unsure: [...unsure] };
 }
 
-/** A value that reads as a secret a page gave its form: long, one run of token characters, letters and digits mixed. */
-const tokenish = (v: string): boolean => /^[A-Za-z0-9+/_=.:-]{16,}$/.test(v) && /[0-9]/.test(v) && /[A-Za-z]/.test(v);
+/** A field whose name says it holds what a page gives its own forms. */
+const TOKEN_NAME = /csrf|xsrf|token|nonce|authenticity|secret|signature|(?:sess(?:ion)?|form|api|auth)[_-]?(?:key|id)/i;
+/** A value that reads as a secret or an identifier a page gave its form: long, one run of token characters, not a plain word. */
+const tokenish = (v: string): boolean => /^[A-Za-z0-9+/_=.:%~-]{16,}$/.test(v) && (/[0-9]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v)));
+/** What a foreign page cannot be taken to know: a value under a token's name whatever its shape, or one that reads as a token under any name. */
+const unknowable = (key: string, value: string): boolean => value !== "" && (TOKEN_NAME.test(key) || tokenish(value));
+type Random = (length: number) => string;
 
 /**
- * The fields of the forged form: `unique` goes where the claim wrote __UNIQUE__, and a value that reads as an
- * anti-forgery token is replaced by `random` of the same length, since a foreign page does not know it. Pure.
+ * The fields of the forged form: `unique` goes where the claim wrote __UNIQUE__, and a value the foreign page
+ * cannot be taken to know (by its field's name or by its shape) is replaced by `random` of the same length.
+ * Replacing too much only costs a proof; replacing too little would grant one. What stays out of reach: a short
+ * token under a name that does not say what it is. Pure.
  */
-export function forgedFields(fields: [string, string][], unique: string, random: (length: number) => string): { fields: [string, string][]; replaced: string[] } {
+export function forgedFields(fields: [string, string][], unique: string, random: Random): { fields: [string, string][]; replaced: string[] } {
   const replaced: string[] = [];
   const out = fields.map(([k, v]): [string, string] => {
     if (v.includes("__UNIQUE__")) return [k, v.split("__UNIQUE__").join(unique)];
-    if (!tokenish(v)) return [k, v];
+    if (!unknowable(k, v)) return [k, v];
     replaced.push(k);
     return [k, random(v.length)];
   });
   return { fields: out, replaced };
+}
+
+/**
+ * The forged URL: the same replacement in its query, and in its path for a segment that reads as a token. The
+ * scheme and the host are left alone. Pure.
+ */
+export function forgedUrl(url: string, unique: string, random: Random): { url: string; replaced: string[] } {
+  const m = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)?([^?#]*)(?:\?([^#]*))?/i.exec(url)!;
+  const replaced: string[] = [];
+  const raw = (x: string) => { try { return decodeURIComponent(x); } catch { return x; } };
+  const path = (m[2] ?? "").split("/").map((seg) => (seg.includes("__UNIQUE__") ? seg.split("__UNIQUE__").join(unique) : tokenish(raw(seg)) ? (replaced.push("a segment of the path"), random(seg.length)) : seg)).join("/");
+  const query = m[3] === undefined ? "" : `?${m[3].split("&").map((pair) => {
+    const eq = pair.indexOf("="), k = eq < 0 ? pair : pair.slice(0, eq), v = eq < 0 ? "" : pair.slice(eq + 1);
+    if (v.includes("__UNIQUE__")) return `${k}=${v.split("__UNIQUE__").join(unique)}`;
+    if (!unknowable(raw(k), raw(v))) return pair.split("__UNIQUE__").join(unique);
+    replaced.push(raw(k));
+    return `${k}=${random(raw(v).length)}`;
+  }).join("&")}`;
+  return { url: `${m[1] ?? ""}${path}${query}`, replaced };
+}
+
+/**
+ * The forged plain-text body. A JSON document is walked to its leaves; any other text has the value after a
+ * token's name replaced, and every run that reads as a token wherever it stands. Pure.
+ */
+export function forgedText(text: string, unique: string, random: Random): { text: string; replaced: string[] } {
+  const replaced = new Set<string>();
+  let doc: unknown;
+  try { doc = JSON.parse(text); } catch { doc = undefined; }
+  if (doc !== null && typeof doc === "object") {
+    const walk = (x: unknown, key: string): unknown => {
+      if (typeof x === "string") return x.includes("__UNIQUE__") ? x.split("__UNIQUE__").join(unique) : unknowable(key, x) ? (replaced.add(key), random(x.length)) : x;
+      if (typeof x === "number") return TOKEN_NAME.test(key) ? (replaced.add(key), 0) : x;
+      if (Array.isArray(x)) return x.map((y) => walk(y, key));
+      return x && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, walk(v, k)])) : x;
+    };
+    return { text: JSON.stringify(walk(doc, "")), replaced: [...replaced] };
+  }
+  const out = text.split("__UNIQUE__").map((part) => part
+    .replace(/([\w.[\]-]*(?:csrf|xsrf|token|nonce|authenticity|secret|signature|(?:sess(?:ion)?|form|api|auth)[_-]?(?:key|id))[\w.[\]-]*)(["']?\s*[=:]\s*["']?)([^&\s"',;]+)/gi, (_all, k: string, sep: string, v: string) => { replaced.add(k); return `${k}${sep}${random(v.length)}`; })
+    .replace(/[A-Za-z0-9+/_.%~-]{16,}/g, (run) => (tokenish(run) ? (replaced.add("a value of the text"), random(run.length)) : run))).join(unique);
+  return { text: out, replaced: [...replaced] };
 }
 
 export interface Read { status: number; control: boolean; forged: boolean }
@@ -68,6 +135,7 @@ export function csrfOracle(input: {
   cookie: string;
   unset: string[];
   withheld: string[];
+  unsure: string[];
   /** The account's own read: before anything, after the write with no cookie, after the forged write. */
   before: Read;
   afterControl: Read;
@@ -79,15 +147,19 @@ export function csrfOracle(input: {
   if (method !== "GET" && method !== "POST") return { verdict: "lead", reason: `a page of another site cannot send a ${method} without the server's leave (a preflight): not a forgery by itself` };
   const type = (input.contentType ?? "").split(";")[0]!.trim().toLowerCase();
   if (method === "POST" && !(SIMPLE_TYPES as readonly string[]).includes(type)) return { verdict: "lead", reason: `a page of another site cannot send a ${type || "typeless"} body without a preflight: only a form or plain text` };
-  if (!input.cookie) return { verdict: "refuted", reason: `a browser adds no session cookie to a cross-site ${method}${input.withheld.length ? `: SameSite keeps ${input.withheld.join(", ")} back` : ""}` };
+  const dropped = `${input.unsure.join(", ")} is SameSite=None without Secure: the browsers that enforce the rule drop such a cookie, the others send it from any site, so it was not sent`;
+  if (!input.cookie && input.unsure.length) return { verdict: "lead", reason: `${dropped}; check by hand` };
+  if (!input.cookie) return { verdict: "refuted", reason: `a browser adds no session cookie to a cross-site ${method}${input.withheld.length ? `: it keeps back ${input.withheld.join(", ")}` : ""}` };
   if (!ok2xx(input.before.status)) return { verdict: "lead", reason: `the account cannot read the page that shows the write (HTTP ${input.before.status}): no way to see it` };
   if (input.before.control || input.before.forged) return { verdict: "lead", reason: "the value to write is already in the account's read: nothing to compare" };
-  if (input.afterControl.control) return { verdict: "open", reason: "the same write with no cookie at all leaves its value: this route writes for anyone, which is not a forgery" };
+  // The cookieless write counts whenever its value shows, also when it shows late, in the last read.
+  if (input.afterControl.control || input.after.control) return { verdict: "open", reason: "the same write with no cookie at all leaves its value: this route writes for anyone, which is not a forgery" };
   if (!ok2xx(input.afterControl.status) || !ok2xx(input.after.status)) return { verdict: "lead", reason: `the account's read failed during the proof (HTTP ${ok2xx(input.afterControl.status) ? input.after.status : input.afterControl.status}): inconclusive` };
   if (input.after.forged) {
     const lax = input.unset.length ? `; ${input.unset.join(", ")} has no SameSite attribute: a browser that defaults to Lax sends it on such a ${method} only within two minutes of setting it, the others always` : "";
-    return { verdict: "proven", reason: `a ${method} sent as a page of another site sends it (foreign Origin, ${method === "GET" ? "no body" : type}, no header of its own, only the cookies a browser adds cross-site, no token it could not know) left its value in the account's own read, while the same request with no cookie left none${lax}` };
+    return { verdict: "proven", reason: `a ${method} sent as a page of another site sends it (${method === "GET" ? "a navigation with a foreign Referer, no body" : `foreign Origin, ${type}`}, no header of its own, only the cookies a browser adds cross-site, no token it could not know) left its value in the account's own read, while the same request with no cookie left none${lax}` };
   }
+  if (input.unsure.length) return { verdict: "lead", reason: `the forged ${method} was answered ${input.forgedStatus} and left nothing, but ${dropped}` };
   if (REFUSED.has(input.forgedStatus)) return { verdict: "refuted", reason: `the forged ${method} was answered ${input.forgedStatus} and left nothing in the account's read` };
   return { verdict: "lead", reason: `the forged ${method} was answered ${input.forgedStatus} but its value is not in the account's read: refused, or written where this read does not show` };
 }
