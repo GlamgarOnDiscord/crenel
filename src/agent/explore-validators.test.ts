@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { controlUrl, isTimeout, probeBreaker, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
+import { controlUrl, isTimeout, probeBreaker, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -828,6 +828,34 @@ test("injection: markup reflected in an attribute is proven only when the quote 
     const comment = await at("/in-comment");
     assert.equal(comment.state, "proven", comment.reason);
     assert.match(comment.reason, /closes the HTML comment/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a claim that names its family sends that family's probes only, and proves no more than without it", async () => {
+  let n = 0;
+  const srv = createServer((req, res) => {
+    n++;
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("q") ?? "";
+    res.writeHead(200, { "content-type": "text/html" });
+    // One page prints the value as markup, the other escapes it.
+    res.end(u.pathname === "/hello" ? `<p>hello ${v}</p>` : `<p>hello ${v.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</p>`);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-kind-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const all = await validateClaim(claim("explore.injection", { url: "/hello?q=1", param: "q" }), env);
+    const sweep = n; n = 0;
+    assert.equal(all.state, "proven", all.reason);
+    const xss = await validateClaim(claim("explore.injection", { url: "/hello?q=1", param: "q", kind: "xss" }), env);
+    assert.equal(xss.state, "proven", xss.reason);
+    assert.equal(xss.reason, all.reason, "the same proof, from the same oracle");
+    assert.ok(n <= INJECTION_KIND_COST.xss && n * 5 < sweep, `${n} requests with the family named, ${sweep} without`);
+    const wrong = await validateClaim(claim("explore.injection", { url: "/hello?q=1", param: "q", kind: "template" }), env);
+    assert.equal(wrong.state, "unproven");
+    assert.match(wrong.reason, /Only the template probes were sent/);
+    for (const kind of INJECTION_KINDS) assert.equal((await validateClaim(claim("explore.injection", { url: "/safe?q=1", param: "q", kind }), env)).state, "unproven", kind);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

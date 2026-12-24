@@ -942,11 +942,16 @@ export function probeBreaker(name: string): { run<T>(send: () => Promise<T>): Pr
   };
 }
 
+/** The families of probes an injection claim may ask for by name (detail.kind), and what each reserves of the request budget. */
+export const INJECTION_KINDS = ["sql", "nosql", "xss", "template", "command", "code"] as const;
+export type InjectionKind = (typeof INJECTION_KINDS)[number];
+export const INJECTION_KIND_COST: Record<InjectionKind, number> = { sql: 42, nosql: 16, xss: 4, template: 5, command: 11, code: 16 };
+
 const exploreInjectionValidator: Validator = {
   class: "explore.injection",
   name: "injection (generic oracle: differential, reflection, computation)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; value?: unknown; as?: unknown; gql?: unknown; bodyTemplate?: unknown; body?: unknown; timing?: unknown };
+    const d = claim.detail as { kind?: unknown; url?: unknown; param?: unknown; where?: unknown; method?: unknown; value?: unknown; as?: unknown; gql?: unknown; bodyTemplate?: unknown; body?: unknown; timing?: unknown };
     const no = (reason: string, ev?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence: ev });
     const gql = typeof d.gql === "string" && d.gql.includes("__INJECT__") ? d.gql : null;
     const hasParam = typeof d.param === "string" && d.param.length > 0;
@@ -986,11 +991,15 @@ const exploreInjectionValidator: Validator = {
     };
     const ev = (what: string): Evidence => ({ request: `${tplOnly ? (typeof d.method === "string" ? d.method : "POST") : (base.method ?? "GET")} ${pathOnly(url0)} (${tplOnly ? template : `${pname}=…`})`, response: what });
     const leads: string[] = [];
+    // detail.kind names one family of probes: only its probes are sent, for a fraction of the requests. The oracles
+    // decide as they do without it; a wrong kind proves nothing, it never proves more.
+    const kind = typeof d.kind === "string" && (INJECTION_KINDS as readonly string[]).includes(d.kind) ? d.kind as InjectionKind : null;
+    const want = (...k: InjectionKind[]) => !kind || k.includes(kind);
 
     // Multi-field JSON (e.g. a login {user, pass:"__INJECT__"}): the model gives a
     // full body with the quoted marker "__INJECT__" at the injectable field; the
     // validator substitutes an operator object there. Keeps the other fields intact.
-    if (template) {
+    if (template && want("nosql")) {
       try {
         const sub = (v: unknown) => template.replace('"__INJECT__"', JSON.stringify(v));
         const jtSend = (v: unknown) => probe({ url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: sub(v), as: actor }, url0);
@@ -1022,7 +1031,7 @@ const exploreInjectionValidator: Validator = {
     // 1. SQL injection — boolean/error differential (strongest, hardest to fake).
     // Try standard breakout contexts (string with different closers, and numeric):
     // generic SQLi technique, not a signature for any target. First clean proof wins.
-    try {
+    if (want("sql")) try {
       const baseline0 = await fetchWith(baseVal);
       // A page that changes by itself (a form token issued at every response) never answers twice the same: the
       // baseline is asked again, and what differs between the two without a cause is masked in every answer compared.
@@ -1083,7 +1092,7 @@ const exploreInjectionValidator: Validator = {
 
     // 1b. The same differential where the value lands in a server-side expression instead of SQL (a MongoDB $where, a
     // filter evaluated as JavaScript): that language's closers and operators, TRUE written twice (inject.ts).
-    try {
+    if (want("nosql", "code")) try {
       for (const q of ["'", '"', ""]) {
         const cond = (op: string, l: string, r: string) => `${baseVal}${q} ${op} ${q}${l}${q}==${q}${r}`;
         const truthy = still(await fetchWith(cond("||", "1", "1")));
@@ -1100,7 +1109,7 @@ const exploreInjectionValidator: Validator = {
 
     // 2. Reflected XSS — unescaped markup.
     let reflected: ClaimVerdict | null = null;
-    try {
+    if (want("xss")) try {
       const t = nonce(pname);
       let res = await fetchWith(`<svg/onload=1>${t}`);
       let r = xssOracle({ token: t, body: res.body, status: res.status });
@@ -1125,7 +1134,7 @@ const exploreInjectionValidator: Validator = {
     } catch (e) { leads.push(`xss probe failed: ${(e as Error).message}`); }
 
     // 3. Template / expression injection — a computation the server performed.
-    for (const form of ["${N}", "{{N}}", "#{N}", "<%= N %>"]) {
+    if (want("template")) for (const form of ["${N}", "{{N}}", "#{N}", "<%= N %>"]) {
       try {
         const t = nonce(pname + form);
         const res = await fetchWith(`${t}${form.replace("N", "7*7")}`);
@@ -1138,7 +1147,7 @@ const exploreInjectionValidator: Validator = {
     // 4. OS command injection — the shell computed an arithmetic tied to the nonce.
     // Generic shell break-outs (not a signature); $((7*7)) is evaluated to 49 only
     // if the value reaches a shell. The template oracle proves nonce+"49" adjacency.
-    for (const form of [`; echo T$((7*7))`, `| echo T$((7*7))`, `$(echo T$((7*7)))`, `\`echo T$((7*7))\``, `&& echo T$((7*7))`]) {
+    if (want("command")) for (const form of [`; echo T$((7*7))`, `| echo T$((7*7))`, `$(echo T$((7*7)))`, `\`echo T$((7*7))\``, `&& echo T$((7*7))`]) {
       try {
         const t = nonce(pname + form);
         const res = await fetchWith(`${baseVal}${form.replace("T", t)}`);
@@ -1149,7 +1158,7 @@ const exploreInjectionValidator: Validator = {
     }
 
     // 4b. Code evaluation (above).
-    { const code = await codeEval(); if (code) return code; }
+    if (want("command", "code")) { const code = await codeEval(); if (code) return code; }
 
     if (reflected) return reflected;
 
@@ -1158,7 +1167,7 @@ const exploreInjectionValidator: Validator = {
     // or form body (param[$ne]=…, falsy param[$eq]=<fresh nonce>), or an operator
     // object in a JSON body (falsy {$in: []}, which matches nothing). Generic
     // document-store technique; the boolean differential or a new parse error decides.
-    if (gql === null && hasParam && !inPath) {
+    if (want("nosql") && gql === null && hasParam && !inPath) {
       const imp = `crenel-${nonce(pname)}`;
       if (where !== "json") {
         const opSend = (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); return probe({ ...req, as: actor }, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); };
@@ -1182,7 +1191,7 @@ const exploreInjectionValidator: Validator = {
     // 6. Time-based blind SQLi (opt-in: detail.timing true). A matched fast/slow pair
     // at the same point; the oracle needs clean separation, so a slow endpoint cannot
     // fool it. Only when the model asks, since it adds seconds of latency per context.
-    if (d.timing === true && (hasParam || inPath)) {
+    if (want("sql") && d.timing === true && (hasParam || inPath)) {
       const sleepMs = 1500, samples = 3;
       // Fast uses sleep(0), slow uses sleep(1.5s); same shape, so latency cancels.
       const forms: Array<{ fast: string; slow: string }> = [
@@ -1204,7 +1213,8 @@ const exploreInjectionValidator: Validator = {
     }
     if (breaker.halted()) return no(`not tested to the end: ${breaker.halted()}`, ev(leads.slice(0, 2).join(" | ")));
     if (limited) return no(`a rate limiter answered (HTTP ${limited}) while the probes were sent: nothing can be concluded from them. Replay this claim later, once the limit has passed`);
-    return no(leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)", ev(leads.slice(0, 2).join(" | ")));
+    const only = kind ? ` Only the ${kind} probes were sent (detail.kind): submit it without kind to send every family.` : "";
+    return no((leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)") + only, ev(leads.slice(0, 2).join(" | ")));
   },
 };
 
