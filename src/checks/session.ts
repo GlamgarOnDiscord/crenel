@@ -167,12 +167,13 @@ export function extraFields(spec: Pick<LoginSpec, "extra" | "extraEnv">, env: No
   return out;
 }
 
-export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number; location?: string; /** The Location header as sent, host included. */ locationRaw?: string; /** The page or the document the login answered with. */ body: string; /** Its Set-Cookie headers, attributes included. */ setCookie: string[] }> {
+/** `cookie` is what the browser already holds when the form is sent (a visitor's cookie, for a fixation proof). */
+export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env, cookie?: string): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number; location?: string; /** The Location header as sent, host included. */ locationRaw?: string; /** The page or the document the login answered with. */ body: string; /** Its Set-Cookie headers, attributes included. */ setCookie: string[] }> {
   const fields = { ...extraFields(spec, env), [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
   const form = spec.format === "form";
   const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(nested(fields));
   const t0 = Date.now();
-  const res = await safeFetch(loginUrl(ctx, spec), ctx.scope, { method: "POST", body, followRedirects: false, headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*" } });
+  const res = await safeFetch(loginUrl(ctx, spec), ctx.scope, { method: "POST", body, followRedirects: false, headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*", ...(cookie ? { cookie } : {}) } });
   // Where the login sends the browser (path and query: /login?error=1 is not /login): on a form login, often all
   // that tells a session from a refusal.
   let location: string | undefined;
