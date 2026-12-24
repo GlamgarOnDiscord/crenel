@@ -206,6 +206,9 @@ test("injection: the name of a parameter, marked in the query with no parameter 
     // A parameter named as well keeps its meaning: the placeholder is then not where the value goes.
     const named = await validateClaim(claim("explore.injection", { url: "/safe-board?col[team]=1", param: "col[team]", value: "1", kind: "sql" }), env);
     assert.equal(named.state, "unproven", named.reason);
+    // A fragment is never sent: a marker there names no place of the request, and nothing is probed.
+    const frag = await validateClaim(claim("explore.injection", { url: "/board?col[team]=1#__INJECT__", value: "team", kind: "sql" }), env);
+    assert.match(frag.reason, /need detail\.param/);
   });
 });
 
