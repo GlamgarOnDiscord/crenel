@@ -1324,6 +1324,44 @@ test("graphql: a server with field suggestions on is proven", async () => {
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("graphql: an endpoint behind a session is probed as the account the claim names", async () => {
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    if (u.pathname !== "/graphql" || req.method !== "POST") { res.writeHead(404); res.end("{}"); return; }
+    if (req.headers.authorization !== "Bearer tok-a") { res.writeHead(401, { "content-type": "application/json" }); res.end(JSON.stringify({ error: "token required" })); return; }
+    let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+      let q = ""; try { q = JSON.parse(c).query ?? ""; } catch { /* */ }
+      res.writeHead(200, { "content-type": "application/json" });
+      if (/__typenam|__schem/.test(q)) res.end(JSON.stringify({ errors: [{ message: 'Cannot query field. Did you mean "__typename"?' }] }));
+      else res.end(JSON.stringify({ data: {} }));
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-gqls-"));
+  try {
+    const env: ValidatorEnv = {
+      scope: new Scope({ allowedHosts: ["127.0.0.1", "localhost"], allowPrivate: true, stagingUrl: base }),
+      projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { token: "tok-a" } } } },
+    };
+    // Without an account the endpoint refuses, and the verdict says how to ask again.
+    const bare = await validateClaim(claim("explore.graphql", { url: "/graphql" }), env);
+    assert.equal(bare.state, "unproven");
+    assert.match(bare.reason, /HTTP 401.*detail\.as/);
+    const v = await validateClaim(claim("explore.graphql", { url: "/graphql", as: "a" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /as account A/);
+    assert.ok(!JSON.stringify(v).includes("tok-a"), "no token in the verdict");
+    // Refused as an account too: the verdict still names it.
+    env.options = { "authz-matrix": { accounts: { a: { token: "tok-other" } } } };
+    assert.match((await validateClaim(claim("explore.graphql", { url: "/graphql", as: "a" }), env)).reason, /did not answer as GraphQL as account A \(HTTP 401\)/);
+    env.options = { "authz-matrix": { accounts: { a: { token: "tok-a" } } } };
+    // An account with no session is said so, and the session never leaves the staging origin.
+    assert.match((await validateClaim(claim("explore.graphql", { url: "/graphql", as: "b" }), env)).reason, /no session for account B/);
+    assert.match((await validateClaim(claim("explore.graphql", { url: base.replace("127.0.0.1", "localhost") + "/graphql", as: "a" }), env)).reason, /stagingUrl's origin only/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("graphql: query batching (every operation answered) is proven", async () => {
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
@@ -1900,6 +1938,11 @@ test("jwt-forge: a server that reads the claims and checks no signature is prove
     const admin = await validateClaim(claim("explore.jwt-forge", { url: "/loose/admin", as: "a", override: { admin: true } }), env);
     assert.equal(admin.state, "proven", admin.reason);
     assert.match(admin.reason, /account's own token is refused \(HTTP 403\)/);
+    // The evidence names the request that was accepted: the changed claims, not a wrong signature on the old ones.
+    assert.match(admin.evidence?.request ?? "", /its claims changed \(admin\)/);
+    assert.doesNotMatch(me.evidence?.request ?? "", /claims changed/);
+    // An override that changes nothing is the account's own token: no changed claim, nothing proven by it.
+    assert.equal((await validateClaim(claim("explore.jwt-forge", { url: "/loose/admin", as: "a", override: { admin: false } }), env)).state, "unproven");
     // The same gate without a claim to change: nothing to try, and nothing proven.
     assert.equal((await validateClaim(claim("explore.jwt-forge", { url: "/loose/admin", as: "a" }), env)).state, "unproven");
     // A server that checks the signature, and one that takes any bearer: never proven.

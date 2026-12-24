@@ -41,7 +41,7 @@ import { stackTrace, traceOracle } from "./trace.js";
 import { ADDRESS_HEADERS, bypassOracle, throttled, type ThrottleResp } from "./throttle.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
-import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
+import { ensureSessions, forgetSession, holdSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
 import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
@@ -1857,7 +1857,14 @@ const exploreTakeoverValidator: Validator = {
     } catch { restored = false; }
     // The victim's held session may have been revoked by the change: the next probe logs in again.
     forgetSession(spec);
-    const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`;
+    // A change the proof could not undo (a one-time code, a write that works once) leaves the declared password
+    // useless, and every later proof of the run would lose this account. The proof knows the value it set: the
+    // session that value opens is held until it expires (it cannot be renewed, the declared login being dead).
+    // An account that also declares a token keeps sending that token, which comes first: nothing is held for it.
+    let kept = false;
+    const declaresToken = !!(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[victim] as { token?: string } | undefined)?.token;
+    if (!restored && !declaresToken) { try { kept = holdSession(spec, await tryLogin(fresh), env.stagingUrl); } catch { /* the account is lost for this run */ } }
+    const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand${kept ? " (the session the proof's value opens is kept until it expires)" : ""}`;
     if (failure || !res) return no(`the proof could not finish (${failure || "no answer to the write"})${restoreNote}`);
     const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
     const by = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
@@ -2454,27 +2461,38 @@ const exploreRedirectValidator: Validator = {
 // off). Universal near-miss probes of __typename; a "Did you mean" in a parsed
 // GraphQL error proves it. Read-only (a query-only POST); the probes stop at the
 // first response that is not GraphQL. In active mode, query batching too.
+// An endpoint behind a session is probed as the account the claim names (`as`).
 // Generic protocol behaviour. See graphql.test.ts.
 const exploreGraphqlValidator: Validator = {
   class: "explore.graphql",
   name: "GraphQL disclosure (field suggestions, query batching)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown };
+    const d = claim.detail as { url?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     if (typeof d.url !== "string") return no("need detail.url (the GraphQL endpoint)");
     const url = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url)) return no("off-scope host");
+    // An endpoint behind a session answers 401 to a bare probe: the probes go as the account the claim names.
+    const actor = parseActor(d.as) ?? "anon";
+    if (actor !== "anon" && (!env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin)) return no("an account's session goes to the declared stagingUrl's origin only");
+    const who = actor === "anon" ? "" : ` as account ${actor.toUpperCase()}`;
+    const post = (body: string): Promise<SafeResponse> => actor === "anon"
+      ? safeFetch(url, env.scope, { method: "POST", headers: { "content-type": "application/json" }, body, maxBytes: 128 * 1024 })
+      : sendAs({ url, method: "POST", headers: { "content-type": "application/json" }, body, as: actor }, actor, env, url);
     let lead: string | undefined;
     for (const probe of SUGGESTION_PROBES) {
       try {
-        const r = await safeFetch(url, env.scope, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: probe }), maxBytes: 128 * 1024 });
+        const r = await post(JSON.stringify({ query: probe }));
         const o = graphqlSuggestionsOracle({ status: r.status, body: r.body });
-        if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL field suggestions at ${pathOnly(url)}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} ${probe}`, response: o.reason }, ceiling: "low" };
+        if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL field suggestions at ${pathOnly(url)}${who}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} ${probe}${who}`, response: o.reason }, ceiling: "low" };
         if (o.verdict === "lead") lead = o.reason;
         // Not a GraphQL answer: the endpoint does not speak GraphQL, the other probes would only hit a REST route.
-        else return no(`${pathOnly(url)} did not answer as GraphQL (HTTP ${r.status}): no more probes sent`);
-      } catch (e) { lead = `probe failed: ${(e as Error).message}`; }
+        else return no(`${pathOnly(url)} did not answer as GraphQL${who} (HTTP ${r.status}): no more probes sent${actor === "anon" && (r.status === 401 || r.status === 403) ? "; an endpoint behind a session is probed as an account: name it in detail.as" : ""}`);
+      } catch (e) {
+        if (/^no session for account/.test((e as Error).message)) return no((e as Error).message);
+        lead = `probe failed: ${(e as Error).message}`;
+      }
     }
     // Query batching (needs active mode: a JSON array body is not a read). A batch
     // of N identical queries that runs as N successful results proves batching is accepted.
@@ -2482,13 +2500,13 @@ const exploreGraphqlValidator: Validator = {
       try {
         const n = 5;
         const batch = JSON.stringify(Array.from({ length: n }, () => ({ query: "{ __typename }" })));
-        const r = await safeFetch(url, env.scope, { method: "POST", headers: { "content-type": "application/json" }, body: batch, maxBytes: 128 * 1024 });
+        const r = await post(batch);
         const o = graphqlBatchOracle({ status: r.status, body: r.body, sent: n });
-        if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL query batching at ${pathOnly(url)}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} [${n}× { __typename }]`, response: o.reason }, ceiling: "medium" };
+        if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `GraphQL query batching at ${pathOnly(url)}${who}: ${o.reason}`, evidence: { request: `POST ${pathOnly(url)} [${n}× { __typename }]${who}`, response: o.reason }, ceiling: "medium" };
         if (o.verdict === "lead" && !lead) lead = o.reason;
       } catch (e) { if (!lead) lead = `batch probe failed: ${(e as Error).message}`; }
     }
-    return no(lead ?? "no GraphQL field suggestion or batching");
+    return no(`${lead ?? "no GraphQL field suggestion or batching"}${who}`);
   },
 };
 
@@ -2553,7 +2571,7 @@ async function acceptedForgery(token: string, url: string, scope: Scope, overrid
  * token, then the same token with a wrong signature (or, where the real token is refused, with the claims the model
  * asks for under the old signature). The three others are sent only when that second one is accepted.
  */
-async function unverifiedSignature(token: string, url: string, scope: Scope, override?: Record<string, unknown>): Promise<{ verdict: "proven" | "lead" | "denied"; reason: string } | null> {
+async function unverifiedSignature(token: string, url: string, scope: Scope, override?: Record<string, unknown>): Promise<{ verdict: "proven" | "lead" | "denied"; reason: string; gate: boolean } | null> {
   if (token.split(".").length !== 3 || typeof headerOf(token)?.alg !== "string") return null;
   const read = async (tok?: string) => { const r = await safeFetch(url, scope, { method: "GET", headers: tok ? { authorization: `Bearer ${tok}` } : {}, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
   const valid = await read(token);
@@ -2561,13 +2579,14 @@ async function unverifiedSignature(token: string, url: string, scope: Scope, ove
   if (gate && !override) return null;
   // A claim nobody reads changes the payload without changing who the token names.
   const changedToken = withClaims(token, gate ? override! : { crenel_probe: randomBytes(6).toString("hex") });
-  if (!changedToken) return null;
-  const verified = { verdict: "denied" as const, reason: "a token whose signature does not match is refused" };
+  // An override that changes nothing gives the account's own token back: there would be no changed claim to judge.
+  if (!changedToken || changedToken === token) return null;
+  const verified = { verdict: "denied" as const, reason: "a token whose signature does not match is refused", gate };
   const wrongSig = await read(corruptSig(token));
   if (!gate && !ok2xx(wrongSig.status)) return verified;
   const changed = await read(changedToken);
   if (gate && !ok2xx(changed.status)) return verified;
-  return jwtUnverifiedOracle({ anon: await read(), opaque: await read(`crenel-${randomBytes(12).toString("hex")}`), valid, wrongSig, changed });
+  return { ...jwtUnverifiedOracle({ anon: await read(), opaque: await read(`crenel-${randomBytes(12).toString("hex")}`), valid, wrongSig, changed }), gate };
 }
 
 const exploreJwtForgeValidator: Validator = {
@@ -2588,7 +2607,7 @@ const exploreJwtForgeValidator: Validator = {
     // A server that checks no signature accepts every forgery below AND its corrupted control: it is asked first.
     let unverified: Awaited<ReturnType<typeof unverifiedSignature>> = null;
     try { unverified = await unverifiedSignature(token, url, env.scope, override); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-    if (unverified?.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT signature not verified at ${pathOnly(url)}: ${unverified.reason}`, evidence: { request: `GET ${pathOnly(url)} with the account's token under a signature that does not match`, response: unverified.reason, control: `GET ${pathOnly(url)} without a token, and with a bearer that is not a token` }, ceiling: "critical" };
+    if (unverified?.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT signature not verified at ${pathOnly(url)}: ${unverified.reason}`, evidence: { request: unverified.gate ? `GET ${pathOnly(url)} with the account's token, its claims changed (${Object.keys(override ?? {}).join(", ")}) under the signature of the old ones` : `GET ${pathOnly(url)} with the account's token under a signature that does not match`, response: unverified.reason, control: `GET ${pathOnly(url)} without a token, and with a bearer that is not a token` }, ceiling: "critical" };
     const got = await acceptedForgery(token, url, env.scope, override, typeof d.jwksUrl === "string" ? d.jwksUrl : undefined);
     if ("token" in got) return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT forgery (${got.how}) at ${pathOnly(url)}: ${got.reason}`, evidence: { request: `GET ${pathOnly(url)} with a ${got.how} token`, response: got.reason }, ceiling: "critical" };
     if (got.none) return no("no forgery candidate (need an RSA token for confusion, an HS token for weak-secret, or any for alg:none)");

@@ -128,7 +128,8 @@ export function corruptSig(token: string): string {
   return token.slice(0, i + 1) + (token[i + 1] === "A" ? "B" : "A") + token.slice(i + 2);
 }
 
-/** The same token with claims added or changed and its signature left as it was: it no longer matches the payload. */
+/** The same token with claims added or changed and its signature left as it was: it no longer matches the payload.
+ *  Claims that change nothing give the token back as it was: the caller must check for that. */
 export function withClaims(jwt: string, claims: Record<string, unknown>): string | null {
   const parts = jwt.split("."), payload = payloadOf(jwt);
   if (parts.length !== 3 || !parts[2] || !payload) return null;
