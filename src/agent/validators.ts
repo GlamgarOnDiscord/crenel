@@ -507,7 +507,7 @@ export function actorMarker(options: Record<string, unknown>, actor: Actor): str
 }
 
 /** Send a model-described request as `actor`, through the scoped client. */
-export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl">, urlOverride?: string, own?: Record<string, string>): Promise<SafeResponse> {
+export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl">, urlOverride?: string, own?: Record<string, string>, followRedirects = true): Promise<SafeResponse> {
   const url = urlOverride ?? resolveExploreUrl(req.url, env.stagingUrl);
   if (!url) throw new Error(`not an http(s) URL: ${String(req.url).slice(0, 120)}`);
   // An account that declares a login flow is logged in (again) when its token is missing or about to expire.
@@ -519,7 +519,7 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
   const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
-  return safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024 });
+  return safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) });
 }
 
 const isReadRequest = (r: ExploreRequest, url: string) => {
@@ -1117,6 +1117,19 @@ const exploreInjectionValidator: Validator = {
   },
 };
 
+/** A request the model wrote itself, with one placeholder the validator fills: read from detail.request. Null when
+ *  the request has no url or does not carry the placeholder in its url or its body. */
+function requestTemplate(raw: unknown, placeholder: string): { url: string; method: string; write: boolean; headers?: Record<string, string>; body?: string; as?: unknown } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const t = raw as { url?: unknown; method?: unknown; headers?: unknown; body?: unknown; as?: unknown };
+  if (typeof t.url !== "string") return null;
+  const body = typeof t.body === "string" ? t.body : t.body && typeof t.body === "object" ? JSON.stringify(t.body) : undefined;
+  if (!t.url.includes(placeholder) && !(body ?? "").includes(placeholder)) return null;
+  const method = typeof t.method === "string" ? t.method.toUpperCase() : body !== undefined ? "POST" : "GET";
+  const headers = t.headers && typeof t.headers === "object" && !Array.isArray(t.headers) ? Object.fromEntries(Object.entries(t.headers as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string")) : undefined;
+  return { url: t.url, method, write: method !== "GET" && method !== "HEAD", headers, body, as: t.as };
+}
+
 /* ---------------- explore.ssrf ---------------- */
 // Proves SSRF out-of-band: the model points at a candidate parameter (REST or
 // GraphQL) that it thinks the server fetches; this validator stands up a listener
@@ -1126,18 +1139,24 @@ const exploreSsrfValidator: Validator = {
   class: "explore.ssrf",
   name: "ssrf (out-of-band callback)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; gql?: unknown; as?: unknown; callbackHost?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; gql?: unknown; as?: unknown; callbackHost?: unknown; request?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     const gql = typeof d.gql === "string" && /__INJECT__|__CALLBACK_URL__/.test(d.gql) ? d.gql : null;
-    if (typeof d.url !== "string") return no("need detail.url");
-    if (!gql && typeof d.param !== "string") return no("need detail.param (REST) or detail.gql with __INJECT__ or __CALLBACK_URL__ (GraphQL)");
-    const url0 = resolveExploreUrl(d.url, env.stagingUrl);
+    // A request of the model's own making (an XML entity, a serialized object, a webhook body): __CALLBACK_URL__ is
+    // where the listener's address goes. What is proven is the same: the server called it.
+    const tpl = requestTemplate(d.request, "__CALLBACK_URL__");
+    if (d.request !== undefined && !tpl) return no('detail.request needs a url and "__CALLBACK_URL__" (in its url or its body) where the callback address goes');
+    if (tpl?.write && !env.scope.allowActiveTesting) return no(`a ${tpl.method} needs allowActiveTesting`);
+    const target = tpl ? tpl.url.replace(/__CALLBACK_(URL|HOST|PORT)__/g, "x") : d.url;
+    if (typeof target !== "string") return no("need detail.url");
+    if (!tpl && !gql && typeof d.param !== "string") return no("need detail.param (REST) or detail.gql with __INJECT__ or __CALLBACK_URL__ (GraphQL)");
+    const url0 = resolveExploreUrl(target, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
     const opts = (env.options.explore as { ssrfCallbackHost?: string; ssrfCallbackPort?: number; ssrfCollectorUrl?: string } | undefined) ?? {};
     // The callback host is operator config only: never let a claim point the target
     // at an arbitrary third-party host (that would turn Crenel into an SSRF relay).
     const host = opts.ssrfCallbackHost || "127.0.0.1";
-    const actor = parseActor(d.as);
+    const actor = parseActor(tpl ? tpl.as : d.as);
     const where: "query" | "body" = d.where === "body" ? "body" : "query";
     // A collector (`crenel collector`) listens where the target can reach it, when it cannot reach this machine:
     // the callback goes to ssrfCallbackHost:ssrfCallbackPort and the hits are read back from ssrfCollectorUrl.
@@ -1153,21 +1172,24 @@ const exploreSsrfValidator: Validator = {
       cb = remoteCallback(host, opts.ssrfCallbackPort, async () => (await safeFetch(hitsUrl, env.scope, { headers: { [COLLECTOR_KEY_HEADER]: key } })).body);
     } else cb = await startCallback(host, typeof opts.ssrfCallbackPort === "number" ? opts.ssrfCallbackPort : 0);
     try {
-      const n = nonce(String(d.param ?? "gql"));
+      const n = nonce(String(d.param ?? (tpl ? "req" : "gql")));
       // Single URL parameter: inject the whole callback URL (validator composes it).
       // Structured/GraphQL (host/port/path split): the model built the callback from
       // the advertised host:port and left __INJECT__ as the nonce slot, so inject the nonce.
       // A GraphQL template may name the listener's parts: __CALLBACK_URL__ (the whole URL), or __CALLBACK_HOST__ and
       // __CALLBACK_PORT__ for an API that takes them apart; the validator fills them, the claim never chooses a host.
       const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-      const filled = gql ? gql.replace(/__CALLBACK_URL__/g, cb.url(n)).replace(/__CALLBACK_HOST__/g, authority).replace(/__CALLBACK_PORT__/g, String(cb.port)) : null;
+      const fillCb = (t: string) => t.replace(/__CALLBACK_URL__/g, cb.url(n)).replace(/__CALLBACK_HOST__/g, authority).replace(/__CALLBACK_PORT__/g, String(cb.port));
+      const filled = gql ? fillCb(gql) : null;
       const payload = gql ? n : cb.url(n);
-      const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "body" ? "POST" : "GET"), as: actor };
-      const req = filled ? { ...injectGraphql(d.url, filled, payload), as: actor } : injectParam(base, d.param as string, payload, where);
+      const base: ExploreRequest = { url: target, method: tpl ? tpl.method : typeof d.method === "string" ? d.method : (where === "body" ? "POST" : "GET"), as: actor };
+      const req: ExploreRequest = tpl ? { url: fillCb(tpl.url), method: tpl.method, headers: tpl.headers, body: tpl.body === undefined ? undefined : fillCb(tpl.body), as: actor } : filled ? { ...injectGraphql(target, filled, payload), as: actor } : injectParam(base, d.param as string, payload, where);
       // The server often BLOCKS on the outbound SSRF request, so sendAs may time
       // out or error — the callback can still have fired. Fire-and-forget, then
       // poll the listener regardless of the request's own outcome.
-      sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0).catch(() => {});
+      // Redirects are not followed: an open redirect to the callback would make THIS client call the listener, and
+      // a call of ours is not a request of the server's.
+      sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0, undefined, false).catch(() => {});
       // give the server time to make the outbound call (longer than one HTTP timeout)
       let hits: string[] = [];
       try {
@@ -1179,6 +1201,7 @@ const exploreSsrfValidator: Validator = {
         }
       } catch (e) { return no(`the collector stopped answering while the callback was awaited (${(e as Error).message}): nothing can be concluded`); }
       const r = ssrfOracle({ nonce: n, hits });
+      if (r.verdict === "proven" && tpl) return { claimId: claim.id, state: "proven", validator: this.name, reason: `Server-side request caused by ${tpl.method} ${pathOnly(url0)}: the server called the address the request carried; ${r.reason}`, evidence: { request: `${tpl.method} ${pathOnly(url0)} (callback ${payload})${tpl.body === undefined ? "" : `\n${tpl.body.slice(0, 400)}`}`, response: "out-of-band hit received" }, ceiling: "high" };
       if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SSRF in ${String(d.param ?? "gql")} at ${pathOnly(url0)}: ${r.reason}`, evidence: { request: `${base.method} ${pathOnly(url0)} (callback ${payload})`, response: "out-of-band hit received" }, ceiling: "high" };
       return no(`${r.reason} (callback host ${host}:${cb.port}; set options.explore.ssrfCallbackHost to an address the target can reach)`);
     } finally {
@@ -1311,8 +1334,41 @@ const exploreLfiValidator: Validator = {
   class: "explore.lfi",
   name: "path traversal / LFI (system-file content)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; as?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; as?: unknown; request?: unknown; readUrl?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
+    // A request of the model's own making (an XML entity, a serialized object, an include named in a body): __FILE__
+    // is where the file's path goes. The validator names a file that cannot exist, then a system file, and reads the
+    // answer each time (or detail.readUrl, when another page serves what the request stored).
+    if (d.request !== undefined) {
+      const tpl = requestTemplate(d.request, "__FILE__");
+      if (!tpl) return no('detail.request needs a url and "__FILE__" (in its url or its body) where the file\'s path goes');
+      if (tpl.write && !env.scope.allowActiveTesting) return no(`a ${tpl.method} needs allowActiveTesting`);
+      const actor = parseActor(tpl.as);
+      const origin = env.stagingUrl ? new URL(env.stagingUrl).origin : "";
+      const readUrl = typeof d.readUrl === "string" ? resolveExploreUrl(d.readUrl, env.stagingUrl) : undefined;
+      if (typeof d.readUrl === "string" && (!readUrl || new URL(readUrl).origin !== origin)) return no("detail.readUrl must be on the declared stagingUrl's origin");
+      const send = async (file: string) => {
+        const u = resolveExploreUrl(tpl.url.replace(/__FILE__/g, file), env.stagingUrl);
+        if (!u || new URL(u).origin !== origin) throw new Error("the request goes only to the declared stagingUrl's origin");
+        const r = await sendAs({ url: u, method: tpl.method, headers: tpl.headers, body: tpl.body?.replace(/__FILE__/g, file), as: actor }, actor, env, u);
+        return readUrl ? sendAs({ url: readUrl, method: "GET", as: actor }, actor, env, readUrl) : r;
+      };
+      const all = traversalPayloads();
+      const files = [{ file: "/etc/passwd", marker: all[0]!.marker }, { file: "C:/Windows/win.ini", marker: all[all.length - 1]!.marker }];
+      const shown = pathOnly(resolveExploreUrl(tpl.url.replace(/__FILE__/g, "…"), env.stagingUrl) ?? tpl.url);
+      try {
+        const ctl = await send(`/crenel-${nonce("lfi")}/none`);
+        if (files.some((f) => f.marker.test(ctl.body))) return no("a system file's content is already served when the request names a file that cannot exist: it is not this request that brings it");
+        for (const f of files) {
+          const res = await send(f.file);
+          if (lfiOracle({ body: res.body, marker: f.marker, baseline: ctl.body }).verdict !== "proven") continue;
+          const at = f.marker.exec(res.body)!;
+          const left = readUrl ? `; what was read stays in the record ${pathOnly(readUrl)} shows: delete it` : "";
+          return { claimId: claim.id, state: "proven", validator: this.name, reason: `Arbitrary file read through ${tpl.method} ${shown}: the request returns the content of ${f.file} when it names it${readUrl ? ` (served at ${pathOnly(readUrl)})` : ""}, and not when it names a file that cannot exist${left}`, evidence: { request: `${tpl.method} ${shown} with __FILE__ = ${f.file}${tpl.body === undefined ? "" : `\n${tpl.body.slice(0, 400)}`}`, response: `HTTP ${res.status}\n${res.body.slice(Math.max(0, at.index - 40), at.index + 160)}`, sha256: sha(res.body), control: `the same request naming a file that cannot exist -> HTTP ${ctl.status}, no file content` }, ceiling: "high" };
+        }
+        return no("the request did not return a system file's content");
+      } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    }
     // A file named by a path segment: detail.url carries __INJECT__ where the name goes.
     if (typeof d.url === "string" && d.where === "path") {
       if (!d.url.includes("__INJECT__")) return no('where:"path" needs __INJECT__ in detail.url where the file name goes');
@@ -1347,7 +1403,13 @@ const exploreLfiValidator: Validator = {
       try {
         const req = injectParam(base, d.param as string, payload, where);
         const res = await sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
-        const r = lfiOracle({ body: res.body, marker });
+        if (lfiOracle({ body: res.body, marker }).verdict !== "proven") continue;
+        // Control: the same parameter naming a file that cannot exist must not bring the file's content (a page that
+        // prints it whatever the parameter is not a traversal).
+        const creq = injectParam(base, d.param as string, `crenel-${nonce("lfi")}`, where);
+        const ctl = await sendAs(creq, actor, env, resolveExploreUrl(creq.url, env.stagingUrl) ?? url0);
+        const r = lfiOracle({ body: res.body, marker, baseline: ctl.body });
+        if (r.verdict !== "proven") { leads.push(r.reason); continue; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Path traversal in ${d.param} at ${pathOnly(url0)}: served ${what}`, evidence: { request: `${base.method} ${pathOnly(url0)} (${d.param}=${payload.slice(0, 40)})`, response: r.reason }, ceiling: "high" };
       } catch (e) { leads.push((e as Error).message); }
     }

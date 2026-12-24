@@ -324,6 +324,14 @@ test("explore.ssrf proves SSRF out-of-band and denies a param the server does no
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     const target = u.searchParams.get("url");
+    // An open redirect: the server sends the CLIENT to the URL, it calls nothing itself.
+    if (u.pathname === "/go" && target) { res.writeHead(302, { location: target }); res.end(); return; }
+    // An XML import that resolves external entities: the server fetches what the document names.
+    if (u.pathname === "/import" && req.method === "POST") {
+      let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { const m = /<!ENTITY\s+\w+\s+SYSTEM\s+"([^"]+)"/.exec(raw); (m ? fetch(m[1]!).catch(() => {}) : Promise.resolve()).then(() => { res.writeHead(200); res.end("imported"); }); });
+      return;
+    }
+    if (u.pathname === "/import-safe" && req.method === "POST") { req.resume(); res.writeHead(200); res.end("imported"); return; }
     if (u.pathname === "/fetch" && target) {
       // vulnerable: server-side fetch of the attacker-supplied URL
       fetch(target).then(() => { res.writeHead(200); res.end("fetched"); }).catch(() => { res.writeHead(200); res.end("err"); });
@@ -344,6 +352,16 @@ test("explore.ssrf proves SSRF out-of-band and denies a param the server does no
 
     const safe = await validateClaim(mk("/safe"), env);
     assert.equal(safe.state, "unproven", "a param the server never fetches must not be proven");
+    assert.equal((await validateClaim(mk("/go"), env)).state, "unproven", "an open redirect is the client's request, not the server's");
+    // A request the model wrote itself, with __CALLBACK_URL__ where the address goes.
+    const active: ValidatorEnv = { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }) };
+    const xml = (path: string): Claim => ({ id: "s", class: "explore.ssrf", source: "llm", detail: { request: { method: "POST", url: path, headers: { "content-type": "application/xml" }, body: '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "__CALLBACK_URL__">]><r>&x;</r>' } } });
+    const ent = await validateClaim(xml("/import"), active);
+    assert.equal(ent.state, "proven", ent.reason);
+    assert.match(ent.reason, /Server-side request caused by POST \/import/);
+    assert.equal((await validateClaim(xml("/import-safe"), active)).state, "unproven");
+    assert.match((await validateClaim(xml("/import"), env)).reason, /allowActiveTesting/);
+    assert.match((await validateClaim({ id: "s", class: "explore.ssrf", source: "llm", detail: { request: { method: "POST", url: "/import", body: "<r/>" } } }, active)).reason, /__CALLBACK_URL__/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -380,6 +398,7 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
 // --- explore.lfi: path traversal returns /etc/passwd content ---
 test("explore.lfi proves path traversal and denies a param that ignores it", async () => {
   const { readFileSync } = await import("node:fs");
+  const stored: string[] = [];
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     const f = u.searchParams.get("file") ?? "";
@@ -391,6 +410,19 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
     // A page that includes the file in the middle of its markup, and one that only talks about the entry.
     if (u.pathname === "/page") { res.writeHead(200, { "content-type": "text/html" }); res.end(/etc\/passwd/.test(f) ? `<a href="?file=readme.txt">Readme</a><br><br>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n</div>` : "<div>readme</div>"); return; }
     if (u.pathname === "/howto") { res.writeHead(200, { "content-type": "text/html" }); res.end(/etc\/passwd/.test(f) ? "<p>The first line of that file looks like <code>root:x:0:0:root:/root:/bin/bash</code>.</p>" : "<p>help</p>"); return; }
+    // A page that prints the file whatever the parameter says: nothing is traversed.
+    if (u.pathname === "/always") { res.writeHead(200, { "content-type": "text/html" }); res.end("<pre>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n</pre>"); return; }
+    // An XML import that resolves external entities into the answer, one that stores them for /list to show, and one that does not resolve them.
+    if (/^\/(xml|xml-store|xml-safe)$/.test(u.pathname) && req.method === "POST") {
+      let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => {
+        const m = /<!ENTITY\s+\w+\s+SYSTEM\s+"file:\/\/([^"]+)"/.exec(raw);
+        const got = u.pathname !== "/xml-safe" && m ? (m[1] === "/etc/passwd" ? "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n" : "") : "&x;";
+        if (u.pathname === "/xml-store") { stored.push(got); res.writeHead(302, { location: "/list" }); return res.end(); }
+        res.writeHead(200, { "content-type": "text/html" }); res.end(`<p>name: ${got}</p>`);
+      });
+      return;
+    }
+    if (u.pathname === "/list") { res.writeHead(200, { "content-type": "text/html" }); res.end(`<ul>${stored.map((x) => `<li>${x}</li>`).join("")}</ul>`); return; }
     res.writeHead(200); res.end("static"); // /safe ignores file
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -407,6 +439,22 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
     const page = await validateClaim(mk("/page"), env);
     assert.equal(page.state, "proven", `a file included in the middle of a page: ${page.reason}`);
     assert.equal((await validateClaim(mk("/howto"), env)).state, "unproven", "a page that quotes the root entry is not the file");
+    assert.match((await validateClaim(mk("/always"), env)).reason, /already in the baseline/);
+    // A request the model wrote itself, with __FILE__ where the path goes.
+    const active: ValidatorEnv = { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }) };
+    const xml = (path: string, extra: Record<string, unknown> = {}): Claim => ({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "POST", url: path, headers: { "content-type": "application/xml" }, body: '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "file://__FILE__">]><r><name>&x;</name></r>' }, ...extra } });
+    const xxe = await validateClaim(xml("/xml"), active);
+    assert.equal(xxe.state, "proven", xxe.reason);
+    assert.match(xxe.reason, /Arbitrary file read through POST \/xml: the request returns the content of \/etc\/passwd/);
+    assert.match(xxe.evidence?.control ?? "", /a file that cannot exist/);
+    assert.equal((await validateClaim(xml("/xml-safe"), active)).state, "unproven", "entities that are not resolved read nothing");
+    assert.match((await validateClaim(xml("/xml"), env)).reason, /allowActiveTesting/);
+    const viaList = await validateClaim(xml("/xml-store", { readUrl: "/list" }), active);
+    assert.equal(viaList.state, "proven", viaList.reason);
+    assert.match(viaList.reason, /served at \/list/);
+    // The file's content now sits in the list: a second claim cannot tell its own read from the old one.
+    assert.match((await validateClaim(xml("/xml-store", { readUrl: "/list" }), active)).reason, /already served/);
+    assert.match((await validateClaim({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "POST", url: "/xml", body: "<r/>" } } }, active)).reason, /__FILE__/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
