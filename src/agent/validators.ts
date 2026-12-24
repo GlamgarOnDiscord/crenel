@@ -996,14 +996,18 @@ const exploreInjectionValidator: Validator = {
     const tpl = templateText(d.bodyTemplate);
     const template = tpl && tpl.includes('"__INJECT__"') ? tpl : null;
     if (typeof d.url !== "string") return no("need detail.url");
-    if (!gql && !hasParam && !template && !d.url.split("?")[0]!.includes("__INJECT__")) return no("need detail.param (REST), detail.gql with __INJECT__ (GraphQL) or detail.bodyTemplate with \"__INJECT__\" (JSON)");
+    // What a request carries of a URL: its path and query. A fragment is never sent.
+    const sentUrl = d.url.split("#")[0]!;
+    if (!gql && !hasParam && !template && !sentUrl.includes("__INJECT__")) return no("need detail.param (REST), detail.gql with __INJECT__ (GraphQL) or detail.bodyTemplate with \"__INJECT__\" (JSON)");
     const url0 = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
     // A URL whose PATH carries __INJECT__ names a path-segment parameter, whatever `where` says.
-    const inPath = !gql && d.url.split("?")[0]!.includes("__INJECT__");
+    // So does one whose query carries it with no parameter named: the value goes at that place, which may be the
+    // NAME of a parameter ("sort[__INJECT__]=1") and not its value.
+    const inPath = !gql && (d.url.split("?")[0]!.includes("__INJECT__") || (!hasParam && !template && sentUrl.includes("__INJECT__")));
     const where: "query" | "body" | "json" | "path" = inPath ? "path" : d.where === "body" ? "body" : d.where === "json" ? "json" : "query";
     const baseVal = typeof d.value === "string" && d.value ? d.value : "1";
-    const pname = hasParam ? d.param as string : gql ? "gql-arg" : inPath ? "path-segment" : (/"([^"]{1,60})"\s*:\s*"__INJECT__"/.exec(template ?? "")?.[1] ?? "__INJECT__");
+    const pname = hasParam ? d.param as string : gql ? "gql-arg" : inPath ? (d.url.split("?")[0]!.includes("__INJECT__") ? "path-segment" : "the placeholder in the query") : (/"([^"]{1,60})"\s*:\s*"__INJECT__"/.exec(template ?? "")?.[1] ?? "__INJECT__");
     const actor = parseActor(d.as);
     const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "query" || where === "path" ? "GET" : "POST"), as: actor, body: where !== "query" && where !== "path" && typeof d.body === "string" ? d.body : undefined };
     const breaker = probeBreaker(pname);

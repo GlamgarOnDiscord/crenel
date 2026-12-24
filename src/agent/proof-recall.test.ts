@@ -93,6 +93,14 @@ function fixture() {
         const name = q ? (q[2] === q[3] ? q[1] : null) : /^\w+$/.test(seg) ? seg : null;
         return name === "kim" ? json(200, { name: "kim", team: "blue" }) : json(404, { error: "no such person" });
       }
+      // A parameter NAME used as a column of the statement: a quote in it breaks the statement. The safe one checks the name.
+      if (u.pathname === "/board" || u.pathname === "/safe-board") {
+        const key = [...u.searchParams.keys()].map((k) => /^col\[([\s\S]*)\]$/.exec(k)?.[1]).find((k) => k !== undefined) ?? "";
+        const known = key === "team" || key === "name";
+        if (u.pathname === "/safe-board") return known ? json(200, { rows: [{ [key]: "blue" }] }) : json(400, { error: "unknown column" });
+        if (/['"]/.test(key)) return json(500, { error: 'ERROR: syntax error at or near "\'" LINE 1: SELECT' });
+        return known ? json(200, { rows: [{ [key]: "blue" }] }) : json(500, { error: "ERROR: column does not exist" });
+      }
       // The same lookup done safely: the segment is only ever compared whole.
       m = u.pathname.match(/^\/safe-people\/(.+)$/);
       if (m) return decodeURIComponent(m[1]!) === "kim" ? json(200, { name: "kim", team: "blue" }) : json(404, { error: "no such person" });
@@ -185,6 +193,22 @@ test("injection: a path segment is proven by the boolean differential, a whole-s
     assert.match(v.reason, /path-segment/);
     const safe = await validateClaim(claim("explore.injection", { url: "/safe-people/__INJECT__", value: "kim" }), env);
     assert.equal(safe.state, "unproven");
+  });
+});
+
+test("injection: the name of a parameter, marked in the query with no parameter named, is proven by a database error", async () => {
+  await withFixture(async (env) => {
+    const v = await validateClaim(claim("explore.injection", { url: "/board?col[__INJECT__]=1", value: "team", kind: "sql" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /the placeholder in the query/);
+    const safe = await validateClaim(claim("explore.injection", { url: "/safe-board?col[__INJECT__]=1", value: "team", kind: "sql" }), env);
+    assert.equal(safe.state, "unproven", safe.reason);
+    // A parameter named as well keeps its meaning: the placeholder is then not where the value goes.
+    const named = await validateClaim(claim("explore.injection", { url: "/safe-board?col[team]=1", param: "col[team]", value: "1", kind: "sql" }), env);
+    assert.equal(named.state, "unproven", named.reason);
+    // A fragment is never sent: a marker there names no place of the request, and nothing is probed.
+    const frag = await validateClaim(claim("explore.injection", { url: "/board?col[team]=1#__INJECT__", value: "team", kind: "sql" }), env);
+    assert.match(frag.reason, /need detail\.param/);
   });
 });
 
