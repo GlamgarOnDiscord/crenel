@@ -25,7 +25,7 @@ const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
 import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, withoutEcho, volatileMarks, steady, type Volatile, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
-import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
+import { BURST, guessList, guessOracle, maskPassword, throttleOracle, loginTells, answeredAsAccepted, answeredAsRefused, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, jwtUnverifiedOracle, withClaims, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
@@ -1829,15 +1829,19 @@ const exploreTakeoverValidator: Validator = {
     // A login that answers below 500 without a session REFUSED the password. A 5xx, a network or a scope
     // failure says nothing about the password: it is an error of the proof, never a refusal.
     // A login that sets a cookie whatever the password: a session is then the answer the victim's own password gets
-    // (status and redirect target), when a random password gets another one.
+    // (status and redirect target, else the words of the page), when a random password gets another one.
     const lctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
-    let accepted: string | null = null;
+    let accepted: ReturnType<typeof acceptedLogin> = null;
     try {
-      const w = await loginAttempt(lctx, spec, name, `Cr-${randomBytes(12).toString("base64url")}`);
-      if (w.status < 500 && !w.session?.token && w.session?.cookie) { const r = await loginAttempt(lctx, spec, name, old); if (!r.session?.token && r.session?.cookie && loginShape(r) !== loginShape(w)) accepted = loginShape(r); }
+      const random = () => loginAttempt(lctx, spec, name, `Cr-${randomBytes(12).toString("base64url")}`);
+      const w = await random();
+      if (w.status < 500 && cookieOnly(w)) {
+        const r = await loginAttempt(lctx, spec, name, old), page = loginShape(r) === loginShape(w);
+        accepted = acceptedLogin(page ? [r, await loginAttempt(lctx, spec, name, old)] : [r], page ? [w, await random()] : [w], [name]);
+      }
     } catch { /* the plain login below reports it */ }
     const tryLogin = async (pw: string) => {
-      if (accepted !== null) { const a = await loginAttempt(lctx, spec, name, pw); if (a.status >= 500) throw new Error(`the login answered ${a.status}`); return a.session && loginShape(a) === accepted ? a.session : null; }
+      if (accepted) { const a = await loginAttempt(lctx, spec, name, pw); if (a.status >= 500) throw new Error(`the login answered ${a.status}`); return a.session && accepted.accepted(a) ? a.session : null; }
       try { return await login({ stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, spec, { ...process.env, [spec.passwordEnv]: pw }); }
       catch (e) { const m = /answered (\d+) with no token/.exec((e as Error).message); if (m && Number(m[1]) < 500) return null; throw e; }
     };
@@ -2656,6 +2660,24 @@ const exploreFlagValidator: Validator = {
   },
 };
 
+type LoginAnswer = Awaited<ReturnType<typeof loginAttempt>>;
+const cookieOnly = (a: LoginAnswer): boolean => !a.session?.token && !!a.session?.cookie;
+/**
+ * On a login that sets a cookie whatever the password, a session is the answer the right password gets when a
+ * random one gets another. Told by the status and the redirect when they differ; when they do not, by the words
+ * of the page (loginTells), which needs two answers of each kind. Null when nothing tells them apart. An answer
+ * that is neither the accepted one nor the refused one was not judged.
+ */
+function acceptedLogin(real: LoginAnswer[], wrong: LoginAnswer[], names: string[]): { accepted: (a: LoginAnswer) => boolean; refused: (a: LoginAnswer) => boolean } | null {
+  const r = real[0], w = wrong[0];
+  if (!r || !w || !cookieOnly(r)) return null;
+  const shape = loginShape(r), no = loginShape(w);
+  if (shape !== no) return { accepted: (a) => cookieOnly(a) && loginShape(a) === shape, refused: (a) => loginShape(a) === no };
+  if ([...real, ...wrong].some((x) => !cookieOnly(x) || loginShape(x) !== shape)) return null;
+  const tells = loginTells({ accepted: real.map((x) => x.body), refused: wrong.map((x) => x.body), names });
+  return tells && { accepted: (a) => cookieOnly(a) && loginShape(a) === shape && answeredAsAccepted(a.body, tells), refused: (a) => loginShape(a) === shape && answeredAsRefused(a.body, tells) };
+}
+
 /* ---------------- explore.no-rate-limit ---------------- */
 // A login with no throttle and no lockout. Nothing comes from the model but the account: the validator uses
 // the login flow that account DECLARES, sends BURST wrong passwords (random, each different) in a row, then
@@ -2679,10 +2701,10 @@ const exploreRateLimitValidator: Validator = {
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
     // A session is a token. A cookie counts only on a login that sets none on a wrong password (many set one on every answer).
-    // On a login that does, a session is the answer the real password gets (status and redirect target), when a random
-    // password gets another one.
-    let cookieOnFailure = false, accepted: string | null = null;
-    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean; shape: string }> => { const a = await loginAttempt(ctx, spec, username, pw); const cookieOnly = !a.session?.token && !!a.session?.cookie; return { status: a.status, opened: !!a.session?.token || (cookieOnly && (!cookieOnFailure || loginShape(a) === accepted)), cookieOnly, shape: loginShape(a), retryAfter: a.retryAfter, ms: a.ms }; };
+    // On a login that does, a session is the answer the real password gets (status and redirect target, else the words
+    // of the page), when a random password gets another one.
+    let cookieOnFailure = false, accepted: ReturnType<typeof acceptedLogin> = null;
+    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean; raw: LoginAnswer }> => { const a = await loginAttempt(ctx, spec, username, pw); return { status: a.status, opened: !!a.session?.token || (cookieOnly(a) && (!cookieOnFailure || !!accepted?.accepted(a))), cookieOnly: cookieOnly(a), raw: a, retryAfter: a.retryAfter, ms: a.ms }; };
     const wrong: Attempt[] = [];
     let realBefore: Attempt | null = null, realAfter: Attempt | null = null, failure = "";
     const t0 = Date.now();
@@ -2691,8 +2713,11 @@ const exploreRateLimitValidator: Validator = {
       cookieOnFailure = probe.cookieOnly;
       const before = await one(real);
       if (cookieOnFailure && before.cookieOnly) {
-        if (before.shape === probe.shape) return no("this login sets a cookie on a wrong password, returns no token and answers the real password the same way: a success cannot be told from a failure here");
-        accepted = before.shape; before.opened = true;
+        // Same status and same redirect for both: one more answer of each kind, and the page decides.
+        const page = loginShape(before.raw) === loginShape(probe.raw);
+        accepted = acceptedLogin(page ? [before.raw, (await one(real)).raw] : [before.raw], page ? [probe.raw, (await one(`crenel-wrong-${nonce("rl")}`)).raw] : [probe.raw], [username]);
+        if (!accepted) return no("this login sets a cookie on a wrong password, returns no token and answers the real password the same way: a success cannot be told from a failure here");
+        before.opened = true;
       }
       realBefore = before;
       if (realBefore.opened) {
@@ -2738,18 +2763,27 @@ const exploreWeakCredentialValidator: Validator = {
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
     // As above: a cookie the login also sets for a random password is not a session.
-    // On such a login a guess opens a session only when it is answered as the declared account's own password is
-    // (status and redirect target), an answer a random password does not get.
-    let cookieOnFailure = false, accepted: string | null = null;
-    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean; shape: string }> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); const cookieOnly = !a.session?.token && !!a.session?.cookie; return { status: a.status, opened: !!a.session?.token || (cookieOnly && (!cookieOnFailure || loginShape(a) === accepted)), cookieOnly, shape: loginShape(a), retryAfter: a.retryAfter, ms: a.ms }; };
-    let control: Attempt | null = null, hit: { index: number; attempt: Attempt } | null = null, tried = 0, found = "", failure = "";
+    // On such a login a guess opens a session only when it is answered as the declared accounts' own passwords are
+    // (status and redirect target, else the words of the page), an answer a random password does not get.
+    let cookieOnFailure = false, accepted: ReturnType<typeof acceptedLogin> = null;
+    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean; raw: LoginAnswer }> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); return { status: a.status, opened: !!a.session?.token || (cookieOnly(a) && (!cookieOnFailure || !!accepted?.accepted(a))), cookieOnly: cookieOnly(a), raw: a, retryAfter: a.retryAfter, ms: a.ms }; };
+    let control: Attempt | null = null, hit: { index: number; attempt: Attempt } | null = null, tried = 0, unread = 0, found = "", failure = "";
     try {
       const c1 = await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`);
       // Two random passwords both "opening" a cookie session: the cookie is set on every answer.
-      if (c1.cookieOnly) { cookieOnFailure = (await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`)).cookieOnly; }
+      const c2 = c1.cookieOnly ? await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`) : null;
+      cookieOnFailure = !!c2?.cookieOnly;
       if (cookieOnFailure) {
-        const own = declared[0], pw = process.env[spec.passwordEnv ?? ""];
-        if (own && pw) { const real = await loginAttempt(ctx, spec, own, pw); if (!real.session?.token && real.session?.cookie && loginShape(real) !== c1.shape) accepted = loginShape(real); }
+        // The declared accounts that log in at this same address, each with its own password: two of them when there
+        // are two, so that what a page says of one account is not taken for what it says of a session.
+        const own = specs.filter((x) => loginUrl(ctx, x) === loginUrl(ctx, spec) && (x.format ?? "json") === (spec.format ?? "json")).map((x) => ({ spec: x, name: (x.usernameEnv ? process.env[x.usernameEnv] : x.username) ?? "", pw: process.env[x.passwordEnv ?? ""] ?? "" })).filter((x) => x.name && x.pw);
+        if (own[0]) {
+          const real = await loginAttempt(ctx, own[0].spec, own[0].name, own[0].pw), again = own[1] ?? own[0];
+          const page = loginShape(real) === loginShape(c1.raw);
+          accepted = acceptedLogin(page ? [real, await loginAttempt(ctx, again.spec, again.name, again.pw)] : [real], [c1.raw, c2!.raw], [d.username, ...declared]);
+        }
+        // Without an answer that tells a session, no guess can be judged: nothing was tested, so nothing is refuted.
+        if (!accepted) return no("this login sets a cookie whatever the password and answers a declared account's own password as it answers a random one: a guess that works cannot be told from one that fails here");
       }
       control = cookieOnFailure ? { ...c1, opened: false } : c1;
       // The guesses start only after a plain refusal: not on a login that accepts anything, throttles or fails.
@@ -2759,6 +2793,8 @@ const exploreWeakCredentialValidator: Validator = {
           const a = await one(list[i]!);
           tried++;
           if (a.opened) { hit = { index: i, attempt: a }; found = list[i]!; break; }
+          // Neither the session nor the refusal a random password gets (a third page, another redirect): not judged.
+          if (accepted && !accepted.refused(a.raw)) unread++;
           // A login that starts to throttle is not pushed further.
           if (a.status === 429 || a.retryAfter || a.status >= 500) { failure = `the login throttled or failed (${a.status}) at attempt ${i + 1}: stopped`; break; }
         }
@@ -2768,7 +2804,8 @@ const exploreWeakCredentialValidator: Validator = {
     const path = pathOnly(loginUrl(ctx, spec));
     const ev: Evidence = { request: `POST ${path} (account ${one_(d.username)}, a random password then ${tried} common ones)`, response: r.reason, control: control ? `random password → ${control.status}, no session` : undefined };
     if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Guessable password at ${path}: account ${one_(d.username)} logs in with ${maskPassword(found)}; ${r.reason}`, evidence: ev, ceiling: "high" };
-    return refute(no(`${r.reason}${failure ? ` (${failure})` : ""}`, ev), !failure && r.verdict === "refuted");
+    const blind = unread && r.verdict === "refuted" ? `; ${unread} of them were answered neither as a session nor as a random password is: those were not judged` : "";
+    return refute(no(`${r.reason}${blind}${failure ? ` (${failure})` : ""}`, ev), !failure && !unread && r.verdict === "refuted");
   },
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);

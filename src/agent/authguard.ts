@@ -30,6 +30,45 @@ export function maskPassword(p: string): string {
   return p.length < 6 ? `${"•".repeat(p.length)} (${p.length} characters)` : `${p[0]}${"•".repeat(Math.min(p.length - 1, 9))} (${p.length} characters)`;
 }
 
+/** The words of a login's answer: letters and digits, two characters or more. A bare number (a counter, a clock) is not one. */
+const words = (body: string): Set<string> => new Set((body.slice(0, 200_000).toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? []).filter((w) => !/^\p{N}+$/u.test(w)));
+
+/** What a login's answer says only when it accepts a password, and only when it refuses one. */
+export interface LoginTells { accepted: string[]; refused: string[] }
+
+/**
+ * A login that answers the right and the wrong password with the same status and the same redirect, and sets a
+ * cookie on both: only the page tells them apart. From two accepted answers (the declared accounts' own
+ * passwords) and two refused ones (random passwords): the words every accepted answer carries and no refused one
+ * does, and the reverse. The names of the accounts are left out, another account's page would not carry them, and
+ * so is what changes from one answer to the next, which is in neither pair. Null when no word tells an accepted
+ * answer: a missing error message alone is not a session. Pure.
+ */
+export function loginTells(input: { accepted: string[]; refused: string[]; names: string[] }): LoginTells | null {
+  if (input.accepted.length < 2 || input.refused.length < 2) return null;
+  const acc = input.accepted.map(words), ref = input.refused.map(words);
+  const names = new Set(input.names.flatMap((n) => [...words(n)]));
+  const only = (these: Set<string>[], those: Set<string>[]) => [...these[0]!].filter((w) => !names.has(w) && these.every((s) => s.has(w)) && !those.some((s) => s.has(w)));
+  const accepted = only(acc, ref);
+  return accepted.length ? { accepted, refused: only(ref, acc) } : null;
+}
+
+/**
+ * An answer that carries the words of an accepted login and none of a refused one. Nine of its words in ten are
+ * enough: what the declared accounts have in common (a team, a plan, a name the operator gave both) is on their
+ * pages and not on another account's, and it is never more than a few words. Pure.
+ */
+export function answeredAsAccepted(body: string, tells: LoginTells): boolean {
+  const w = words(body), n = tells.accepted.length;
+  return n > 0 && tells.accepted.filter((x) => !w.has(x)).length <= Math.floor(n / 10) && !tells.refused.some((x) => w.has(x));
+}
+
+/** An answer that carries every word of a refused login and is not an accepted one. An answer that is neither was not judged. Pure. */
+export function answeredAsRefused(body: string, tells: LoginTells): boolean {
+  const w = words(body);
+  return tells.refused.length > 0 && tells.refused.every((x) => w.has(x)) && !answeredAsAccepted(body, tells);
+}
+
 /** One login attempt as the oracles see it: `opened` is a session, `ms` the time the answer took. */
 export interface Attempt { status: number; opened: boolean; retryAfter: boolean; ms?: number }
 
