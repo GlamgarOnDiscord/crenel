@@ -42,6 +42,10 @@ export function userEnumOracle(input: {
   read?: boolean;
 }): { verdict: "enum" | "lead" | "denied"; reason: string; signal?: string } {
   const { existing, absent1, absent2 } = input;
+  // A rate limiter that starts between two probes reads as "the existing name answers differently".
+  if ([existing, absent1, absent2].some((r) => r.status === 429 || r.status === 503)) {
+    return { verdict: "lead", reason: "a probe was answered by a rate limiter (HTTP 429 or 503), not by the endpoint: nothing can be concluded, replay it later" };
+  }
   const nE = normalize(existing.body, input.existingName);
   const nA1 = normalize(absent1.body, input.absentName1);
   const nA2 = normalize(absent2.body, input.absentName2);

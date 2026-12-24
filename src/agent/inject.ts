@@ -21,6 +21,12 @@
 import { createHash } from "node:crypto";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+/** A rate limiter answered instead of the application: that response says nothing about what the request asked. */
+export const throttled = (r: { status: number }): boolean => r.status === 429 || r.status === 503;
+const THROTTLED: InjVerdict = { verdict: "lead", kind: "throttled", reason: "a probe was answered by a rate limiter (HTTP 429 or 503), not by the application: a differential read through it proves nothing, replay it later" };
+/** Two answers are the same: status and body, or the same lines in another order (a store read without a sort). */
+export const sameAnswer = (a: { status: number; body: string }, b: { status: number; body: string }): boolean =>
+  a.status === b.status && (a.body === b.body || a.body.split("\n").sort().join("\n") === b.body.split("\n").sort().join("\n"));
 export type InjVerdict = { verdict: "proven" | "lead" | "denied"; kind: string; reason: string; /** xss-attribute: the quote that encloses the reflected value. */ quote?: string };
 
 /** A short, unique, URL-safe token to tie a probe to its response. */
@@ -109,6 +115,7 @@ export function sqliOracle(input: {
   truthy2?: { status: number; body: string };
 }): InjVerdict {
   const { baseline, truthy, falsy } = input;
+  if ([baseline, truthy, falsy, input.truthy2].some((r) => r && throttled(r))) return THROTTLED;
   const base = baseline.body.toLowerCase();
   // An error only counts when the injection CAUSED it: the marker must be new,
   // not already present in the baseline page (e.g. "postgresql" in ordinary text).
@@ -156,8 +163,8 @@ export function sqliOracle(input: {
 // another order from one request to the next.
 export function expressionOracle(input: { truthy: { status: number; body: string }; truthy2: { status: number; body: string }; falsy: { status: number; body: string } }): InjVerdict {
   const { truthy, truthy2, falsy } = input;
-  const lines = (b: string) => b.split("\n").sort().join("\n");
-  const same = (a: { status: number; body: string }, b: { status: number; body: string }) => a.status === b.status && (a.body === b.body || lines(a.body) === lines(b.body));
+  if ([truthy, truthy2, falsy].some(throttled)) return THROTTLED;
+  const same = sameAnswer;
   if (same(truthy, falsy)) return { verdict: "denied", kind: "expression", reason: "no differential between TRUE and FALSE conditions" };
   if (truthy.status < 200 || truthy.status >= 300 || !truthy.body.trim()) return { verdict: "lead", kind: "expression", reason: `TRUE and FALSE differ but TRUE is not a served page (HTTP ${truthy.status}): review by hand` };
   if (!same(truthy, truthy2)) return { verdict: "denied", kind: "expression", reason: "TRUE and FALSE differ, but TRUE written another way differs too: the value is echoed or compared as text" };
@@ -180,6 +187,7 @@ export function nosqlOracle(input: {
   falsy: { status: number; body: string };
 }): InjVerdict {
   const { baseline, truthy, falsy } = input;
+  if ([baseline, truthy, falsy].some(throttled)) return THROTTLED;
   // A document-store error counts only when the operator brought it: the same text on the baseline is the page, not a signal.
   const errs = (r: { body: string }) => NOSQL_ERRORS.filter((e) => r.body.toLowerCase().includes(e));
   const baseErrs = errs(baseline);

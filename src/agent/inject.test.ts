@@ -208,3 +208,14 @@ test("cspForbidsInline: a script policy without 'unsafe-inline', read from the d
   assert.equal(cspForbidsInline("img-src 'self'; frame-ancestors 'none'"), false, "a policy that says nothing of scripts");
   assert.equal(cspForbidsInline(null), false); assert.equal(cspForbidsInline(""), false);
 });
+
+test("differentials: an answer from a rate limiter is never a FALSE condition", () => {
+  const page = { status: 200, body: '{"rows":[1,2]}' }, none = { status: 200, body: '{"rows":[]}' };
+  for (const limited of [{ status: 429, body: "Too Many Requests" }, { status: 503, body: "" }]) {
+    assert.equal(sqliOracle({ baseline: page, truthy: page, falsy: limited }).verdict, "lead");
+    assert.equal(sqliOracle({ baseline: none, truthy: page, falsy: limited, truthy2: page }).verdict, "lead");
+    assert.equal(nosqlOracle({ baseline: page, truthy: page, falsy: limited }).verdict, "lead");
+    assert.equal(expressionOracle({ truthy: page, truthy2: page, falsy: limited }).verdict, "lead");
+  }
+  assert.equal(sqliOracle({ baseline: page, truthy: page, falsy: none }).verdict, "proven");
+});

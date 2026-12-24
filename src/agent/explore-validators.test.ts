@@ -697,6 +697,48 @@ test("redirect: a route that redirects to the ?next= value is proven; one that i
   }
 });
 
+test("redirect: a route that writes the scheme itself is proven with a bare host; a relative redirect is not", async () => {
+  for (const mode of ["scheme", "relative"]) {
+    const srv = createServer((req, res) => {
+      const to = decodeURIComponent(new URL(req.url!, "http://x").pathname.replace(/^\/out\//, ""));
+      // scheme: "http://" + value, so a full URL comes out mangled and a bare host goes through. relative: a path on this site.
+      res.writeHead(302, { location: mode === "scheme" ? `http://${to}` : `/pages/${to}` });
+      res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-redir-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+      const v = await validateClaim(claim("explore.redirect", { url: "/out/__INJECT__" }), env);
+      if (mode === "scheme") assert.equal(v.state, "proven", v.reason);
+      else assert.equal(v.state, "unproven", v.reason);
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("injection: a rate limiter that sets in between two probes is not a boolean differential", async () => {
+  // The route ignores its parameter. limit: from the Nth request on, HTTP 429. flip: the answer changes once, mid-run, with HTTP 200.
+  for (const mode of ["limit", "flip"]) {
+    for (const after of [1, 2, 3, 4, 5, 8]) {
+      let n = 0;
+      const srv = createServer((_req, res) => {
+        n++;
+        if (n > after && mode === "limit") { res.writeHead(429, { "content-type": "application/json" }); res.end('{"error":"too many requests"}'); return; }
+        res.writeHead(200, { "content-type": "application/json" }); res.end(n > after ? '{"data":{"item":"maintenance"}}' : '{"data":{"item":null}}');
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      const dir = mkdtempSync(join(tmpdir(), "crenel-limit-"));
+      try {
+        const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+        const v = await validateClaim(claim("explore.injection", { url: "/item", param: "q", value: "x" }), env);
+        assert.equal(v.state, "unproven", `${mode} after ${after}: ${v.reason}`);
+      } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  }
+});
+
 test("injection: markup reflected in an attribute is proven only when the quote gets through, and never under a policy that forbids inline script", async () => {
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x"), q = u.searchParams.get("q") ?? "";

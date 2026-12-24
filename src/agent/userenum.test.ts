@@ -59,3 +59,9 @@ test("wholeValues counts a name that stands alone, not one inside a sentence or 
   assert.equal(wholeValues('"a.b"', "a.b"), 1, "the name is text, not a pattern");
   assert.equal(wholeValues('"axb"', "a.b"), 0);
 });
+
+test("user-enum: a rate limiter that answers the controls is not an enumeration", () => {
+  const r = userEnumOracle({ existingName: "alice", absentName1: "zzx1", absentName2: "qqy2",
+    existing: o(401, '{"error":"wrong password"}'), absent1: o(429, "Too Many Requests"), absent2: o(429, "Too Many Requests") });
+  assert.equal(r.verdict, "lead");
+});

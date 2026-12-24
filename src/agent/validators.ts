@@ -23,7 +23,7 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 // Key shapes that are routinely PUBLIC in a browser context: proven only when liveness shows them usable.
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
-import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
@@ -1016,6 +1016,9 @@ const exploreInjectionValidator: Validator = {
           const t2 = c.t.replace("1=1", "2=2").replace("'1'='1", "'2'='2").replace('"1"="1', '"2"="2');
           if (t2 !== c.t) r = sqliOracle({ baseline, truthy, falsy, truthy2: await fetchWith(t2) });
         }
+        // A boolean proof must be stable: TRUE asked again, after FALSE, answers as it first did. A limiter or a
+        // state change that sets in between two probes reads as a differential.
+        if (r.verdict === "proven" && r.kind === "sqli-boolean" && !sameAnswer(truthy, await fetchWith(c.t))) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SQL injection in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !decided) { leads.push(r.reason); decided = true; }
       }
@@ -1030,6 +1033,7 @@ const exploreInjectionValidator: Validator = {
         const falsy = await fetchWith(cond("&&", "1", "2"));
         if (truthy.status === falsy.status && truthy.body === falsy.body) continue;
         const r = expressionOracle({ truthy, truthy2: await fetchWith(cond("||", "2", "2")), falsy });
+        if (r.verdict === "proven" && !sameAnswer(truthy, await fetchWith(cond("||", "1", "1")))) { leads.push("expression: TRUE asked again answers differently: the route is not stable enough for a differential"); continue; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: ${r.reason}: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !leads.some((l) => l.startsWith("expression: "))) leads.push(`expression: ${r.reason}`);
       }
@@ -2241,12 +2245,12 @@ const exploreRedirectValidator: Validator = {
     if (!url0) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url0)) return no("off-scope host");
     const s1 = `crenel-redirect-${nonce("r1")}.invalid`, s2 = `crenel-redirect-${nonce("r2")}.invalid`;
-    const inject = (host: string): string | null => {
-      const sentinel = `https://${host}/landing`;
+    const inject = (host: string, bare = false): string | null => {
+      const sentinel = bare ? host : `https://${host}/landing`;
       if (tmpl) return resolveExploreUrl((d.url as string).replace(/__INJECT__/g, encodeURIComponent(sentinel)), env.stagingUrl);
       try { const u = new URL(url0); u.searchParams.set(d.param as string, sentinel); return u.toString(); } catch { return null; }
     };
-    const u1 = inject(s1), u2 = inject(s2);
+    let u1 = inject(s1), u2 = inject(s2);
     if (!u1 || !u2) return no("could not build the probe URL");
     const probe = async (u: string): Promise<RedirectResp> => {
       const r = await sendAs({ method: "GET", url: u }, actor, env, u, undefined, false);
@@ -2254,7 +2258,17 @@ const exploreRedirectValidator: Validator = {
     };
     let r1, r2;
     try { r1 = await probe(u1); r2 = await probe(u2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-    const v = redirectOracle({ reqUrl: u1, s1, r1, s2, r2 });
+    let v = redirectOracle({ reqUrl: u1, s1, r1, s2, r2 });
+    // A route that writes the scheme itself ("http://" + value) redirects to a bare host and mangles a full URL:
+    // the same two sentinels, sent as hosts alone, with the same oracle.
+    if (v.verdict === "denied" && [r1, r2].every((r) => r.status >= 300 && r.status < 400)) {
+      const b1 = inject(s1, true), b2 = inject(s2, true);
+      if (b1 && b2) {
+        try { r1 = await probe(b1); r2 = await probe(b2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+        const vb = redirectOracle({ reqUrl: b1, s1, r1, s2, r2 });
+        if (vb.verdict !== "denied") { v = vb; u1 = b1; u2 = b2; }
+      }
+    }
     if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(u1)}${actor === "anon" ? "" : ` as account ${actor.toUpperCase()}`} (redirect read, not followed)`, response: v.reason }, ceiling: v.ceiling };
     return no(v.reason);
   },
