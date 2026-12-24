@@ -52,6 +52,18 @@ function fixture() {
         res.writeHead(302, { location: ok && u.pathname === "/form-session" ? "/home" : u.pathname, "set-cookie": `sid=${sid}; Path=/; HttpOnly` });
         return res.end();
       }
+      // The same form login when it answers 200 with a page and a cookie whatever the password: only the page says
+      // which it was. /policy-page-session also answers a short password with a third page, which is no session.
+      if ((u.pathname === "/page-session" || u.pathname === "/policy-page-session") && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = f.get("username") ?? "", given = f.get("password") ?? "";
+        const ok = pw[user] !== undefined && given === pw[user];
+        const sid = `s${Math.random().toString(36).slice(2)}`, field = `<input type="hidden" name="csrf" value="${Math.random().toString(36).slice(2)}">`;
+        if (ok) issued.set(sid, ids[user]!);
+        res.writeHead(200, { "content-type": "text/html", "set-cookie": `sid=${sid}; Path=/; HttpOnly` });
+        if (ok) return res.end(`<nav>Signed in as ${user} <a href="/logout">Log out</a></nav>${field}`);
+        if (u.pathname === "/policy-page-session" && given.length < 8) return res.end(`<form><p class="note">Eight characters or more</p>${field}</form>`);
+        return res.end(`<form><p class="err">Invalid username or password</p>${field}</form>`);
+      }
       // An account page and its form, as a server-rendered site has them: the account is named by an id in the body,
       // and every answer is a 200 page. /account-form takes any id, /safe-account-form only the sender's own, and
       // /all-account-form sets every account's password whatever the id.
@@ -353,6 +365,35 @@ test("form login that sets a cookie whatever the password: a session is told by 
     assert.match(to.reason, /restored/);
     assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), form)).state, "unproven");
     assert.match((await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), same)).reason, /accepts anything/);
+  });
+});
+
+test("form login that answers 200 with a page and a cookie whatever the password: a session is told by what the page says", async () => {
+  await withFixture(async (env) => {
+    const page = formLoginAt(env, "/page-session"), policy = formLoginAt(env, "/policy-page-session"), same = formLoginAt(env, "/same-form-session");
+    const rl = await validateClaim(claim("explore.no-rate-limit", { as: "b" }), page);
+    assert.equal(rl.state, "proven", rl.reason);
+    assert.match(rl.reason, /20 wrong passwords/);
+    const weak = await validateClaim(claim("explore.weak-credential", { username: "ops" }), page);
+    assert.equal(weak.state, "proven", weak.reason);
+    const strong = await validateClaim(claim("explore.weak-credential", { username: "vault" }), page);
+    assert.equal(strong.state, "unproven", strong.reason);
+    assert.equal(strong.refuted, true, "every guess was answered as a refusal: a negative result");
+    // A third page (the password is too short) is neither the refusal nor a session.
+    const third = await validateClaim(claim("explore.weak-credential", { username: "vault" }), policy);
+    assert.equal(third.state, "unproven", third.reason);
+    assert.match(third.reason, /none of \d+ common passwords.*were not judged/);
+    assert.equal(third.refuted, undefined, "answers that were not read are not a negative result");
+    // Where nothing tells a session, no guess was judged: unproven, and not a negative result.
+    const blind = await validateClaim(claim("explore.weak-credential", { username: "ops" }), same);
+    assert.equal(blind.state, "unproven");
+    assert.match(blind.reason, /cannot be told/);
+    assert.equal(blind.refuted, undefined);
+    const d = { method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b" };
+    const to = await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), page);
+    assert.equal(to.state, "proven", to.reason);
+    assert.match(to.reason, /restored/);
+    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), page)).state, "unproven");
   });
 });
 

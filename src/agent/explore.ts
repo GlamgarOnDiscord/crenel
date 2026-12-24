@@ -926,7 +926,7 @@ const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unkno
   // The time-based probes are sent with the SQL family, when the claim asks for them.
   return (kind ? INJECTION_KIND_COST[kind] : CLAIM_COST.injection!) + (detail.timing === true && (!kind || kind === "sql") ? INJECTION_TIMING_COST : 0);
 };
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 24, "weak-credential": 27, "error-disclosure": 2, "throttle-bypass": 60 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 12, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {
