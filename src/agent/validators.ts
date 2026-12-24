@@ -945,7 +945,7 @@ export function probeBreaker(name: string): { run<T>(send: () => Promise<T>): Pr
 /** The families of probes an injection claim may ask for by name (detail.kind), and what each reserves of the request budget. */
 export const INJECTION_KINDS = ["sql", "nosql", "xss", "template", "command", "code"] as const;
 export type InjectionKind = (typeof INJECTION_KINDS)[number];
-export const INJECTION_KIND_COST: Record<InjectionKind, number> = { sql: 42, nosql: 20, xss: 4, template: 5, command: 11, code: 20 };
+export const INJECTION_KIND_COST: Record<InjectionKind, number> = { sql: 42, nosql: 21, xss: 4, template: 5, command: 11, code: 20 };
 /** What the time-based probes add to an injection claim that asks for them (detail.timing): three forms, six samples each. */
 export const INJECTION_TIMING_COST = 18;
 
@@ -1184,7 +1184,8 @@ const exploreInjectionValidator: Validator = {
       if (where !== "json") {
         const opSend = (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); return probe({ ...req, as: actor }, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); };
         try {
-          const r = nosqlOracle({ baseline: still(base0 ?? await fetchWith(baseVal)), truthy: still(await opSend("$ne")), falsy: still(await opSend("$eq")) });
+          // Asked again here: the probes sent since the first baseline may have changed what the route answers.
+          const r = nosqlOracle({ baseline: still(await fetchWith(baseVal)), truthy: still(await opSend("$ne")), falsy: still(await opSend("$eq")) });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (${where} operators ${pname}[$ne] vs ${pname}[$eq]=<fresh nonce>): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
           if (r.verdict === "lead") leads.push(`nosql ${where}: ${r.reason}`);
         } catch (e) { leads.push(`nosql ${where} probe failed: ${(e as Error).message}`); }
@@ -1227,7 +1228,7 @@ const exploreInjectionValidator: Validator = {
     if (limited) return no(`a rate limiter answered (HTTP ${limited}) while the probes were sent: nothing can be concluded from them. Replay this claim later, once the limit has passed`);
     const only = kind ? ` Only the ${kind} probes were sent (detail.kind): submit it without kind to send every family.` : "";
     // A route that is not there answers every probe alike, and its error page often prints the URL back.
-    if (statuses.size === 1 && statuses.has(404)) return no(`every probe was answered HTTP 404 at ${pathOnly(url0)}: this route does not exist as written. Read the page that links to it and submit the claim with the URL and method its form really uses`);
+    if (statuses.size === 1 && statuses.has(404)) return no(`every probe was answered HTTP 404 at ${pathOnly(url0)}, the baseline value included: nothing can be read from it. If the route may be wrong, read the page that links to it and submit the claim with the URL and method its form really uses`);
     return no((leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)") + only, ev(leads.slice(0, 2).join(" | ")));
   },
 };
