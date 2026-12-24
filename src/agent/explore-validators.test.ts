@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { controlUrl, ownObjectUrls, isTimeout, probeBreaker, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
+import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -165,9 +165,12 @@ test("cross-actor: a marker the page shows to every account is not a read of the
   // /users/:id/messages answers any id; /inbox/:id refuses an id that does not exist; /users/:id/card is the real flaw.
   let n = 0;
   const names: Record<string, string> = { "8": "acct_a_mk", "9": "acct_b_mk" };
+  // A's session as a JWT whose subject is not the id the routes use.
+  const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const jwtA = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub: "sub-of-a-7f3k" })}.c2ln`;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
-    const me = req.headers.authorization === "Bearer tok-a" ? "8" : req.headers.authorization === "Bearer tok-b" ? "9" : undefined;
+    const me = req.headers.authorization === "Bearer tok-a" || req.headers.authorization === `Bearer ${jwtA}` ? "8" : req.headers.authorization === "Bearer tok-b" ? "9" : undefined;
     const html = (s: number, b: string) => { res.writeHead(s, { "content-type": "text/html" }); res.end(`<html><body><input type="hidden" name="csrf" value="t${++n}x${Date.now()}">${b}</body></html>`); };
     if (!me) return html(401, "login");
     const directory = `<select name="to">${Object.values(names).map((v) => `<option>${v}</option>`).join("")}</select>`;
@@ -198,7 +201,8 @@ test("cross-actor: a marker the page shows to every account is not a read of the
     assert.equal(ownToo.state, "unproven", ownToo.reason);
     assert.match(ownToo.reason, /A's own object \(\/inbox\/8\).*shows it to every account/);
     // The attacker is known by a token subject the route does not use and by the id it does: both are tried.
-    const two = env(true); (two.options["authz-matrix"] as { accounts: { a: { ids?: string[] } } }).accounts.a.ids = ["sub-of-a"];
+    const two = env(true); (two.options["authz-matrix"] as { accounts: { a: { token: string } } }).accounts.a.token = jwtA;
+    assert.deepEqual(actorIds(two.options, "a"), ["sub-of-a-7f3k", "8"], "the token's subject comes first, the declared id after");
     const alias = await validateClaim(claim("explore.cross-actor", { url: "/inbox/9", attacker: "a", owner: "b", id: "9" }), two);
     assert.equal(alias.state, "unproven", alias.reason);
     assert.match(alias.reason, /A's own object \(\/inbox\/8\)/);
