@@ -2352,7 +2352,7 @@ const exploreRedirectValidator: Validator = {
     // account's password. Only the declared login of the account is sent, by the validator, with the parameter
     // as one more field of its form; the model never holds the password.
     const post = typeof d.method === "string" && d.method.toUpperCase() === "POST";
-    let viaLogin: ((host: string, bare: boolean) => Promise<RedirectResp>) | undefined;
+    let viaLogin: ((host: string, bare: boolean) => Promise<RedirectResp>) | undefined, anyPassword = false;
     if (post) {
       if (actor === "anon" || typeof d.param !== "string" || tmpl) return no("a POST is replayed only as the declared login of an account: need detail.as and detail.param");
       const spec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: LoginSpec } | undefined)?.login;
@@ -2363,6 +2363,11 @@ const exploreRedirectValidator: Validator = {
       if (!username || !real) return no(`account ${actor.toUpperCase()}'s username or password is not set`);
       const param = d.param;
       if (param === (spec.usernameField ?? "username") || param === (spec.passwordField ?? "password")) return no("the parameter is a credential field of the login");
+      // A field the login flow already sets would override the sentinel: the parameter would go untested.
+      if (param in (spec.extra ?? {}) || param in (spec.extraEnv ?? {})) return no(`"${param}" is a field the declared login already sends (login.extra or login.extraEnv): it cannot carry the probe`);
+      // The same form with a password that cannot be right: where it leads tells whether the redirect needs the sign-in.
+      try { const w = await loginAttempt(ctx, { ...spec, extra: { ...(spec.extra ?? {}), [param]: sentinel(s1, false) } }, username, `crenel-wrong-${nonce("rd")}`); anyPassword = redirectHost({ status: w.status, location: w.locationRaw ?? null, body: "" }, url0) === s1; }
+      catch (e) { return no(`request failed: ${(e as Error).message}`); }
       viaLogin = async (host, bare) => { const a = await loginAttempt(ctx, { ...spec, extra: { ...(spec.extra ?? {}), [param]: sentinel(host, bare) } }, username, real); return { status: a.status, location: a.locationRaw ?? null, body: "" }; };
     }
     let u1 = inject(s1), u2 = inject(s2);
@@ -2386,7 +2391,7 @@ const exploreRedirectValidator: Validator = {
       }
     }
     const sent = viaLogin ? `POST ${pathOnly(url0)} (account ${actor.toUpperCase()}'s own login, with "${String(d.param)}" as one more field; redirect read, not followed)` : `GET ${pathOnly(u1)}${actor === "anon" ? "" : ` as account ${actor.toUpperCase()}`} (redirect read, not followed)`;
-    if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}${viaLogin ? " after sign-in" : ""}: ${v.reason}`, evidence: { request: sent, response: v.reason }, ceiling: v.ceiling };
+    if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}${viaLogin ? (anyPassword ? " on the login form, whatever the password" : " after sign-in (a wrong password is not redirected there)") : ""}: ${v.reason}`, evidence: { request: sent, response: v.reason }, ceiling: v.ceiling };
     return no(v.reason);
   },
 };

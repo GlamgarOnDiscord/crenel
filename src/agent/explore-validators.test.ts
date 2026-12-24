@@ -1047,40 +1047,48 @@ test("injection: a value evaluated as a server-side expression is proven by TRUE
 });
 
 test("redirect: the redirect that follows a sign-in is proven by replaying the account's own login", async () => {
-  // POST /sessions (form): the right password redirects to the "url" field when the server is open, to /home when it is not.
-  process.env.CRENEL_T_REDIR_PW = "s3cret-of-a";
-  for (const open of [true, false]) {
-    let seen = "";
-    const srv = createServer((req, res) => {
-      if (req.url !== "/sessions" || req.method !== "POST") { res.writeHead(404); return res.end(); }
-      let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
-        const f = new URLSearchParams(c); seen = c;
-        if (f.get("email") !== "a@x.io" || f.get("password") !== "s3cret-of-a") { res.writeHead(200, { "content-type": "text/html" }); return res.end("Incorrect Password!"); }
-        res.writeHead(302, { location: open && f.get("url") ? f.get("url")! : "/home", "set-cookie": "sid=1; Path=/" }); res.end();
+  // POST /sessions (form). "open": the right password redirects to the "url" field. "fixed": always to /home.
+  // "any": the form redirects to "url" whatever the password (the login adds nothing to it).
+  const prev = { pw: process.env.CRENEL_T_REDIR_PW, bad: process.env.CRENEL_T_REDIR_BAD };
+  process.env.CRENEL_T_REDIR_PW = "s3cret-of-a"; process.env.CRENEL_T_REDIR_BAD = "not-the-password";
+  try {
+    for (const mode of ["open", "fixed", "any"] as const) {
+      let seen = "";
+      const srv = createServer((req, res) => {
+        if (req.url !== "/sessions" || req.method !== "POST") { res.writeHead(404); return res.end(); }
+        let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+          const f = new URLSearchParams(c); seen = c;
+          const ok = f.get("email") === "a@x.io" && f.get("password") === "s3cret-of-a";
+          if (!ok && mode !== "any") { res.writeHead(200, { "content-type": "text/html" }); return res.end("Incorrect Password!"); }
+          res.writeHead(302, { location: mode !== "fixed" && f.get("url") ? f.get("url")! : "/home", ...(ok ? { "set-cookie": "sid=1; Path=/" } : {}) }); res.end();
+        });
       });
-    });
-    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
-    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
-    const dir = mkdtempSync(join(tmpdir(), "crenel-redir-login-"));
-    try {
-      const login = { url: "/sessions", username: "a@x.io", passwordEnv: "CRENEL_T_REDIR_PW", usernameField: "email", passwordField: "password", format: "form" };
-      const mk = (active: boolean, l: Record<string, unknown> = login): ValidatorEnv => ({ scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: active }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { cookie: "sid=1", login: l } } } } });
-      const d = { url: "/sessions", param: "url", as: "a", method: "POST" };
-      const v = await validateClaim(claim("explore.redirect", d), mk(true));
-      assert.equal(v.state, open ? "proven" : "unproven", v.reason);
-      if (open) { assert.match(v.reason, /after sign-in/); assert.match(v.evidence?.request ?? "", /account A's own login/); assert.doesNotMatch(JSON.stringify(v), /s3cret-of-a/, "the password is in no part of the verdict"); }
-      assert.match(seen, /url=/, "the parameter went as a field of the login form");
-      // Refusals that send nothing more than they must.
-      assert.match((await validateClaim(claim("explore.redirect", d), mk(false))).reason, /allowActiveTesting/);
-      assert.match((await validateClaim(claim("explore.redirect", { ...d, url: "/profile" }), mk(true))).reason, /only as the declared login/);
-      assert.match((await validateClaim(claim("explore.redirect", { ...d, as: undefined }), mk(true))).reason, /only as the declared login/);
-      assert.match((await validateClaim(claim("explore.redirect", { ...d, param: "password" }), mk(true))).reason, /credential field/);
-      // A login that fails redirects nowhere: nothing is proven from a wrong password.
-      process.env.CRENEL_T_REDIR_BAD = "not-the-password";
-      assert.equal((await validateClaim(claim("explore.redirect", d), mk(true, { ...login, passwordEnv: "CRENEL_T_REDIR_BAD" }))).state, "unproven");
-    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      const dir = mkdtempSync(join(tmpdir(), "crenel-redir-login-"));
+      try {
+        const login = { url: "/sessions", username: "a@x.io", passwordEnv: "CRENEL_T_REDIR_PW", usernameField: "email", passwordField: "password", format: "form" };
+        const mk = (active: boolean, l: Record<string, unknown> = login): ValidatorEnv => ({ scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: active }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { cookie: "sid=1", login: l } } } } });
+        const d = { url: "/sessions", param: "url", as: "a", method: "POST" };
+        const v = await validateClaim(claim("explore.redirect", d), mk(true));
+        assert.equal(v.state, mode === "fixed" ? "unproven" : "proven", v.reason);
+        if (mode === "open") { assert.match(v.reason, /after sign-in \(a wrong password is not redirected there\)/); assert.match(v.evidence?.request ?? "", /account A's own login/); }
+        if (mode === "any") assert.match(v.reason, /whatever the password/);
+        assert.doesNotMatch(JSON.stringify(v), /s3cret-of-a/, "the password is in no part of the verdict");
+        assert.match(seen, /url=/, "the parameter went as a field of the login form");
+        // Refusals that send nothing more than they must.
+        assert.match((await validateClaim(claim("explore.redirect", d), mk(false))).reason, /allowActiveTesting/);
+        assert.match((await validateClaim(claim("explore.redirect", { ...d, url: "/profile" }), mk(true))).reason, /only as the declared login/);
+        assert.match((await validateClaim(claim("explore.redirect", { ...d, as: undefined }), mk(true))).reason, /only as the declared login/);
+        assert.match((await validateClaim(claim("explore.redirect", { ...d, param: "password" }), mk(true))).reason, /credential field/);
+        assert.match((await validateClaim(claim("explore.redirect", d), mk(true, { ...login, extra: { url: "/home" } }))).reason, /already sends/);
+        // A login that fails redirects nowhere: nothing is proven from a wrong password.
+        if (mode === "open") assert.equal((await validateClaim(claim("explore.redirect", d), mk(true, { ...login, passwordEnv: "CRENEL_T_REDIR_BAD" }))).state, "unproven");
+      } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  } finally {
+    for (const [k, v] of [["CRENEL_T_REDIR_PW", prev.pw], ["CRENEL_T_REDIR_BAD", prev.bad]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
-  delete process.env.CRENEL_T_REDIR_PW; delete process.env.CRENEL_T_REDIR_BAD;
 });
 
 test("redirect: a route behind a login is read as the account that reaches it", async () => {
