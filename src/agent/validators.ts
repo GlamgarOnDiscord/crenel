@@ -1837,7 +1837,7 @@ const exploreTakeoverValidator: Validator = {
       const w = await random();
       if (w.status < 500 && cookieOnly(w)) {
         const r = await loginAttempt(lctx, spec, name, old), page = loginShape(r) === loginShape(w);
-        accepted = acceptedLogin(page ? [r, await loginAttempt(lctx, spec, name, old)] : [r], page ? [w, await random()] : [w], []);
+        accepted = acceptedLogin(page ? [r, await loginAttempt(lctx, spec, name, old)] : [r], page ? [w, await random()] : [w], [name]);
       }
     } catch { /* the plain login below reports it */ }
     const tryLogin = async (pw: string) => {
@@ -2715,7 +2715,7 @@ const exploreRateLimitValidator: Validator = {
       if (cookieOnFailure && before.cookieOnly) {
         // Same status and same redirect for both: one more answer of each kind, and the page decides.
         const page = loginShape(before.raw) === loginShape(probe.raw);
-        accepted = acceptedLogin(page ? [before.raw, (await one(real)).raw] : [before.raw], page ? [probe.raw, (await one(`crenel-wrong-${nonce("rl")}`)).raw] : [probe.raw], []);
+        accepted = acceptedLogin(page ? [before.raw, (await one(real)).raw] : [before.raw], page ? [probe.raw, (await one(`crenel-wrong-${nonce("rl")}`)).raw] : [probe.raw], [username]);
         if (!accepted) return no("this login sets a cookie on a wrong password, returns no token and answers the real password the same way: a success cannot be told from a failure here");
         before.opened = true;
       }

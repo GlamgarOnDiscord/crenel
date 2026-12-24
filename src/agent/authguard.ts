@@ -31,7 +31,7 @@ export function maskPassword(p: string): string {
 }
 
 /** The words of a login's answer: letters and digits, two characters or more. A bare number (a counter, a clock) is not one. */
-const words = (body: string): Set<string> => new Set((body.slice(0, 200_000).toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? []).filter((w) => !/^\d+$/.test(w)));
+const words = (body: string): Set<string> => new Set((body.slice(0, 200_000).toLowerCase().match(/[\p{L}\p{N}_]{2,}/gu) ?? []).filter((w) => !/^\p{N}+$/u.test(w)));
 
 /** What a login's answer says only when it accepts a password, and only when it refuses one. */
 export interface LoginTells { accepted: string[]; refused: string[] }

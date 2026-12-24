@@ -91,4 +91,5 @@ test("loginTells is null without two answers of each kind, or when no word is th
   assert.equal(loginTells({ accepted: [`${form} ana`, `${form} ana`], refused: [form, form], names: ["ana"] }), null);
   // A number alone (a counter, a clock) is not a word.
   assert.equal(loginTells({ accepted: [`${form} 2026`, `${form} 2026`], refused: [form, form], names: [] }), null);
+  assert.equal(loginTells({ accepted: [`${form} ٢٠٢٦`, `${form} ٢٠٢٦`], refused: [form, form], names: [] }), null, "in any script");
 });
