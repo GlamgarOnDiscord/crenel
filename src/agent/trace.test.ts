@@ -60,3 +60,11 @@ test("traceOracle: denied when there is no trace, when the request carries it, o
   assert.match(traceOracle({ probe: { status: 500, body: JAVA }, control: { status: 200, body: `tutorial\n${JAVA}` }, sent: "GET /x", sameRoute: true }).reason, /whatever is asked/);
   assert.equal(traceOracle({ probe: { status: 500, body: JAVA }, control: null, sent: "GET /x", sameRoute: true }).verdict, "denied");
 });
+
+test("trace: a PHP diagnostic is named as one, not as a stack trace", () => {
+  const v = traceOracle({ probe: { status: 200, body: PHPW }, control: { status: 200, body: "<p>product</p>" }, sent: "GET /product.php?id='", sameRoute: true });
+  assert.equal(v.verdict, "proven");
+  assert.match(v.reason, /PHP diagnostic that names its source file and line/);
+  assert.doesNotMatch(v.reason, /stack trace/);
+});
+

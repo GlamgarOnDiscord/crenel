@@ -9,7 +9,7 @@
 // must answer without a trace (a page that always prints one, such as a tutorial
 // about debugging, is content, not a failure). Generic: no target signature.
 
-export interface TraceHit { runtime: string; frames: number; sample: string }
+export interface TraceHit { runtime: string; frames: number; sample: string; /** Set when the runtime printed a diagnostic naming its source file and line instead of a list of frames. */ diagnostic?: boolean }
 
 /** Tags out, entities and JSON string escapes decoded: a trace is served as HTML, as text or inside a JSON string. */
 function plain(body: string): string {
@@ -19,14 +19,14 @@ function plain(body: string): string {
     .replace(/&quot;|&#34;|&#x22;/gi, '"').replace(/&#39;|&#x27;|&apos;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&");
 }
 
-const SHAPES: { runtime: string; frame: RegExp; min: number; head?: RegExp }[] = [
+const SHAPES: { runtime: string; frame: RegExp; min: number; head?: RegExp; diagnostic?: boolean }[] = [
   { runtime: "Python", head: /Traceback \(most recent call last\)/, frame: /File "[^"\n]{2,300}", line \d+(?:, in [^\n]{1,120})?/g, min: 1 },
   { runtime: "Java", frame: /\bat [\w$.<>]{3,200}\((?:[\w$]{1,80}\.(?:java|kt|scala|groovy):\d+|Native Method|Unknown Source)\)/g, min: 2 },
   { runtime: "Node.js", frame: /\bat (?:[^\n()]{1,160} \()?(?:\/|[A-Za-z]:\\|file:\/\/|node:)[^\s()]{1,300}:\d+:\d+\)?/g, min: 2 },
   { runtime: ".NET", frame: /\bat [\w.<>`,\[\] ]{3,240}\([^\n)]{0,300}\) in [^\n]{1,300}:line \d+/g, min: 1 },
   { runtime: "Ruby", frame: /(?:\/|[A-Za-z]:\\)[^\s:'"]{1,300}\.rb:\d+:in [`'][^\n]{1,120}'/g, min: 2 },
   { runtime: "PHP", frame: /#\d+ (?:\/|[A-Za-z]:\\)[^\s(]{1,300}\.php\(\d+\): /g, min: 2 },
-  { runtime: "PHP", frame: /(?:Fatal error|Warning|Notice|Parse error|Deprecated)\s*:\s+[^\n]{1,400} in (?:\/|[A-Za-z]:\\)[^\s]{1,300}\.php(?: on line |:)\d+/g, min: 1 },
+  { runtime: "PHP", frame: /(?:Fatal error|Warning|Notice|Parse error|Deprecated)\s*:\s+[^\n]{1,400} in (?:\/|[A-Za-z]:\\)[^\s]{1,300}\.php(?: on line |:)\d+/g, min: 1, diagnostic: true },
   { runtime: "Go", head: /goroutine \d+ \[[a-z ]+\]:/, frame: /(?:\/|[A-Za-z]:\\)[^\s:]{1,300}\.go:\d+/g, min: 2 },
 ];
 
@@ -36,7 +36,7 @@ export function stackTrace(body: string): TraceHit | null {
   for (const s of SHAPES) {
     if (s.head && !s.head.test(text)) continue;
     const frames = text.match(s.frame) ?? [];
-    if (frames.length >= s.min) return { runtime: s.runtime, frames: frames.length, sample: frames[0]!.slice(0, 200) };
+    if (frames.length >= s.min) return { runtime: s.runtime, frames: frames.length, sample: frames[0]!.slice(0, 200), ...(s.diagnostic ? { diagnostic: true } : {}) };
   }
   return null;
 }
@@ -59,5 +59,7 @@ export function traceOracle(i: TraceInput): { verdict: "proven" | "denied"; reas
   // Against a success-status trace, the control must itself be an answer: a 404 or a 500 without a trace shows nothing.
   if (i.probe.status < 400 && i.sameRoute && i.control.status >= 400) return { verdict: "denied", reason: `the control answers HTTP ${i.control.status}: against a trace served with HTTP ${i.probe.status}, it must be a request the route answers normally` };
   if (i.probe.status < 400 && !i.sameRoute) return { verdict: "denied", reason: `the response is HTTP ${i.probe.status}, not an error: give detail.control, a well-formed request on the SAME route that answers without a trace` };
-  return { verdict: "proven", hit, reason: `HTTP ${i.probe.status} carries a ${hit.runtime} stack trace (${hit.frames} frame${hit.frames > 1 ? "s" : ""}, e.g. ${hit.sample}) that a well-formed request does not` };
+  return { verdict: "proven", hit, reason: hit.diagnostic
+    ? `HTTP ${i.probe.status} carries a ${hit.runtime} diagnostic that names its source file and line (${hit.sample}), which a well-formed request does not`
+    : `HTTP ${i.probe.status} carries a ${hit.runtime} stack trace (${hit.frames} frame${hit.frames > 1 ? "s" : ""}, e.g. ${hit.sample}) that a well-formed request does not` };
 }
