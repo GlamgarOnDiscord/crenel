@@ -600,6 +600,20 @@ export function templateText(x: unknown): string | null {
   return null;
 }
 
+/** Where a claim puts the parameter a validator fills: the query, a form body ("body") or a JSON body ("json"). */
+type ParamPlace = "query" | "body" | "json";
+const paramPlace = (x: unknown): ParamPlace => x === "body" ? "body" : x === "json" ? "json" : "query";
+
+/** The other fields a write needs next to the probed parameter (detail.body or detail.bodyTemplate), as the text
+ *  its place takes: JSON for "json", a form for "body". The probed parameter is set on top of them. */
+export function otherFields(x: unknown, where: ParamPlace): string | undefined {
+  if (where === "query") return undefined;
+  if (typeof x === "string") return x || undefined;
+  if (!x || typeof x !== "object" || Array.isArray(x)) return undefined;
+  if (where === "json") return JSON.stringify(x);
+  return new URLSearchParams(Object.entries(x as Record<string, unknown>).map(([k, v]): [string, string] => [k, typeof v === "string" ? v : JSON.stringify(v)])).toString();
+}
+
 function parseRequest(x: unknown): ExploreRequest | null {
   if (!x || typeof x !== "object") return null;
   const r = x as Record<string, unknown>;
@@ -1295,7 +1309,7 @@ const exploreSsrfValidator: Validator = {
   class: "explore.ssrf",
   name: "ssrf (out-of-band callback)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; gql?: unknown; as?: unknown; callbackHost?: unknown; request?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; gql?: unknown; as?: unknown; callbackHost?: unknown; request?: unknown; body?: unknown; bodyTemplate?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     const gql = typeof d.gql === "string" && /__INJECT__|__CALLBACK_URL__/.test(d.gql) ? d.gql : null;
     // A request of the model's own making (an XML entity, a serialized object, a webhook body): __CALLBACK_URL__ is
@@ -1315,7 +1329,8 @@ const exploreSsrfValidator: Validator = {
     // at an arbitrary third-party host (that would turn Crenel into an SSRF relay).
     const host = opts.ssrfCallbackHost || "127.0.0.1";
     const actor = parseActor(tpl ? tpl.as : d.as);
-    const where: "query" | "body" = d.where === "body" ? "body" : "query";
+    // An API takes the address in a JSON field as often as in the query: the claim says where, as for an injection.
+    const where = paramPlace(d.where);
     // A collector (`crenel collector`) listens where the target can reach it, when it cannot reach this machine:
     // the callback goes to ssrfCallbackHost:ssrfCallbackPort and the hits are read back from ssrfCollectorUrl.
     let cb: AnyCallback;
@@ -1340,7 +1355,7 @@ const exploreSsrfValidator: Validator = {
       const fillCb = (t: string) => t.replace(/__CALLBACK_URL__/g, cb.url(n)).replace(/__CALLBACK_HOST__/g, authority).replace(/__CALLBACK_PORT__/g, String(cb.port));
       const filled = gql ? fillCb(gql) : null;
       const payload = gql ? n : cb.url(n);
-      const base: ExploreRequest = { url: target, method: tpl ? tpl.method : typeof d.method === "string" ? d.method : (where === "body" ? "POST" : "GET"), as: actor };
+      const base: ExploreRequest = { url: target, method: tpl ? tpl.method : typeof d.method === "string" ? d.method : (where === "query" ? "GET" : "POST"), as: actor, body: otherFields(d.body ?? d.bodyTemplate, where) };
       const req: ExploreRequest = tpl ? { url: fillCb(tpl.url), method: tpl.method, headers: tpl.headers, body: tpl.body === undefined ? undefined : fillCb(tpl.body), as: actor } : filled ? { ...injectGraphql(target, filled, payload), as: actor } : injectParam(base, d.param as string, payload, where);
       // The server often BLOCKS on the outbound SSRF request, so sendAs may time
       // out or error — the callback can still have fired. Fire-and-forget, then
@@ -1503,7 +1518,7 @@ const exploreLfiValidator: Validator = {
   class: "explore.lfi",
   name: "path traversal / LFI (system-file content)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; as?: unknown; request?: unknown; readUrl?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; as?: unknown; request?: unknown; readUrl?: unknown; body?: unknown; bodyTemplate?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     // A request of the model's own making (an XML entity, a serialized object, an include named in a body): __FILE__
     // is where the file's path goes. The validator names a file that cannot exist, then a system file, and reads the
@@ -1569,8 +1584,8 @@ const exploreLfiValidator: Validator = {
     const url0 = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
     const actor = parseActor(d.as);
-    const where: "query" | "body" = d.where === "body" ? "body" : "query";
-    const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "body" ? "POST" : "GET"), as: actor };
+    const where = paramPlace(d.where);
+    const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "query" ? "GET" : "POST"), as: actor, body: otherFields(d.body ?? d.bodyTemplate, where) };
     const leads: string[] = [];
     for (const { payload, marker, what } of traversalPayloads()) {
       try {
