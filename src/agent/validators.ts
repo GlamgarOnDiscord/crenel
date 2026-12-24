@@ -998,6 +998,22 @@ const exploreInjectionValidator: Validator = {
       } catch (e) { leads.push(`nosql template probe failed: ${(e as Error).message}`); }
     }
 
+    // Code evaluation: the whole value is handed to the language's own evaluator (eval of a "formula", a deserialised
+    // expression). The value is an expression of that language that runs the same shell arithmetic as the command
+    // probes and returns its output: nonce+"49" in the answer means the evaluator reached the operating system. An
+    // arithmetic or sandboxed evaluator computes 7*7 but loads no module and starts no process, so it never proves.
+    const codeEval = async (): Promise<ClaimVerdict | null> => {
+      for (const [lang, form] of [["Python", `__import__('os').popen('echo T$((7*7))').read()`], ["JavaScript", `require('child_process').execSync('echo T$((7*7))').toString()`], ["JavaScript", `process.mainModule.require('child_process').execSync('echo T$((7*7))').toString()`], ["PHP", `system('echo T$((7*7))')`], ["Ruby", `%x(echo T$((7*7)))`]] as const) {
+        try {
+          const t = nonce(pname + form);
+          const res = await fetchWith(form.replace("T", t));
+          const r = templateOracle({ token: t, product: "49", body: res.body });
+          if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Code injection in ${pname} at ${pathOnly(url0)}: the value is evaluated as ${lang} code, which ran a shell command (${r.reason})`, evidence: ev(r.reason), ceiling: "critical" };
+        } catch (e) { leads.push(`code probe failed: ${(e as Error).message}`); }
+      }
+      return null;
+    };
+
     // 1. SQL injection — boolean/error differential (strongest, hardest to fake).
     // Try standard breakout contexts (string with different closers, and numeric):
     // generic SQLi technique, not a signature for any target. First clean proof wins.
@@ -1066,6 +1082,8 @@ const exploreInjectionValidator: Validator = {
         if (truthy.status === falsy.status && truthy.body === falsy.body) continue;
         const r = expressionOracle({ truthy, truthy2: await fetchWith(cond("||", "2", "2")), falsy });
         if (r.verdict === "proven" && !sameAnswer(truthy, await fetchWith(cond("||", "1", "1")))) { leads.push("expression: TRUE asked again answers differently: the route is not stable enough for a differential"); continue; }
+        // A value evaluated as an expression may be evaluated by the whole language: that is the graver finding.
+        if (r.verdict === "proven") { const code = await codeEval(); if (code) return code; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: ${r.reason}: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !leads.some((l) => l.startsWith("expression: "))) leads.push(`expression: ${r.reason}`);
       }
@@ -1120,6 +1138,9 @@ const exploreInjectionValidator: Validator = {
         if (r.verdict === "lead") leads.push(`cmd ${form.trim()}: ${r.reason}`);
       } catch (e) { leads.push(`command probe failed: ${(e as Error).message}`); }
     }
+
+    // 4b. Code evaluation (above).
+    { const code = await codeEval(); if (code) return code; }
 
     if (reflected) return reflected;
 

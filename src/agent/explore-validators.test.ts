@@ -831,6 +831,34 @@ test("injection: markup reflected in an attribute is proven only when the quote 
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("injection: a value handed to the language's evaluator is proven by a shell arithmetic it returns, a calculator is not", async () => {
+  const { execSync } = await import("node:child_process");
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("expr") ?? "";
+    const send = (code: number, b: string) => { res.writeHead(code, { "content-type": "text/plain" }); res.end(b); };
+    // eval() with what a script of the runtime sees.
+    if (u.pathname === "/calc") { try { return send(200, `= ${String(runInNewContext(v, { require: (m: string) => (m === "child_process" ? { execSync } : {}) }))}`); } catch { return send(500, "error"); } }
+    // The same without anything of the runtime: it computes, loads nothing.
+    if (u.pathname === "/calc-safe") { try { return send(200, `= ${String(runInNewContext(v, {}))}`); } catch { return send(500, "error"); } }
+    // And a page that only prints the value back.
+    if (u.pathname === "/calc-echo") return send(200, `= ${v}`);
+    send(404, "");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-code-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/calc?expr=1%2B1", param: "expr", value: "1+1" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /^Code injection in expr.*evaluated as JavaScript code/);
+    for (const safe of ["/calc-safe?expr=1%2B1", "/calc-echo?expr=1%2B1"]) {
+      const s = await validateClaim(claim("explore.injection", { url: safe, param: "expr", value: "1+1" }), env);
+      assert.doesNotMatch(s.reason, /^Code injection|^OS command/, `${safe}: ${s.reason}`);
+    }
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("injection: a search page that prints the value back is compared without that echo, unless the echo is cut for one answer", async () => {
   const rows = ["1 espresso", "2 mocha", "3 latte"];
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
