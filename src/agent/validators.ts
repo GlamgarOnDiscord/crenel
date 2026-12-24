@@ -1522,16 +1522,13 @@ const exploreDomXssValidator: Validator = {
     // A page behind a session is loaded as the account the claim names, with its cookies for this origin only.
     const session = await browserSession(actor, env, url0);
     const who = session ? ` loaded as account ${actor!.toUpperCase()}` : actor && actor !== "anon" ? ` loaded without a session (account ${actor.toUpperCase()}'s is not a cookie)` : "";
-    let last = "no script execution observed in the browser";
-    // One payload per place a sink can write to, in each spelling a script may read back; the first whose script runs is the proof.
-    const tries = domXssPayloads(t).flatMap((payload) => (["component", "typed"] as const).map((how) => withPayload(payload, how)));
-    for (const full of [...new Set(tries)]) {
-      const r = await proveDomXss(full, t, { executablePath: opts.domXssBrowser, playwrightPath: opts.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u), session });
-      if (!r.available) return no(r.reason);
-      if (r.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `DOM XSS in ${d.param ?? "url"} at ${tmpl ? dUrl.slice(0, 80) : pathOnly(url0)}${who}: ${r.reason}`, evidence: { request: `GET ${pathOnly(full)} (browser-executed${session ? `, as account ${actor!.toUpperCase()}` : ""})`, response: r.reason }, ceiling: "high" };
-      last = r.reason;
-    }
-    return no(`${last}${who}, with ${domXssPayloads(t).length} payloads (markup, the inside of a select or a textarea, a javascript: address), each encoded as a component and as typed in the address bar`);
+    // One payload per place a sink can write to, in each spelling a script may read back, loaded in one browser;
+    // the first whose script runs is the proof.
+    const tries = [...new Set(domXssPayloads(t).flatMap((payload) => (["component", "typed"] as const).map((how) => withPayload(payload, how))))];
+    const r = await proveDomXss(tries, t, { executablePath: opts.domXssBrowser, playwrightPath: opts.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u), session });
+    if (!r.available) return no(r.reason);
+    if (r.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `DOM XSS in ${d.param ?? "url"} at ${tmpl ? dUrl.slice(0, 80) : pathOnly(url0)}${who}: ${r.reason}`, evidence: { request: `GET ${pathOnly(r.url ?? tries[0]!)} (browser-executed${session ? `, as account ${actor!.toUpperCase()}` : ""})`, response: r.reason }, ceiling: "high" };
+    return no(`${r.reason}${who}, with ${domXssPayloads(t).length} payloads (markup, the inside of a select or a textarea, a javascript: address), each encoded as a component and as typed in the address bar`);
   },
 };
 

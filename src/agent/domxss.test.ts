@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
 import { validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
-import { cookiePairs, domXssPayloads, spellInAddress } from "./domxss.js";
+import { cookiePairs, domXssPayloads, leavesOrigin, spellInAddress } from "./domxss.js";
 
 // Portable: read the Playwright entry and the Chromium binary from the env vars
 // domxss.ts honours (CRENEL_PLAYWRIGHT / CRENEL_BROWSER); unset on CI -> skipped.
@@ -54,11 +54,23 @@ test("cookiePairs, domXssPayloads: the cookies of a header, and one payload per 
   assert.equal(spellInAddress(`<a/b="c">&d#e+f`, "component"), "%3Ca%2Fb%3D%22c%22%3E%26d%23e%2Bf");
   assert.equal(spellInAddress(`<a/b="c">&d#e+f`, "typed"), "%3Ca/b=%22c%22%3E%26d%23e%2Bf");
   assert.equal(decodeURI(spellInAddress(p[1]!, "typed")), p[1]);
+  // A cookie is held for a host, not for a port: the same host on another port or scheme would receive it.
+  assert.equal(leavesOrigin("http://app.test:8080/x", "http://app.test:8080"), false);
+  assert.equal(leavesOrigin("http://app.test:9090/x", "http://app.test:8080"), true);
+  assert.equal(leavesOrigin("https://app.test:8080/x", "http://app.test:8080"), true);
+  assert.equal(leavesOrigin("http://cdn.test/x", "http://app.test:8080"), false, "another host never receives the cookie: the allowlist decides");
+  assert.equal(leavesOrigin("not an address", "http://app.test:8080"), true);
 });
 
 test("explore.dom-xss loads a page behind a session as the account, and reaches a sink inside a select", async (t) => {
   if (!PW || !CHR) { t.skip("set CRENEL_PLAYWRIGHT and CRENEL_BROWSER to run the DOM-XSS browser test"); return; }
-  let foreign = 0;
+  const foreign: string[] = [];
+  const other = createServer((q, res) => { foreign.push(`${q.url} ${q.headers.cookie ? "with" : "without"} a cookie`); res.end("x"); });
+  await new Promise<void>((r) => other.listen(0, "127.0.0.1", r));
+  const op = (other.address() as AddressInfo).port;
+  // Every signed-in page asks two other places: the target's host on another port, where a browser would send the
+  // session cookie, and a host outside the allowlist.
+  const asks = `<img src="http://127.0.0.1:${op}/same-host"><img src="http://localhost:${op}/other-host">`;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x"), signedIn = /(?:^|;\s*)sid=s-ana(?:;|$)/.test(req.headers.cookie ?? "");
     if (u.pathname === "/session" && req.method === "POST") { res.writeHead(302, { location: "/home", "set-cookie": "sid=s-ana; Path=/; HttpOnly" }); return res.end(); }
@@ -66,13 +78,11 @@ test("explore.dom-xss loads a page behind a session as the account, and reaches 
     // Behind the session, the page's own script writes the parameter into a select: an element alone does not run there.
     if (!signedIn) return res.end("<!doctype html><html><body><form method=post action=/session><input name=username><input name=password type=password></form></body></html>");
     // /whole reads its address decoded as a whole: a slash or an equals sign encoded as a component stays encoded there.
-    if (u.pathname === "/whole") return res.end(`<!doctype html><html><body><script>var h=location.href,v=decodeURI(h.substring(h.indexOf('lang=')+5));document.write('<select><option>'+v+'</option></select>');</script></body></html>`);
+    if (u.pathname === "/whole") return res.end(`<!doctype html><html><body>${asks}<script>var h=location.href,v=decodeURI(h.substring(h.indexOf('lang=')+5));document.write('<select><option>'+v+'</option></select>');</script></body></html>`);
     const sink = u.pathname === "/safe" ? "var o=document.createElement('option');o.textContent=v;document.getElementById('s').appendChild(o);" : "document.write('<select><option>'+v+'</option></select>');";
-    res.end(`<!doctype html><html><body><select id=s></select><script>var v=decodeURIComponent((location.search.match(/lang=([^&]*)/)||[])[1]||'');${sink}</script></body></html>`);
+    res.end(`<!doctype html><html><body>${asks}<select id=s></select><script>var v=decodeURIComponent((location.search.match(/lang=([^&]*)/)||[])[1]||'');${sink}</script></body></html>`);
   });
-  const other = createServer((_q, res) => { foreign++; res.end("x"); });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
-  await new Promise<void>((r) => other.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
   const dir = mkdtempSync(join(tmpdir(), "crenel-dx-"));
   process.env.CRENEL_TEST_DX_PW = "pw-ana";
@@ -95,6 +105,6 @@ test("explore.dom-xss loads a page behind a session as the account, and reaches 
     assert.equal(whole.state, "proven", whole.reason);
     // Proven by the spelling typed in the address bar: the slash and the equals sign went as they are.
     assert.match(String(whole.evidence?.request), /img\/src=/);
-    assert.equal(foreign, 0, "the session never left the target's origin");
+    assert.deepEqual(foreign, [], "neither the other port of the target's host nor the host outside the allowlist was reached");
   } finally { srv.close(); other.close(); rmSync(dir, { recursive: true, force: true }); delete process.env.CRENEL_TEST_DX_PW; }
 });
