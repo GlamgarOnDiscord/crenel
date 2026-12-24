@@ -719,15 +719,17 @@ export class Explorer {
     this.noted.add(id);
     this.notedLeads++;
     const reqs = (a.requests ?? []).map((r) => `${(r.method ?? "GET").toUpperCase()} ${resolveExploreUrl(r.url, this.d.config.scope.stagingUrl) ?? r.url} as=${r.as ?? "anon"}`);
+    const where = a.location ?? reqs[0];
     this.found.push({
       f: {
         id, check: "explore", title: one(a.title, 160), severity: capSev(a.severity, "medium"), state: "unproven",
-        location: one(a.location ?? (reqs[0] ?? "exploration"), 300),
+        location: one(where ?? "exploration", 300),
         description: `Piste du modèle, non prouvée (aucun validateur ne l'a rejouée). Raisonnement du modèle: ${one(a.reasoning, 1500)}` + (reqs.length ? ` Requêtes: ${reqs.join(" | ")}.` : "") + this.recent(),
         remediation: "Vérifier à la main, ou la reformuler en affirmation qu'un validateur peut rejouer (claim.submit).",
       },
     });
-    return { text: "piste notée (non prouvée)", summary: "lead noted" };
+    // The journal names the lead: a run that is cut before its findings are stored still says what it suspected.
+    return { text: "piste notée (non prouvée)", summary: `lead noted: ${one(a.title, 160)}${where ? ` (${one(where, 100)})` : ""}` };
   }
 
   /**
