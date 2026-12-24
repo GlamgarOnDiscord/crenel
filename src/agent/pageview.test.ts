@@ -64,6 +64,8 @@ test("pageView: a value written back escaped or encoded is shown too, a long one
   assert.match(v, /raw: zq7"><b>x'y/);
   assert.match(v, /escaped: zq7&quot;&gt;&lt;b&gt;x&#x27;y/);
   assert.match(v, /q=zq7%22%3E%3Cb%3Ex'y/);
+  // A form writes a space as a plus sign.
+  assert.match(pageView(page(`<a href="/s?q=two+words+zq5">again</a>`), { seen: new Set(), sent: ["two words zq5"], max: 3000 })!, /Tes valeurs[^\n]*\n…[^\n]*q=two\+words\+zq5/);
   const long = "L".repeat(4000), cut = pageView(page(`<p>${long}</p><form method=post action=/after><input name=kept></form>`), { seen: new Set(), sent: [long], max: 3000 })!;
   assert.match(cut, /L{120}\[…\]/);
   assert.match(cut, /POST \/after: kept/, "the form after a long echo is still shown");
@@ -82,6 +84,14 @@ test("formsOf, linksOf: what a browser does not render is not a form or a link; 
   const html = `<!-- <form action="/ghost"><input name="g"></form> <a href="/ghost-link">g</a> --><script>var t = '<form action="/in-script"><input name="s"></form><a href="/script-link">s</a>';</script><template><form action="/in-template"><input name="t"></form></template><form action=/real method=post><input name=r></form><a href=/plain>p</a><a class="x" href='/single#frag'>s</a><a href="#top">t</a><a href="javascript:void(0)">j</a>`;
   assert.deepEqual(formsOf(html).map((f) => [f.method, f.action, f.fields.map((x) => x.name)]), [["POST", "/real", ["r"]]]);
   assert.deepEqual(linksOf(html), ["/plain", "/single"]);
+  // A type or a method as long as the target likes does not take the room of the rest.
+  const wide = formsOf(`<form method="${"M".repeat(500)}" action="/a"><input name="x" type="${"T".repeat(500)}"></form>`)[0]!;
+  assert.ok(wide.method.length <= 11 && wide.fields[0]!.type.length <= 21);
+  // A script written inside a template or a style sheet is not shown as an inline script.
+  const inert = page(`<template><script>var inTemplate = "never runs, only text of a template";</script></template><script>var live = "this one runs in the page";</script>`);
+  const shown = pageView(inert, { seen: new Set(), max: 3000 })!;
+  assert.match(shown, /var live = /);
+  assert.doesNotMatch(shown, /inTemplate/);
 });
 
 test("formsOf: fields outside any form are kept apart, an unclosed form ends at the next one", () => {
@@ -95,6 +105,10 @@ test("pageMap: a link is a place by its path and parameter names, a form by its 
     + `<form method="post" action="/logout"><button>Leave</button></form><input name="loose"><!-- <a href="/commented">c</a> -->`, "http://app.test/docs/edit?id=7");
   assert.deepEqual([...m.links.values()], ["/docs/list?page=2", "/docs/list?sort=name"]);
   assert.deepEqual([...m.forms.values()], [`POST /docs/save?draft=1: title, id (hidden)="7"`, `POST /docs/save?draft=1: remove (hidden)="7"`, "POST /logout: aucun champ nommé", "(champs envoyés par script) /docs/edit?id=7: loose"]);
+  // A name that holds the separator does not make two places one.
+  const odd = pageMap(`<a href="/p?a%26b=1">one name</a><a href="/p?a=1&b=2">two names</a><form method="post" action="/f"><input name="a,b"></form><form method="post" action="/f"><input name="a"><input name="b"></form>`, "http://app.test/");
+  assert.equal(odd.links.size, 2);
+  assert.equal(odd.forms.size, 2);
   const none = pageMap("<a href='/x'>x</a>", "not a url");
   assert.equal(none.forms.size + none.links.size, 0);
 });

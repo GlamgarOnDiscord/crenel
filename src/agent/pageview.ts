@@ -37,7 +37,7 @@ const fieldsOf = (html: string): Field[] => {
     if (!name) continue;
     if (tag === "select") out.push({ name, type: "select", options: [...(m[5] ?? "").matchAll(/<option\b([^>]*)>([^<]*)/gi)].slice(0, 6).map((o) => one(attr(` ${o[1] ?? ""}`, "value") ?? decode(o[2] ?? ""), 30)) });
     else if (tag === "textarea") out.push({ name, type: "textarea", value: one(decode(m[5] ?? ""), 60) || undefined });
-    else out.push({ name, type: (attr(a, "type") ?? (tag === "button" ? "submit" : "text")).toLowerCase(), value: attr(a, "value") === undefined ? undefined : one(attr(a, "value")!, 60) });
+    else out.push({ name, type: one(attr(a, "type") ?? (tag === "button" ? "submit" : "text"), 20).toLowerCase(), value: attr(a, "value") === undefined ? undefined : one(attr(a, "value")!, 60) });
   }
   return out;
 };
@@ -51,7 +51,7 @@ export function formsOf(html: string): Form[] {
   let rest = live;
   for (const m of live.matchAll(/<form\b([^>]*)>([\s\S]*?)(?:<\/form>|(?=<form\b)|$)/gi)) {
     const a = ` ${m[1] ?? ""}`;
-    forms.push({ method: (attr(a, "method") ?? "GET").toUpperCase(), action: attr(a, "action") ?? "", fields: fieldsOf(m[2] ?? "") });
+    forms.push({ method: one(attr(a, "method") || "GET", 10).toUpperCase(), action: attr(a, "action") ?? "", fields: fieldsOf(m[2] ?? "") });
     rest = rest.replace(m[0], "");
   }
   const loose = fieldsOf(rest);
@@ -86,8 +86,8 @@ const fit = (lines: string[], room: number): { shown: string[]; more: number } =
 };
 
 const HTML_ESC: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-/** The ways a server writes a value back: as it is, escaped for HTML (two spellings of the apostrophe), encoded for a URL. */
-const written = (v: string): string[] => { const e = v.replace(/[&<>"']/g, (c) => HTML_ESC[c]!); return [...new Set([v, e, e.replace(/&#39;/g, "&#x27;"), encodeURIComponent(v)])]; };
+/** The ways a server writes a value back: as it is, escaped for HTML (two spellings of the apostrophe), encoded for a URL or for a form (a space as "+"). */
+const written = (v: string): string[] => { const e = v.replace(/[&<>"']/g, (c) => HTML_ESC[c]!), u = encodeURIComponent(v); return [...new Set([v, e, e.replace(/&#39;/g, "&#x27;"), u, u.replace(/%20/g, "+")])]; };
 
 /**
  * The view of `html`, or null when the page fits in `max` characters or is not HTML. `seen` is read, then filled
@@ -122,7 +122,8 @@ export function pageView(html: string, opts: { seen: Set<string>; sent?: string[
   const left = [text.more ? `${text.more} ligne(s) nouvelle(s) non montrée(s) faute de place` : "", text.old ? `${text.old} déjà montrée(s) sur une page précédente` : ""].filter(Boolean).join(", ");
   parts.push(`${text.shown.length ? `Texte nouveau:\n${text.shown.join("\n")}` : "Aucun texte nouveau sur cette page."}${left ? `\n(${left})` : ""}`);
   const bare = uncommented(html), more = (n: number): string => (n ? `\n(et ${n} autre(s), faute de place)` : "");
-  const scripts = take("s", [...bare.matchAll(/<script\b(?![^>]*\ssrc\s*=)[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((m) => one(m[1] ?? "", 400)).filter((x) => x.length > 20), ROOM.scripts);
+  // A script written inside a template or a style sheet is text there, not a script.
+  const scripts = take("s", [...bare.replace(/<(style|template)\b[\s\S]*?<\/\1\s*>/gi, "\n").matchAll(/<script\b(?![^>]*\ssrc\s*=)[^>]*>([\s\S]*?)<\/script\s*>/gi)].map((m) => one(m[1] ?? "", 400)).filter((x) => x.length > 20), ROOM.scripts);
   if (scripts.shown.length || scripts.more) parts.push(`Scripts en ligne nouveaux:\n${scripts.shown.join("\n")}${more(scripts.more)}`);
   const comments = take("c", [...html.matchAll(/<!--([\s\S]*?)-->/g)].map((m) => one(m[1] ?? "", 150)).filter((x) => x.length > 3), ROOM.comments);
   if (comments.shown.length || comments.more) parts.push(`Commentaires nouveaux:\n${comments.shown.join("\n")}${more(comments.more)}`);
@@ -142,12 +143,13 @@ export function pageMap(html: string, url: string): { forms: Map<string, string>
   let base: URL;
   try { base = new URL(url); } catch { return { forms, links }; }
   const at = (ref: string): URL | null => { try { const u = new URL(ref || base.href, base); return u.origin === base.origin ? u : null; } catch { return null; } };
-  const place = (u: URL): string => `${u.pathname}?${[...new Set(u.searchParams.keys())].sort().join("&")}`;
+  // Names are kept as a list, not joined: a name may hold any separator.
+  const place = (u: URL): string => JSON.stringify([u.pathname, [...new Set(u.searchParams.keys())].sort()]);
   for (const f of formsOf(html)) {
     const u = f.method ? at(f.action) : base;
     // Fields no form holds are sent by a script, to an address the markup does not give: kept under the page's.
     if (!u || (!f.method && !f.fields.length)) continue;
-    const key = `${f.method || "SCRIPT"} ${place(u)} ${f.fields.map((x) => x.name).sort().join(",")}`;
+    const key = JSON.stringify([f.method || "SCRIPT", place(u), f.fields.map((x) => x.name).sort()]);
     if (!forms.has(key)) forms.set(key, f.method ? showForm(f, `${u.pathname}${u.search}`, 260) : `(champs envoyés par script) ${u.pathname}${u.search}: ${showForm(f, "", 220).replace(/^champs hors formulaire: /, "")}`);
   }
   for (const ref of linksOf(html)) {
