@@ -173,9 +173,10 @@ export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username:
   const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(nested(fields));
   const t0 = Date.now();
   const res = await safeFetch(loginUrl(ctx, spec), ctx.scope, { method: "POST", body, followRedirects: false, headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*" } });
-  // Where the login sends the browser (path only): on a form login, often all that tells a session from a refusal.
+  // Where the login sends the browser (path and query: /login?error=1 is not /login): on a form login, often all
+  // that tells a session from a refusal.
   let location: string | undefined;
-  try { const l = res.headers.get("location"); if (l) location = new URL(l, loginUrl(ctx, spec)).pathname; } catch { /* not a URL */ }
+  try { const l = res.headers.get("location"); if (l) { const to = new URL(l, loginUrl(ctx, spec)); location = to.pathname + to.search; } } catch { /* not a URL */ }
   return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0, location };
 }
 

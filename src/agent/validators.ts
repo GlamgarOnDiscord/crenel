@@ -1236,7 +1236,14 @@ const exploreStoredXssValidator: Validator = {
       ? (where === "json" ? JSON.stringify(d.storeBody) : new URLSearchParams(Object.entries(d.storeBody as Record<string, unknown>).map(([k, v]) => [k, String(v)] as [string, string])).toString()) : undefined;
     const t = nonce(String(d.storeParam ?? "stored"));
     const payload = `<svg/onload=1>${t}`;
-    const sBase: ExploreRequest = { url: d.storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : (storeGql ? "POST" : "POST"), as: actor, body: storeBody };
+    // In query mode the other fields the request needs are query parameters too.
+    let storeUrl = d.storeUrl;
+    if (where === "query" && d.storeBody !== undefined && d.storeBody !== null) {
+      const extra = typeof d.storeBody === "string" ? new URLSearchParams(d.storeBody) : typeof d.storeBody === "object" && !Array.isArray(d.storeBody) ? new URLSearchParams(Object.entries(d.storeBody as Record<string, unknown>).map(([k, v]) => [k, String(v)] as [string, string])) : null;
+      const u = extra ? resolveExploreUrl(d.storeUrl, env.stagingUrl) : null;
+      if (u && extra) { const full = new URL(u); for (const [k, v] of extra) if (!full.searchParams.has(k)) full.searchParams.set(k, v); storeUrl = full.toString(); }
+    }
+    const sBase: ExploreRequest = { url: storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : (storeGql ? "POST" : "POST"), as: actor, body: storeBody };
     const sReq = storeGql ? { ...injectGraphql(d.storeUrl, storeGql, payload), as: actor } : injectParam(sBase, d.storeParam as string, payload, where);
     try { await sendAs(sReq, actor, env, resolveExploreUrl(sReq.url, env.stagingUrl) ?? sUrl); } catch (e) { return no(`store request failed: ${(e as Error).message}`); }
     let body: string;
@@ -1665,7 +1672,13 @@ const exploreTakeoverValidator: Validator = {
         oldWorksAfter = !!(await tryLogin(old));
       }
     } catch (e) { failure = (e as Error).message; }
-    if (newWorksAfterControl) return no(`${takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason}; ${await (async () => { try { await write(url, old, attacker); return (await tryLogin(old)) ? `${victim.toUpperCase()}'s declared password logs in again; a write that sets a password whoever it names may have changed other accounts: check them by hand` : `${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`; } catch { return `${victim.toUpperCase()}'s declared password may not log in any more: check it by hand`; } })()}`);
+    if (newWorksAfterControl) {
+      // The control changed the password: put it back, then drop the victim's held session as on every other path
+      // (after the restore: a login taken while the password is still the probe's would be held for nothing).
+      const note = await (async () => { try { await write(url, old, attacker); return (await tryLogin(old)) ? `${victim.toUpperCase()}'s declared password logs in again; a write that sets a password whoever it names may have changed other accounts: check them by hand` : `${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`; } catch { return `${victim.toUpperCase()}'s declared password may not log in any more: check it by hand`; } })();
+      forgetSession(spec);
+      return no(`${takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason}; ${note}`);
+    }
     // Put the password back: as the victim (its new session), else by the same write the attacker used.
     let restored = false;
     try {
@@ -2070,6 +2083,7 @@ const exploreErrorDisclosureValidator: Validator = {
     if (!url || !control) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url) || !env.scope.isHostAllowed(control)) return no("off-scope host");
     const sameBodyRoute = withBody && typeof d.controlBody === "string" && d.controlBody !== d.body;
+    if (withBody && !sameBodyRoute) return no("need detail.controlBody: a well-formed body for the same request, which must answer without a trace");
     if (!withBody && url === control) return no("detail.control must be another request: one that does not fail");
     const actor = (typeof d.as === "string" ? d.as : "anon") as Actor;
     const read = async (u: string) => { const r = await sendAs({ method: "GET", url: u }, actor, env, u); return { status: r.status, body: r.body }; };

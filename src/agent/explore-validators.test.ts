@@ -371,6 +371,8 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     if (req.method === "POST" && u.pathname === "/product") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); if (p.get("id") && p.get("name")) stored=p.get("description")??""; res.writeHead(200); res.end("ok"); }); return; }
+    // The same form taken from the query string.
+    if (u.pathname === "/product-q") { if (u.searchParams.get("id") && u.searchParams.get("name")) stored = u.searchParams.get("description") ?? ""; res.writeHead(200); res.end("ok"); return; }
     if (req.method === "POST" && u.pathname === "/comment") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); stored=p.get("text")??""; res.writeHead(200); res.end("saved"); }); return; }
     if (u.pathname === "/wall") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored}</div>`); return; }       // unescaped
     if (u.pathname === "/wall-safe") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored.replace(/</g,"&lt;")}</div>`); return; } // escaped
@@ -392,6 +394,11 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
     assert.equal((await validateClaim(form({}), env)).state, "unproven", "without its other fields the form stores nothing");
     const full = await validateClaim(form({ storeBody: { id: "3", name: "probe" } }), env);
     assert.equal(full.state, "proven", full.reason);
+    stored = "";
+    const q = (extra: Record<string, unknown>): Claim => ({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/product-q", storeParam: "description", storeWhere: "query", storeMethod: "GET", retrieveUrl: "/wall", ...extra } });
+    assert.equal((await validateClaim(q({}), env)).state, "unproven");
+    const viaQuery = await validateClaim(q({ storeBody: "id=3&name=probe" }), env);
+    assert.equal(viaQuery.state, "proven", `in query mode the other fields go in the query: ${viaQuery.reason}`);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -615,7 +622,7 @@ test("error-disclosure: a read that answers with its stack trace is proven; an e
     const post = await validateClaim(claim("explore.error-disclosure", { url: "/calc", method: "POST", body: "eqn=(", controlBody: "eqn=2%2B2" }), active);
     assert.equal(post.state, "proven", post.reason);
     assert.match(post.evidence?.control ?? "", /well-formed body/);
-    assert.match((await validateClaim(claim("explore.error-disclosure", { url: "/calc", method: "POST", body: "eqn=(" }), active)).reason, /SAME route/, "HTTP 200 with a trace needs the same request with a body that works");
+    assert.match((await validateClaim(claim("explore.error-disclosure", { url: "/calc", method: "POST", body: "eqn=(" }), active)).reason, /controlBody/, "a request with a body needs the same request with a body that works");
     assert.match((await run({ url: "/items/zz/" })).reason, /SAME route/, "HTTP 200 without a same-route control");
     assert.match((await run({ url: "/items/zz/", control: "/" })).reason, /SAME route/);
     assert.match((await run({ url: "/orders/zz/", control: "/orders/1/" })).reason, /no stack trace/);

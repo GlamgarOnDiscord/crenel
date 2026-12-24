@@ -320,7 +320,8 @@ test("account-takeover on a form: the victim named by the id it reads on its own
     const all = await validateClaim(claim("explore.account-takeover", { ...d, url: "/all-account-form" }), form);
     assert.equal(all.state, "unproven");
     assert.match(all.reason, /does not go to the account it names/);
-    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/account-form" }), form)).state, "proven", "the declared password logs in again");
+    const again = await validateClaim(claim("explore.account-takeover", { ...d, url: "/account-form" }), form);
+    assert.equal(again.state, "proven", `the declared password logs in again: ${again.reason}`);
     assert.match((await validateClaim(claim("explore.account-takeover", { ...d, idFrom: undefined, url: "/account-form" }), form)).reason, /idFrom/);
     assert.match((await validateClaim(claim("explore.account-takeover", { ...d, idFrom: { url: "/me-form", field: "nope" }, url: "/account-form" }), form)).reason, /its id is not known/);
     assert.match((await validateClaim(claim("explore.account-takeover", { ...d, body: { password: "__PASSWORD__" }, url: "/account-form" }), form)).reason, /need the victim named/);

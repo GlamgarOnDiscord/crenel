@@ -16,6 +16,8 @@ test("fieldValue reads a server-rendered form: the control named like the field"
   assert.equal(fieldValue(page, "missing"), undefined);
   assert.equal(fieldValue(`<input name="q" value="a"><input name="q" value="b">`, "q"), undefined, "two controls, two values: which is the object's cannot be told");
   assert.equal(fieldValue("email: a@example.test", "email"), undefined, "plain text is not a form");
+  assert.equal(fieldValue(`<select name="lang"><option value="fr">Français</option><option value="en">English</option></select>`, "lang"), "fr", "no option marked: the first one is shown");
+  assert.equal(fieldValue(`<input name="x" value="a&#x110000;b&#65;">`, "x"), "a&#x110000;bA", "a reference to no character is left as it is");
 });
 
 test("fieldValue reads scalars at any depth", () => {

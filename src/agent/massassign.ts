@@ -60,7 +60,7 @@ export function fieldRaw(body: string, field: string): string | number | boolean
   return walk(root);
 }
 
-const unescapeHtml = (t: string) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (_, d: string | undefined, h: string | undefined, n: string | undefined) => d ? String.fromCodePoint(Number(d)) : h ? String.fromCodePoint(parseInt(h, 16)) : ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[n!.toLowerCase()]!);
+const unescapeHtml = (t: string) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (m: string, d: string | undefined, h: string | undefined, n: string | undefined) => d || h ? ((c) => (c <= 0x10ffff ? String.fromCodePoint(c) : m))(d ? Number(d) : parseInt(h!, 16)) : ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[n!.toLowerCase()]!);
 
 /** A server-rendered page shows an object to its owner as a form: the value of the control named `field` (an input's
  * value, a textarea's text, a select's chosen option). Undefined when no control has that name, or when two hold
@@ -82,7 +82,8 @@ export function formField(html: string, field: string): string | undefined {
       if (end < 0) continue;
       const inner = html.slice(m.index! + tag.length, end);
       if (kind === "textarea") found.push(unescapeHtml(inner.replace(/^\r?\n/, "")));
-      else { const o = /<option\b[^>]*\sselected\b[^>]*>([^<]*)/i.exec(inner); if (o) found.push(attr(o[0].slice(0, o[0].indexOf(">") + 1), "value") ?? unescapeHtml(o[1]!.trim())); }
+      // The chosen option, or the first one: a browser shows that one when none is marked.
+      else { const o = /<option\b[^>]*\sselected\b[^>]*>([^<]*)/i.exec(inner) ?? /<option\b[^>]*>([^<]*)/i.exec(inner); if (o) found.push(attr(o[0].slice(0, o[0].indexOf(">") + 1), "value") ?? unescapeHtml(o[1]!.trim())); }
     }
   }
   return found.length && found.every((v) => v === found[0]) ? found[0] : undefined;
