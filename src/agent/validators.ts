@@ -28,7 +28,7 @@ import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_
 import { crossSiteCookies, forgedText, forgedUrl, forgedFields, csrfOracle, FOREIGN_ORIGIN, type Read as CsrfRead } from "./csrf.js";
 import { cookieHeader, fixationOracle, heldCookies, readerOf, type Jar, type Page } from "./fixation.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, loginTells, answeredAsAccepted, answeredAsRefused, type Attempt } from "./authguard.js";
-import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
+import { browserAvailable, proveDomXss, domXssPayloads, spellInAddress, type AddressSpelling, type BrowserSession } from "./domxss.js";
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, jwtUnverifiedOracle, withClaims, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
@@ -515,6 +515,19 @@ export function actorMarker(options: Record<string, unknown>, actor: Actor): str
 }
 
 /** Send a model-described request as `actor`, through the scoped client. */
+/**
+ * The session a browser proof loads a page with: the cookies of `actor`'s session that go to `url`, for that origin
+ * alone. Undefined for no account, and for an account whose session is only a token its client holds (a browser
+ * that navigates sends no such header: the page is then loaded as a visitor, and the verdict says so).
+ */
+async function browserSession(actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl">, url: string): Promise<BrowserSession | undefined> {
+  if (!actor || actor === "anon") return undefined;
+  const accounts = ((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts;
+  try { await ensureSessions(accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl); } catch { return undefined; }
+  const cookie = sessionCookie(accounts?.[actor], Date.now(), url, env.stagingUrl);
+  return cookie ? { cookie, origin: new URL(url).origin } : undefined;
+}
+
 export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor">, urlOverride?: string, own?: Record<string, string>, followRedirects = true): Promise<SafeResponse> {
   const url = urlOverride ?? resolveExploreUrl(req.url, env.stagingUrl);
   if (!url) throw new Error(`not an http(s) URL: ${String(req.url).slice(0, 120)}`);
@@ -1451,7 +1464,7 @@ const exploreStoredXssValidator: Validator = {
         const live = `<img src=x onerror=alert('${t2}')>`;
         const lReq = storeGql ? { ...injectGraphql(d.storeUrl, storeGql, live), as: actor } : injectParam(sBase, d.storeParam as string, live, where);
         try { await sendAs(lReq, actor, env, resolveExploreUrl(lReq.url, env.stagingUrl) ?? sUrl); } catch (e) { return no(`second store request failed: ${(e as Error).message}`); }
-        const b = await proveDomXss(render, t2, { executablePath: bo.domXssBrowser, playwrightPath: bo.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u) });
+        const b = await proveDomXss(render, t2, { executablePath: bo.domXssBrowser, playwrightPath: bo.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u), session: await browserSession(actor, env, render) });
         const stays = `; the probes "${payload}" and "${live}" stay in the records stored via ${pathOnly(sUrl)}: delete them`;
         if (b.available && b.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stored XSS: markup stored via ${pathOnly(sUrl)} runs in the page ${pathOnly(render)} (${b.reason})${stays}`, evidence: { request: `store ${pathOnly(sUrl)} → render ${pathOnly(render)} (browser-executed)`, response: b.reason }, ceiling: "high" };
         return no(`the stored markup comes back unescaped in ${ctype.split(";")[0]}, and in the page ${pathOnly(render)}: ${b.reason}${stays}`);
@@ -1486,29 +1499,39 @@ const exploreDomXssValidator: Validator = {
     const where: "query" | "body" = d.where === "body" ? "body" : "query";
     if (!tmpl && where === "body") return no("DOM XSS proof loads a URL in a browser: use a query parameter or a __INJECT__ url");
     const t = nonce(String(d.param ?? "dom"));
-    let full: string;
-    if (tmpl) {
-      const payloadEnc = encodeURIComponent(domXssPayload(t));
-      full = resolveExploreUrl(d.url.replace(/__INJECT__/g, payloadEnc), env.stagingUrl) ?? url0;
-    } else if (d.url.includes("#")) {
-      // SPA hash route: the param lives in the fragment (…/#/search?q=…), not the
-      // main query. Inject there so the client router reads it.
-      const [head, ...fragParts] = d.url.split("#");
-      const frag = fragParts.join("#");
-      const [fpath, fquery = ""] = frag.split("?");
-      const fp = new URLSearchParams(fquery);
-      fp.set(d.param as string, domXssPayload(t));
-      full = resolveExploreUrl(`${head}#${fpath}?${fp.toString()}`, env.stagingUrl) ?? url0;
-    } else {
-      const base: ExploreRequest = { url: d.url, method: "GET", as: parseActor(d.as) };
-      const req = injectParam(base, d.param as string, domXssPayload(t), where);
-      full = resolveExploreUrl(req.url, env.stagingUrl) ?? url0;
-    }
+    const actor = parseActor(d.as);
+    const dUrl = d.url as string;
+    /** The address to load with `payload` where the claim says the value goes, written as `how` says. */
+    const withPayload = (payload: string, how: AddressSpelling): string => {
+      // A placeholder of letters and digits goes through every builder unchanged; the payload takes its place after.
+      const hole = `crenelhole${t.replace(/[^a-z0-9]/gi, "")}`, put = (u: string | null): string => (u ?? url0).split(hole).join(spellInAddress(payload, how));
+      if (tmpl) return put(resolveExploreUrl(dUrl.replace(/__INJECT__/g, hole), env.stagingUrl));
+      if (dUrl.includes("#")) {
+        // SPA hash route: the param lives in the fragment (…/#/search?q=…), not the
+        // main query. Inject there so the client router reads it.
+        const [head, ...fragParts] = dUrl.split("#");
+        const frag = fragParts.join("#");
+        const [fpath, fquery = ""] = frag.split("?");
+        const fp = new URLSearchParams(fquery);
+        fp.set(d.param as string, hole);
+        return put(resolveExploreUrl(`${head}#${fpath}?${fp.toString()}`, env.stagingUrl));
+      }
+      return put(resolveExploreUrl(injectParam({ url: dUrl, method: "GET", as: actor }, d.param as string, hole, where).url, env.stagingUrl));
+    };
     const opts = (env.options.explore as { domXssBrowser?: string; domXssPlaywright?: string } | undefined) ?? {};
-    const r = await proveDomXss(full, t, { executablePath: opts.domXssBrowser, playwrightPath: opts.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u) });
-    if (!r.available) return no(r.reason);
-    if (r.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `DOM XSS in ${d.param ?? "url"} at ${tmpl ? (d.url as string).slice(0, 80) : pathOnly(url0)}: ${r.reason}`, evidence: { request: `GET ${pathOnly(full)} (browser-executed)`, response: r.reason }, ceiling: "high" };
-    return no(r.reason);
+    // A page behind a session is loaded as the account the claim names, with its cookies for this origin only.
+    const session = await browserSession(actor, env, url0);
+    const who = session ? ` loaded as account ${actor!.toUpperCase()}` : actor && actor !== "anon" ? ` loaded without a session (account ${actor.toUpperCase()}'s is not a cookie)` : "";
+    let last = "no script execution observed in the browser";
+    // One payload per place a sink can write to, in each spelling a script may read back; the first whose script runs is the proof.
+    const tries = domXssPayloads(t).flatMap((payload) => (["component", "typed"] as const).map((how) => withPayload(payload, how)));
+    for (const full of [...new Set(tries)]) {
+      const r = await proveDomXss(full, t, { executablePath: opts.domXssBrowser, playwrightPath: opts.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u), session });
+      if (!r.available) return no(r.reason);
+      if (r.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `DOM XSS in ${d.param ?? "url"} at ${tmpl ? dUrl.slice(0, 80) : pathOnly(url0)}${who}: ${r.reason}`, evidence: { request: `GET ${pathOnly(full)} (browser-executed${session ? `, as account ${actor!.toUpperCase()}` : ""})`, response: r.reason }, ceiling: "high" };
+      last = r.reason;
+    }
+    return no(`${last}${who}, with ${domXssPayloads(t).length} payloads (markup, the inside of a select or a textarea, a javascript: address), each encoded as a component and as typed in the address bar`);
   },
 };
 

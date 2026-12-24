@@ -8,6 +8,10 @@
 // fires, the script ran — proven. No signature, and no false positive (a page
 // that escapes or never reaches the sink never fires the dialog).
 //
+// A page only a signed-in account reads is loaded with that account's session cookies, set for the target's
+// origin alone, as the account's own browser would hold them. Without them the browser gets the login wall, and a
+// sink behind the session is never reached.
+//
 // The browser is OPTIONAL: Playwright is imported dynamically. Without it (or a
 // chromium), the validator reports "unavailable" and the claim stays a lead, so
 // Crenel's core keeps no hard dependency on a browser.
@@ -15,7 +19,7 @@
 export interface DomXssResult { available: boolean; executed: boolean; reason: string }
 
 /** Load `url` in headless chromium and report whether a dialog carrying `nonce` fired. */
-export async function proveDomXss(url: string, nonce: string, opts?: { playwrightPath?: string; executablePath?: string; timeoutMs?: number; allowHost?: (url: string) => boolean }): Promise<DomXssResult> {
+export async function proveDomXss(url: string, nonce: string, opts?: { playwrightPath?: string; executablePath?: string; timeoutMs?: number; allowHost?: (url: string) => boolean; session?: BrowserSession }): Promise<DomXssResult> {
   const pwPath = opts?.playwrightPath ?? process.env.CRENEL_PLAYWRIGHT ?? "playwright";
   let chromium: { launch: (o?: unknown) => Promise<unknown> };
   try {
@@ -29,13 +33,17 @@ export async function proveDomXss(url: string, nonce: string, opts?: { playwrigh
   }
   const exe = opts?.executablePath ?? process.env.CRENEL_BROWSER;
   const timeoutMs = opts?.timeoutMs ?? 15_000;
-  let browser: { newPage: () => Promise<Page>; close: () => Promise<void> } | undefined;
+  let browser: { newContext: () => Promise<{ addCookies: (c: { name: string; value: string; url: string }[]) => Promise<void>; newPage: () => Promise<Page> }>; close: () => Promise<void> } | undefined;
   type Route = { abort: () => Promise<void>; continue: () => Promise<void> };
   type Req = { url: () => string };
   type Page = { on: (ev: string, fn: (d: { message?: () => string; accept: () => Promise<void> }) => void) => void; route: (p: string, h: (r: Route, q: Req) => unknown) => Promise<void>; goto: (u: string, o?: unknown) => Promise<unknown>; waitForTimeout: (ms: number) => Promise<void> };
   try {
     browser = (await chromium.launch(exe ? { executablePath: exe } : {})) as typeof browser;
-    const page = await browser!.newPage();
+    const context = await browser!.newContext();
+    // The account's cookies, for the target's origin only: nothing of the session reaches another host.
+    const held = opts?.session ? cookiePairs(opts.session.cookie).map(([name, value]) => ({ name, value, url: opts.session!.origin })) : [];
+    if (held.length) await context.addCookies(held);
+    const page = await context.newPage();
     // Keep the browser inside the perimeter: every request it makes (navigation,
     // redirects, subresources) must be to an allowed host, or it is aborted.
     if (opts?.allowHost) await page.route("**/*", (route, req) => { try { return opts.allowHost!(req.url()) ? route.continue() : route.abort(); } catch { return route.abort(); } });
@@ -59,7 +67,43 @@ export async function browserAvailable(opts?: { playwrightPath?: string }): Prom
   } catch { return false; }
 }
 
+/**
+ * The two ways a value is written into an address, since a page's script reads its own address three ways: decoded
+ * as a component, decoded as a whole address (which leaves "/", "=", ":" and the like encoded if they were), or not
+ * decoded at all.
+ *   - "component": every reserved character encoded, what a form or a link builder sends
+ *   - "typed": as typed in the address bar, only what would end the value or the address encoded
+ * Pure.
+ */
+export type AddressSpelling = "component" | "typed";
+export function spellInAddress(value: string, how: AddressSpelling): string {
+  return how === "component" ? encodeURIComponent(value) : encodeURI(value).replace(/[#&+]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+/** An account's session for the browser: its Cookie header, and the one origin it is set for. */
+export interface BrowserSession { cookie: string; origin: string }
+
+/** The name and value of each cookie of a Cookie header. Pure. */
+export function cookiePairs(header: string): [string, string][] {
+  return header.split(";").map((c) => c.trim()).filter((c) => c.indexOf("=") > 0).map((c) => [c.slice(0, c.indexOf("=")).trim(), c.slice(c.indexOf("=") + 1).trim()]);
+}
+
 /** The payload to inject so a DOM sink executes alert(nonce). Kept broad but generic. */
 export function domXssPayload(nonce: string): string {
-  return `"><img src=x onerror="alert('${nonce}')">`;
+  return domXssPayloads(nonce)[0]!;
+}
+
+/**
+ * The payloads tried in turn, one per place a sink can write to. Where the value lands decides what runs:
+ *   - in markup or in an attribute: an element with an error handler, after closing the attribute
+ *   - inside an element whose content is not parsed as markup (an option of a select, a textarea, a title):
+ *     the same element, after closing those
+ *   - in an address the page navigates to or loads: a javascript: URL
+ * Each calls alert(nonce); nothing is proven unless that dialog fires. Pure.
+ */
+export function domXssPayloads(nonce: string): string[] {
+  // No space in the element: a query string carries a space as "+", which a script that reads location with
+  // decodeURIComponent does not turn back. A slash separates the attributes as well.
+  const img = `<img/src="x"/onerror="alert('${nonce}')">`;
+  return [`">${img}`, `</option></select></textarea></title>${img}`, `javascript:alert('${nonce}')`];
 }
