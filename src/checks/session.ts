@@ -12,6 +12,8 @@ import { safeFetch } from "../core/net.js";
 import type { CheckContext } from "../core/types.js";
 import { getField } from "./active-common.js";
 import { writeLikeBrowser } from "../agent/formtoken.js";
+import { cookieFor } from "../agent/csrf.js";
+import { randomBytes } from "node:crypto";
 
 export interface LoginSpec {
   /** Login endpoint: a path on the staging URL or an absolute URL on a declared host. */
@@ -124,18 +126,19 @@ export function extractSession(res: Answer, tokenPath?: string): Session | null 
 }
 
 /**
- * The cookies a client holds after an answer: those it sent, each replaced by the answer's cookie of the same name
- * and dropped when the answer clears it, then the answer's new ones. Pure; undefined when none is left.
+ * The cookies a client holds after the answer of `url`: those it sent, each replaced by the answer's cookie of the
+ * same name and dropped when the answer deletes it (Max-Age first, else an Expires in the past), then the answer's
+ * new ones. A namesake the answer sets for another path or host is another cookie: it neither replaces nor deletes
+ * the one that was sent. Pure; undefined when none is left.
  */
-export function cookiesAfter(sent: string, setCookies: string[]): string | undefined {
-  const jar = new Map<string, string>();
+export function cookiesAfter(sent: string, setCookies: string[], url: string, now = Date.now()): string | undefined {
+  const jar = new Map<string, string>(), at = new URL(url);
   for (const c of sent.split(";")) { const i = c.indexOf("="); if (i > 0) jar.set(c.slice(0, i).trim(), c.slice(i + 1).trim()); }
   for (const sc of setCookies) {
-    const [pair = "", ...attrs] = sc.split(";");
-    const eq = pair.indexOf("=");
-    if (eq <= 0) continue;
-    const name = pair.slice(0, eq).trim(), value = pair.slice(eq + 1).trim();
-    if (!value || attrs.some((a) => /^\s*max-age\s*=\s*(0|-\d+)\s*$/i.test(a) || /^\s*expires\s*=\s*thu, 01 jan 1970/i.test(a))) jar.delete(name); else jar.set(name, value);
+    const c = cookieFor(sc, at, at, now);
+    if (!c || c.dropped) continue;
+    if (c.off) { if (!c.gone && c.value && !jar.has(c.name)) jar.set(c.name, c.value); continue; }
+    if (c.gone || !c.value) jar.delete(c.name); else jar.set(c.name, c.value);
   }
   return jar.size ? [...jar].map(([k, v]) => `${k}=${v}`).join("; ") : undefined;
 }
@@ -149,8 +152,17 @@ export async function login(ctx: CheckContext, spec: LoginSpec, env: NodeJS.Proc
   if (!password) throw new Error(`${spec.passwordEnv} is not set`);
   if (!username) throw new Error(spec.usernameEnv ? `${spec.usernameEnv} is not set` : "login needs `username` or `usernameEnv`");
   const a = await loginAttempt(ctx, spec, username, password, env);
-  if (!a.session) throw new Error(`login at ${new URL(loginUrl(ctx, spec)).pathname} answered ${a.status} with no token or session cookie`);
-  return a.session;
+  if (a.session) return a.session;
+  const at = new URL(loginUrl(ctx, spec)).pathname;
+  if (a.pageCookie) {
+    // The answer set nothing of its own, and the form carried the cookie of its page: a server that opened the
+    // session on that page keeps it there. What tells this from a refusal is the answer to a wrong password, sent
+    // from a page of its own so that it does not touch the session just opened.
+    const w = await loginAttempt(ctx, spec, username, `Cr-${randomBytes(12).toString("base64url")}`, env, undefined, "control");
+    if (w.status < 500 && loginShape(a) !== loginShape(w)) return { cookie: a.pageCookie };
+    throw new Error(`login at ${at} answered ${a.status} as it answers a wrong password, with no token or session cookie of its own`);
+  }
+  throw new Error(`login at ${at} answered ${a.status} with no token or session cookie`);
 }
 
 /** The absolute URL of a login flow. */
@@ -185,8 +197,12 @@ export function extraFields(spec: Pick<LoginSpec, "extra" | "extraEnv">, env: No
   return out;
 }
 
-/** `cookie` is what the browser already holds when the form is sent (a visitor's cookie, for a fixation proof). */
-export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env, cookie?: string): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number; location?: string; /** The Location header as sent, host included. */ locationRaw?: string; /** The page or the document the login answered with. */ body: string; /** Its Set-Cookie headers, attributes included. */ setCookie: string[] }> {
+/**
+ * `cookie` is what the browser already holds when the form is sent (a visitor's cookie, for a fixation proof).
+ * `jar` names a browser of its own for this attempt: what one learned of the login page is not shared with another.
+ * `pageCookie`: the answer set no session of its own, and these are the cookies of the login page the form carried.
+ */
+export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env, cookie?: string, jar = ""): Promise<{ status: number; session: Session | null; pageCookie?: string; retryAfter: boolean; ms: number; location?: string; /** The Location header as sent, host included. */ locationRaw?: string; /** The page or the document the login answered with. */ body: string; /** Its Set-Cookie headers, attributes included. */ setCookie: string[] }> {
   const fields = { ...extraFields(spec, env), [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
   const form = spec.format === "form";
   const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(nested(fields));
@@ -195,7 +211,9 @@ export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username:
   // page is read once, and the form goes again with that token and the cookie the page set with it.
   let carried: string | undefined;
   const res = await writeLikeBrowser({
-    run: ctx.scope, who: "login", url: loginUrl(ctx, spec), method: "POST", body,
+    // One browser per account, and one per cookie the caller holds: a token and the cookie of its page belong to
+    // the session they were read in, and are never sent with another account's credentials.
+    run: ctx.scope, who: `login ${jar} ${username} ${cookie ?? ""}`, url: loginUrl(ctx, spec), method: "POST", body,
     headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*", ...(cookie ? { cookie } : {}) },
     fetchIt: (method, url, headers, b) => {
       if (method === "POST") carried = Object.entries(headers).find(([k]) => k.toLowerCase() === "cookie")?.[1];
@@ -206,12 +224,13 @@ export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username:
   // that tells a session from a refusal.
   let location: string | undefined;
   try { const l = res.headers.get("location"); if (l) { const to = new URL(l, loginUrl(ctx, spec)); location = to.pathname + to.search; } } catch { /* not a URL */ }
-  // A cookie the login page set and the form carried is part of the session: a server that opened the session on
-  // the page does not set it again on the login. The caller's own cookie is the caller's to keep.
-  const own = extractSession(res, spec.tokenPath), page = carried !== undefined && carried !== cookie ? carried : undefined;
-  const held = page ? cookiesAfter(page, res.headers.getSetCookie()) : undefined;
-  const session = !page || res.status < 200 || res.status >= 400 ? own : held ? { ...(own ?? {}), cookie: held } : own;
-  return { status: res.status, session, retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0, location, locationRaw: res.headers.get("location") ?? undefined, body: res.body, setCookie: res.headers.getSetCookie() };
+  // A cookie the login page set and the form carried goes with the session the answer opens. When the answer opens
+  // none of its own, those cookies are reported apart: whether they are a session is the caller's to establish.
+  // The caller's own cookie is the caller's to keep.
+  const own = extractSession(res, spec.tokenPath), ok = res.status >= 200 && res.status < 400;
+  const held = ok && carried !== undefined && carried !== cookie ? cookiesAfter(carried, res.headers.getSetCookie(), loginUrl(ctx, spec)) : undefined;
+  const session = own && held ? { ...own, cookie: held } : own;
+  return { status: res.status, session, ...(!own && held ? { pageCookie: held } : {}), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0, location, locationRaw: res.headers.get("location") ?? undefined, body: res.body, setCookie: res.headers.getSetCookie() };
 }
 
 /** How a login answered: its status and where it redirects. Many form logins set a cookie whatever the password;
