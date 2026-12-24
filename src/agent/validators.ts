@@ -2332,7 +2332,7 @@ const exploreRedirectValidator: Validator = {
   class: "explore.redirect",
   name: "open redirect (parameter becomes the redirect target)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; as?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; as?: unknown; method?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     if (typeof d.url !== "string") return no("need detail.url");
     // A redirect behind a login is read as the account that reaches it (detail.as); anonymous otherwise.
@@ -2343,31 +2343,50 @@ const exploreRedirectValidator: Validator = {
     if (!url0) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url0)) return no("off-scope host");
     const s1 = `crenel-redirect-${nonce("r1")}.invalid`, s2 = `crenel-redirect-${nonce("r2")}.invalid`;
+    const sentinel = (host: string, bare: boolean) => (bare ? host : `https://${host}/landing`);
     const inject = (host: string, bare = false): string | null => {
-      const sentinel = bare ? host : `https://${host}/landing`;
-      if (tmpl) return resolveExploreUrl((d.url as string).replace(/__INJECT__/g, encodeURIComponent(sentinel)), env.stagingUrl);
-      try { const u = new URL(url0); u.searchParams.set(d.param as string, sentinel); return u.toString(); } catch { return null; }
+      if (tmpl) return resolveExploreUrl((d.url as string).replace(/__INJECT__/g, encodeURIComponent(sentinel(host, bare))), env.stagingUrl);
+      try { const u = new URL(url0); u.searchParams.set(d.param as string, sentinel(host, bare)); return u.toString(); } catch { return null; }
     };
+    // "Where to go after signing in": the redirect is the answer to the login itself, a POST that needs the
+    // account's password. Only the declared login of the account is sent, by the validator, with the parameter
+    // as one more field of its form; the model never holds the password.
+    const post = typeof d.method === "string" && d.method.toUpperCase() === "POST";
+    let viaLogin: ((host: string, bare: boolean) => Promise<RedirectResp>) | undefined;
+    if (post) {
+      if (actor === "anon" || typeof d.param !== "string" || tmpl) return no("a POST is replayed only as the declared login of an account: need detail.as and detail.param");
+      const spec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: LoginSpec } | undefined)?.login;
+      const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
+      if (!spec?.url || new URL(loginUrl(ctx, spec)).pathname !== new URL(url0).pathname || new URL(loginUrl(ctx, spec)).origin !== new URL(url0).origin) return no(`a POST is replayed only as the declared login of an account: ${pathOnly(url0)} is not accounts.${actor}.login.url`);
+      if (!env.scope.allowActiveTesting) return no("replaying a login needs allowActiveTesting");
+      const username = spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username, real = process.env[spec.passwordEnv ?? ""];
+      if (!username || !real) return no(`account ${actor.toUpperCase()}'s username or password is not set`);
+      const param = d.param;
+      if (param === (spec.usernameField ?? "username") || param === (spec.passwordField ?? "password")) return no("the parameter is a credential field of the login");
+      viaLogin = async (host, bare) => { const a = await loginAttempt(ctx, { ...spec, extra: { ...(spec.extra ?? {}), [param]: sentinel(host, bare) } }, username, real); return { status: a.status, location: a.locationRaw ?? null, body: "" }; };
+    }
     let u1 = inject(s1), u2 = inject(s2);
     if (!u1 || !u2) return no("could not build the probe URL");
-    const probe = async (u: string): Promise<RedirectResp> => {
+    const probe = async (u: string, host: string, bare = false): Promise<RedirectResp> => {
+      if (viaLogin) return viaLogin(host, bare);
       const r = await sendAs({ method: "GET", url: u }, actor, env, u, undefined, false);
       return { status: r.status, location: r.headers.get("location"), body: r.body };
     };
     let r1, r2;
-    try { r1 = await probe(u1); r2 = await probe(u2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    try { r1 = await probe(u1, s1); r2 = await probe(u2, s2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     let v = redirectOracle({ reqUrl: u1, s1, r1, s2, r2 });
     // A route that writes the scheme itself ("http://" + value) redirects to a bare host and mangles a full URL:
     // the same two sentinels, sent as hosts alone, with the same oracle.
     if (v.verdict === "denied" && redirectHost(r1, u1) !== null && redirectHost(r2, u2) !== null) {
       const b1 = inject(s1, true), b2 = inject(s2, true);
       if (b1 && b2) {
-        try { r1 = await probe(b1); r2 = await probe(b2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+        try { r1 = await probe(b1, s1, true); r2 = await probe(b2, s2, true); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
         const vb = redirectOracle({ reqUrl: b1, s1, r1, s2, r2 });
         if (vb.verdict !== "denied") { v = vb; u1 = b1; u2 = b2; }
       }
     }
-    if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(u1)}${actor === "anon" ? "" : ` as account ${actor.toUpperCase()}`} (redirect read, not followed)`, response: v.reason }, ceiling: v.ceiling };
+    const sent = viaLogin ? `POST ${pathOnly(url0)} (account ${actor.toUpperCase()}'s own login, with "${String(d.param)}" as one more field; redirect read, not followed)` : `GET ${pathOnly(u1)}${actor === "anon" ? "" : ` as account ${actor.toUpperCase()}`} (redirect read, not followed)`;
+    if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}${viaLogin ? " after sign-in" : ""}: ${v.reason}`, evidence: { request: sent, response: v.reason }, ceiling: v.ceiling };
     return no(v.reason);
   },
 };
