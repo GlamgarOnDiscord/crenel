@@ -41,7 +41,7 @@ import { stackTrace, traceOracle } from "./trace.js";
 import { ADDRESS_HEADERS, bypassOracle, throttled, type ThrottleResp } from "./throttle.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
-import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
+import { ensureSessions, forgetSession, holdSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
 import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
@@ -1857,7 +1857,12 @@ const exploreTakeoverValidator: Validator = {
     } catch { restored = false; }
     // The victim's held session may have been revoked by the change: the next probe logs in again.
     forgetSession(spec);
-    const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`;
+    // A change the proof could not undo (a one-time code, a write that works once) leaves the declared password
+    // useless, and every later proof of the run would lose this account. The proof knows the value it set: the
+    // session that value opens is held for the rest of the run.
+    let kept = false;
+    if (!restored) { try { kept = holdSession(spec, await tryLogin(fresh), env.stagingUrl); } catch { /* the account is lost for this run */ } }
+    const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand${kept ? " (its session is kept for this run, opened with the value the proof set)" : ""}`;
     if (failure || !res) return no(`the proof could not finish (${failure || "no answer to the write"})${restoreNote}`);
     const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
     const by = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;

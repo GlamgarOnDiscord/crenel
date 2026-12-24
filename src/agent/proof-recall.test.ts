@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { sessionToken, type SessionAccount } from "./sessions.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -19,6 +20,7 @@ function fixture() {
   const ids: Record<string, number> = { ana: 11, ben: 22, ops: 33, vault: 44 };
   const failed: Record<string, number> = {};
   let logins = 0, flaky = false;
+  const once = new Set<string>();
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     let raw = "";
@@ -75,12 +77,14 @@ function fixture() {
         return json(200, { token: t });
       }
       // A password change that checks no owner, and one that does.
-      let pm = u.pathname.match(/^\/(people|safe-people|flaky-people)\/([^/]+)\/pass$/);
+      let pm = u.pathname.match(/^\/(people|safe-people|flaky-people|once-people)\/([^/]+)\/pass$/);
       if (pm && req.method === "PUT") {
         const user = decodeURIComponent(pm[2]!);
         if (!who) return json(401, {});
         if (pw[user] === undefined) return json(404, {});
         if (pm[1] === "safe-people" && ids[user] !== who) return json(403, {});
+        // A change that works once per account, as one behind a one-time code does.
+        if (pm[1] === "once-people") { if (once.has(user)) return json(403, { error: "code already used" }); once.add(user); }
         if (pm[1] === "flaky-people" && body.password !== PW_B) flaky = true;
         pw[user] = String(body.password ?? "");
         return json(204, {});
@@ -257,6 +261,20 @@ test("account-takeover: A setting B's password is proven by B's login, then rest
     assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), env)).state, "proven");
     const safe = await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), env);
     assert.equal(safe.state, "unproven");
+  });
+});
+
+test("account-takeover: a change the proof cannot undo keeps the victim's session for the rest of the run", async () => {
+  await withFixture(async (env) => {
+    const b = (env.options["authz-matrix"] as { accounts: { b: SessionAccount } }).accounts.b;
+    const v = await validateClaim(claim("explore.account-takeover", { method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b", url: "/once-people/:victim/pass" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /does NOT log in any more: reset it by hand \(its session is kept for this run/);
+    assert.ok(!JSON.stringify(v).includes(PW_B), "no password in the verdict");
+    // The declared password is dead, yet a later proof still has the account: it is not lost to the run.
+    const later = await validateClaim(claim("explore.cross-actor", { url: "/safe-people/ben", attacker: "a", owner: "b" }), env);
+    assert.doesNotMatch(later.reason, /no session for account B/);
+    assert.ok(sessionToken(b), "B's session is still held");
   });
 });
 

@@ -85,6 +85,26 @@ export function forgetSession(spec: LoginSpec | undefined): void {
   if (spec) { held.delete(spec); failed.delete(spec); }
 }
 
+/** What the login of an account sends, hashed: a changed password, client secret or grant field is another session. */
+const credOf = (spec: LoginSpec, env: NodeJS.ProcessEnv): string => {
+  const extra = JSON.stringify([Object.entries(spec.extra ?? {}).sort(), Object.entries(spec.extraEnv ?? {}).sort().map(([f, name]) => [f, env[name] ?? ""])]);
+  return createHash("sha256").update(`${spec.usernameEnv ? env[spec.usernameEnv] ?? "" : spec.username ?? ""}\n${env[spec.passwordEnv] ?? ""}\n${extra}`).digest("hex");
+};
+
+/**
+ * Hold a session a proof opened itself, for an account whose declared password no longer opens one (a password
+ * change the proof could not undo). Without it every later proof of the run loses that account. The session
+ * lasts as long as its token says, or as a cookie is held; it is never renewed, the declared login being dead.
+ */
+export function holdSession(spec: LoginSpec | undefined, s: { token?: string; cookie?: string } | null | undefined, stagingUrl: string | undefined, env: NodeJS.ProcessEnv = process.env, now = Date.now()): boolean {
+  if (!spec || !stagingUrl || (!s?.token && !s?.cookie)) return false;
+  let origin: string;
+  try { origin = new URL(loginUrl({ stagingUrl }, spec)).origin; } catch { return false; }
+  held.set(spec, { token: s.token ?? "", cookie: s.cookie, exp: s.token ? jwtExpiry(s.token) : now + COOKIE_TTL_MS, cred: credOf(spec, env), origin });
+  failed.delete(spec);
+  return true;
+}
+
 /** Log in every account that declares a login and has no usable token. Returns one line per event (no secret). */
 export async function ensureSessions(accounts: Record<string, SessionAccount | undefined> | undefined, scope: Scope, stagingUrl: string | undefined, env: NodeJS.ProcessEnv = process.env, now = Date.now()): Promise<string[]> {
   const lines: string[] = [];
@@ -97,8 +117,7 @@ export async function ensureSessions(accounts: Record<string, SessionAccount | u
     let origin: string;
     try { origin = new URL(loginUrl({ stagingUrl }, spec)).origin; } catch { continue; }
     // Everything the login sends: a changed client secret or grant field is another session, like a changed password.
-    const extra = JSON.stringify([Object.entries(spec.extra ?? {}).sort(), Object.entries(spec.extraEnv ?? {}).sort().map(([f, name]) => [f, env[name] ?? ""])]);
-    const cred = createHash("sha256").update(`${spec.usernameEnv ? env[spec.usernameEnv] ?? "" : spec.username ?? ""}\n${env[spec.passwordEnv] ?? ""}\n${extra}`).digest("hex");
+    const cred = credOf(spec, env);
     const h = held.get(spec);
     const stale = !!h && (h.cred !== cred || h.origin !== origin);
     if (stale) held.delete(spec);
