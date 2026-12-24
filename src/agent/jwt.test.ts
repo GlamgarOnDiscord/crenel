@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, generateKeyPairSync, createPublicKey } from "node:crypto";
-import { forgeNoneToken, forgeNoneVariants, forgeHs256, jwkToPems, jwtForgeOracle, jwtNoneOracle, corruptSig, headerOf, payloadOf, isRsaAlg, isHmacAlg, WEAK_SECRETS } from "./jwt.js";
+import { forgeNoneToken, forgeNoneVariants, forgeHs256, jwkToPems, jwtForgeOracle, jwtNoneOracle, jwtUnverifiedOracle, withClaims, corruptSig, headerOf, payloadOf, isRsaAlg, isHmacAlg, WEAK_SECRETS } from "./jwt.js";
 
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const mkToken = (alg: string, payload: object, sig = "sig") => `${b64({ alg, typ: "JWT" })}.${b64(payload)}.${sig}`;
@@ -45,6 +45,49 @@ test("corruptSig flips the signature", () => {
   const t = "a.b.cccca";
   assert.notEqual(corruptSig(t), t);
   assert.equal(corruptSig("a.b.").length >= 4, true);
+});
+
+test("corruptSig always changes the bytes of the signature, whatever its last character", () => {
+  // The last character of a 32-byte signature carries two padding bits: a change there can decode to the same bytes.
+  for (let i = 0; i < 64; i++) {
+    const sig = createHmac("sha256", `k${i}`).update("x").digest("base64url");
+    const out = corruptSig(`a.b.${sig}`).split(".")[2]!;
+    assert.ok(!Buffer.from(out, "base64url").equals(Buffer.from(sig, "base64url")), sig);
+    assert.equal(out.length, sig.length);
+  }
+});
+
+test("withClaims: the payload changes, header and signature stay", () => {
+  const t = forgeHs256(mkToken("HS256", { sub: "a", role: "user" }), "k")!;
+  const c = withClaims(t, { role: "admin" })!;
+  assert.deepEqual(payloadOf(c), { sub: "a", role: "admin" });
+  assert.equal(c.split(".")[0], t.split(".")[0]);
+  assert.equal(c.split(".")[2], t.split(".")[2]);
+  assert.equal(withClaims("not-a-token", { a: 1 }), null);
+  assert.equal(withClaims("a.b.", { a: 1 }), null);
+});
+
+test("jwtUnverifiedOracle: a wrong signature accepted, with both controls refused, is proven", () => {
+  const ok = { status: 200, body: '{"me":"a"}' }, no = { status: 401, body: "" }, forbidden = { status: 403, body: "" };
+  assert.equal(jwtUnverifiedOracle({ anon: no, opaque: no, valid: ok, wrongSig: ok, changed: ok }).verdict, "proven");
+  // The server verifies: the wrong signature is refused.
+  assert.equal(jwtUnverifiedOracle({ anon: no, opaque: no, valid: ok, wrongSig: no, changed: no }).verdict, "denied");
+  // Not gated, or any bearer taken: nothing is shown about the signature.
+  assert.equal(jwtUnverifiedOracle({ anon: ok, opaque: no, valid: ok, wrongSig: ok, changed: ok }).verdict, "lead");
+  assert.equal(jwtUnverifiedOracle({ anon: no, opaque: ok, valid: ok, wrongSig: ok, changed: ok }).verdict, "lead");
+  assert.equal(jwtUnverifiedOracle({ anon: { status: 500, body: "" }, opaque: no, valid: ok, wrongSig: ok, changed: ok }).verdict, "lead");
+  assert.equal(jwtUnverifiedOracle({ anon: no, opaque: { status: 429, body: "" }, valid: ok, wrongSig: ok, changed: ok }).verdict, "lead");
+  // Accepted with the same payload only (a session looked up by an id in the token): not enough.
+  assert.equal(jwtUnverifiedOracle({ anon: no, opaque: no, valid: ok, wrongSig: ok, changed: no }).verdict, "lead");
+  // A gate the real token is refused at, opened by a changed claim under the old signature.
+  const gate = jwtUnverifiedOracle({ anon: no, opaque: no, valid: forbidden, wrongSig: forbidden, changed: ok });
+  assert.equal(gate.verdict, "proven");
+  assert.match(gate.reason, /claim alone decides/);
+  assert.equal(jwtUnverifiedOracle({ anon: no, opaque: no, valid: forbidden, wrongSig: forbidden, changed: forbidden }).verdict, "denied");
+  assert.equal(jwtUnverifiedOracle({ anon: ok, opaque: no, valid: forbidden, wrongSig: forbidden, changed: ok }).verdict, "lead");
+  assert.equal(jwtUnverifiedOracle({ anon: no, opaque: no, valid: forbidden, wrongSig: ok, changed: ok }).verdict, "lead");
+  // The account's own token answered by an error: nothing to compare.
+  assert.equal(jwtUnverifiedOracle({ anon: no, opaque: no, valid: { status: 500, body: "" }, wrongSig: ok, changed: ok }).verdict, "denied");
 });
 
 const ok = { status: 200, body: '{"ok":1}' };

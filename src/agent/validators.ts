@@ -28,7 +28,7 @@ import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
-import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
+import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, jwtUnverifiedOracle, withClaims, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import { crossWriteOracle } from "./xwrite.js";
 import { userEnumOracle } from "./userenum.js";
@@ -2515,7 +2515,10 @@ const exploreGraphqlValidator: Validator = {
 // confusion (RS256->HS256 with the server's RSA public key as HMAC secret), and a
 // weak HMAC secret (small dictionary). A forged token is proven only when it is
 // ACCEPTED while the SAME token with a corrupted signature is REJECTED (so the
-// endpoint does verify signatures). Public keys are fetched generically from the
+// endpoint does verify signatures). A server that verifies nothing is proven
+// first, by its own oracle: the account's token is accepted under a signature
+// that does not match, where no token and a bearer that is not a token are
+// refused. Public keys are fetched generically from the
 // usual JWKS paths; no target signature. See jwt.test.ts.
 async function fetchJwkPems(base: string, scope: Scope, jwksUrl?: string): Promise<string[]> {
   const paths = [jwksUrl, "/.well-known/jwks.json", "/jwks.json", "/oauth/jwks", "/api/jwks", "/.well-known/openid-configuration"].filter((p): p is string => !!p);
@@ -2563,9 +2566,32 @@ async function acceptedForgery(token: string, url: string, scope: Scope, overrid
   return { leads };
 }
 
+/**
+ * A signature the server never checks (jwtUnverifiedOracle). Two requests when the server does verify: the account's
+ * token, then the same token with a wrong signature (or, where the real token is refused, with the claims the model
+ * asks for under the old signature). The three others are sent only when that second one is accepted.
+ */
+async function unverifiedSignature(token: string, url: string, scope: Scope, override?: Record<string, unknown>): Promise<{ verdict: "proven" | "lead" | "denied"; reason: string; gate: boolean } | null> {
+  if (token.split(".").length !== 3 || typeof headerOf(token)?.alg !== "string") return null;
+  const read = async (tok?: string) => { const r = await safeFetch(url, scope, { method: "GET", headers: tok ? { authorization: `Bearer ${tok}` } : {}, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
+  const valid = await read(token);
+  const gate = !ok2xx(valid.status);
+  if (gate && !override) return null;
+  // A claim nobody reads changes the payload without changing who the token names.
+  const changedToken = withClaims(token, gate ? override! : { crenel_probe: randomBytes(6).toString("hex") });
+  // An override that changes nothing gives the account's own token back: there would be no changed claim to judge.
+  if (!changedToken || changedToken === token) return null;
+  const verified = { verdict: "denied" as const, reason: "a token whose signature does not match is refused", gate };
+  const wrongSig = await read(corruptSig(token));
+  if (!gate && !ok2xx(wrongSig.status)) return verified;
+  const changed = await read(changedToken);
+  if (gate && !ok2xx(changed.status)) return verified;
+  return { ...jwtUnverifiedOracle({ anon: await read(), opaque: await read(`crenel-${randomBytes(12).toString("hex")}`), valid, wrongSig, changed }), gate };
+}
+
 const exploreJwtForgeValidator: Validator = {
   class: "explore.jwt-forge",
-  name: "JWT signature bypass (alg:none, algorithm confusion, weak secret)",
+  name: "JWT signature bypass (alg:none, algorithm confusion, weak secret, signature not verified)",
   async validate(claim, env) {
     const d = claim.detail as { url?: unknown; token?: unknown; override?: unknown; jwksUrl?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
@@ -2578,10 +2604,14 @@ const exploreJwtForgeValidator: Validator = {
     if (!url) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url)) return no("off-scope host");
     const override = d.override && typeof d.override === "object" ? (d.override as Record<string, unknown>) : undefined;
+    // A server that checks no signature accepts every forgery below AND its corrupted control: it is asked first.
+    let unverified: Awaited<ReturnType<typeof unverifiedSignature>> = null;
+    try { unverified = await unverifiedSignature(token, url, env.scope, override); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    if (unverified?.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT signature not verified at ${pathOnly(url)}: ${unverified.reason}`, evidence: { request: unverified.gate ? `GET ${pathOnly(url)} with the account's token, its claims changed (${Object.keys(override ?? {}).join(", ")}) under the signature of the old ones` : `GET ${pathOnly(url)} with the account's token under a signature that does not match`, response: unverified.reason, control: `GET ${pathOnly(url)} without a token, and with a bearer that is not a token` }, ceiling: "critical" };
     const got = await acceptedForgery(token, url, env.scope, override, typeof d.jwksUrl === "string" ? d.jwksUrl : undefined);
     if ("token" in got) return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT forgery (${got.how}) at ${pathOnly(url)}: ${got.reason}`, evidence: { request: `GET ${pathOnly(url)} with a ${got.how} token`, response: got.reason }, ceiling: "critical" };
     if (got.none) return no("no forgery candidate (need an RSA token for confusion, an HS token for weak-secret, or any for alg:none)");
-    const leads = got.leads;
+    const leads = unverified?.verdict === "lead" ? [unverified.reason, ...got.leads] : got.leads;
     return no(leads.length ? `not proven; leads: ${leads.slice(0, 2).join("; ")}` : "no forged token was accepted");
   },
 };
