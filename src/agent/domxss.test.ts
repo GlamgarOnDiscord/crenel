@@ -79,6 +79,7 @@ test("explore.dom-xss loads a page behind a session as the account, and reaches 
     if (!signedIn) return res.end("<!doctype html><html><body><form method=post action=/session><input name=username><input name=password type=password></form></body></html>");
     // /whole reads its address decoded as a whole: a slash or an equals sign encoded as a component stays encoded there.
     if (u.pathname === "/whole") return res.end(`<!doctype html><html><body>${asks}<script>var h=location.href,v=decodeURI(h.substring(h.indexOf('lang=')+5));document.write('<select><option>'+v+'</option></select>');</script></body></html>`);
+    if (u.pathname === "/hash") return res.end(`<!doctype html><html><body><div id=o></div><script>var v=decodeURIComponent((location.hash.match(/lang=([^&]*)/)||[])[1]||'');document.getElementById('o').innerHTML=v;</script></body></html>`);
     const sink = u.pathname === "/safe" ? "var o=document.createElement('option');o.textContent=v;document.getElementById('s').appendChild(o);" : "document.write('<select><option>'+v+'</option></select>');";
     res.end(`<!doctype html><html><body>${asks}<select id=s></select><script>var v=decodeURIComponent((location.search.match(/lang=([^&]*)/)||[])[1]||'');${sink}</script></body></html>`);
   });
@@ -105,6 +106,10 @@ test("explore.dom-xss loads a page behind a session as the account, and reaches 
     assert.equal(whole.state, "proven", whole.reason);
     // Proven by the spelling typed in the address bar: the slash and the equals sign went as they are.
     assert.match(String(whole.evidence?.request), /img\/src=/);
+    // A hash route: the payload is in the fragment, and the recorded request keeps it.
+    const hash = await validateClaim({ id: "d", class: "explore.dom-xss", source: "llm", detail: { url: "/hash#/view?lang=en", param: "lang", as: "a" } }, env);
+    assert.equal(hash.state, "proven", hash.reason);
+    assert.match(String(hash.evidence?.request), /^GET \/hash#\/view\?lang=.*alert/);
     assert.deepEqual(foreign, [], "neither the other port of the target's host nor the host outside the allowlist was reached");
   } finally { srv.close(); other.close(); rmSync(dir, { recursive: true, force: true }); delete process.env.CRENEL_TEST_DX_PW; }
 });

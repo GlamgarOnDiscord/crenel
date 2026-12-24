@@ -1524,10 +1524,12 @@ const exploreDomXssValidator: Validator = {
     const who = session ? ` loaded as account ${actor!.toUpperCase()}` : actor && actor !== "anon" ? ` loaded without a session (account ${actor.toUpperCase()}'s is not a cookie)` : "";
     // One payload per place a sink can write to, in each spelling a script may read back, loaded in one browser;
     // the first whose script runs is the proof.
+    // The address as the browser loaded it, fragment included: on a hash route the payload is there, and the proof is replayed from it.
+    const loaded = (u: string): string => { try { const x = new URL(u); return x.pathname + x.search + x.hash; } catch { return pathOnly(u); } };
     const tries = [...new Set(domXssPayloads(t).flatMap((payload) => (["component", "typed"] as const).map((how) => withPayload(payload, how))))];
     const r = await proveDomXss(tries, t, { executablePath: opts.domXssBrowser, playwrightPath: opts.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u), session });
     if (!r.available) return no(r.reason);
-    if (r.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `DOM XSS in ${d.param ?? "url"} at ${tmpl ? dUrl.slice(0, 80) : pathOnly(url0)}${who}: ${r.reason}`, evidence: { request: `GET ${pathOnly(r.url ?? tries[0]!)} (browser-executed${session ? `, as account ${actor!.toUpperCase()}` : ""})`, response: r.reason }, ceiling: "high" };
+    if (r.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `DOM XSS in ${d.param ?? "url"} at ${tmpl ? dUrl.slice(0, 80) : pathOnly(url0)}${who}: ${r.reason}`, evidence: { request: `GET ${loaded(r.url ?? tries[0]!)} (browser-executed${session ? `, as account ${actor!.toUpperCase()}` : ""})`, response: r.reason }, ceiling: "high" };
     return no(`${r.reason}${who}, with ${domXssPayloads(t).length} payloads (markup, the inside of a select or a textarea, a javascript: address), each encoded as a component and as typed in the address bar`);
   },
 };
