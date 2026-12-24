@@ -142,6 +142,15 @@ names the owner's, it reads the route once more per id of the attacker (four at
 most): its own object. A marker found in any of these answers
 is dropped, and the claim is judged as if the owner had none.
 
+**A marker the application publishes.** A read with no token is told from
+public content by the owner's marker, so the marker must be the owner's alone.
+Before `explore.cross-actor` proves an anonymous read, it reads the entry page
+without a token and the pages of the same origin that one links to (twelve at
+most). If one of them shows the marker, the application publishes it (a post
+on a public wall, a public profile): the claim stays a lead that names the
+page, whether the claimed address is that page or another route to the same
+data (`src/agent/published.ts`).
+
 **Ownership without a marker.** `explore.cross-actor` with no marker rests on "the
 attacker gets the owner's own body". That proves a cross-account read only for a
 URL that names one object (a collection or a "my …" route gives every caller their

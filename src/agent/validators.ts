@@ -49,6 +49,7 @@ import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../ch
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { writeLikeBrowser } from "./formtoken.js";
+import { linkedPages, shownOn } from "./published.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
 
@@ -797,6 +798,8 @@ const exploreCrossActorValidator: Validator = {
       evidence.control += `; anonymous -> HTTP ${anonRes.status}`;
       if (ok2xx(anonRes.status) && authzOracle({ attacker: anonRes, owner: ownerRes, control: controlRes, ownerMarkers: markers }).verdict === "leak") {
         if (marker && anonRes.body.includes(marker)) {
+          const at = await shownToVisitors(marker, env);
+          if (at) return no(publishedNote(owner, at), evidence);
           const again = await sendAs(req, "anon", env, url);
           if (ok2xx(again.status) && again.body.includes(marker)) {
             const ev2: Evidence = { request: reqLine("GET", url, "anon", env), response: `HTTP ${anonRes.status}\n${excerpt(anonRes.body)}`, sha256: sha(anonRes.body), control: `GET ${ctl} -> HTTP ${controlRes.status}; the anonymous body carries ${owner.toUpperCase()}'s marker` };
@@ -807,6 +810,9 @@ const exploreCrossActorValidator: Validator = {
       }
     } else if (!marker) {
       return no(shared ? `an anonymous read can only be told from public content by a marker that is the owner's alone.${sharedNote}` : "an anonymous read can only be told from public content by the owner's marker: declare accounts.b.marker", evidence);
+    } else if (attackerRes.body.includes(marker)) {
+      const at = await shownToVisitors(marker, env);
+      if (at) return no(publishedNote(owner, at), evidence);
     }
     // Stable: a second read gives the same verdict.
     const again = await sendAs(req, attacker, env, url);
@@ -938,6 +944,23 @@ export function insideProject(root: string, rel: string): string | null {
 }
 
 const pathOnly = (url: string) => { try { const u = new URL(url); return u.pathname + u.search; } catch { return url; } };
+
+/**
+ * A page that shows `marker` to a visitor who only follows the application's links: its entry page, or a page that
+ * one links to. Read without a token, a few pages at most; a page that cannot be read is not one.
+ */
+async function shownToVisitors(marker: string, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor">): Promise<string | undefined> {
+  const read = async (url: string) => { try { const r = await sendAs({ url }, "anon", env, url); return ok2xx(r.status) ? { url: r.url || url, body: r.body } : undefined; } catch { return undefined; } };
+  const entry = env.stagingUrl ? await read(env.stagingUrl) : undefined;
+  if (!entry) return undefined;
+  if (shownOn(marker, [entry])) return pathOnly(entry.url);
+  for (const u of linkedPages(entry.body, entry.url)) {
+    const page = await read(u);
+    if (page && shownOn(marker, [page])) return pathOnly(u);
+  }
+  return undefined;
+}
+const publishedNote = (owner: string, at: string) => `${owner.toUpperCase()}'s marker is shown to any visitor at ${at}, a page the application's own entry page leads to: the application publishes it, so reading it without a token does not show a broken access control. Check by hand whether it should be public`;
 
 /* ---------------- explore.injection ---------------- */
 // Proves an injection by a differential, a reflection or a computation the server

@@ -1252,6 +1252,46 @@ test("cross-actor: an endpoint public to anon that carries the owner's marker es
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("cross-actor: a marker the application shows to any visitor through its own links proves no anonymous leak", async () => {
+  // A public wall: the entry page redirects to /wall, which links each member's page; a member's page and its JSON
+  // twin show that member's posts to everyone. /private/6 is B's too, and nothing public leads to its marker.
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    const send = (s: number, type: string, b: string, h: Record<string, string> = {}) => { res.writeHead(s, { "content-type": type, ...h }); res.end(b); };
+    const html = (b: string) => send(200, "text/html", `<!doctype html><html><body>${b}</body></html>`);
+    if (u.pathname === "/") return send(302, "text/html", "", { location: "/wall" });
+    if (u.pathname === "/wall") return html(`<h1>Wall</h1><a href="/about">About</a> <a href="https://elsewhere.invalid/x">Elsewhere</a> <a href="/wall/bob">bob</a> <a href="/wall/ana">ana</a>`);
+    if (u.pathname === "/about") return html("<p>about this wall</p>");
+    if (u.pathname === "/wall/bob") return html("<p>post_of_bob_mk</p>");
+    if (u.pathname === "/wall/ana") return html("<p>post_of_ana_mk</p>");
+    if (u.pathname === "/api/wall/bob") return send(200, "application/json", JSON.stringify({ posts: [{ text: "post_of_bob_mk" }] }));
+    if (u.pathname === "/private/6") return send(200, "application/json", JSON.stringify({ id: 6, note: "secret_of_bob_mk" }));
+    return send(404, "text/html", "no such page");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-published-"));
+  try {
+    const env = (markerB: string): ValidatorEnv => ({
+      scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }),
+      projectDir: dir, stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: { a: { token: "tok-a", marker: "post_of_ana_mk" }, b: { token: "tok-b", marker: markerB } } } },
+    });
+    // The page the wall links to, its JSON twin that nothing links to, claimed for a visitor or for account A.
+    for (const [url, attacker] of [["/wall/bob", "anon"], ["/api/wall/bob", "anon"], ["/api/wall/bob", "a"]] as const) {
+      const v = await validateClaim(claim("explore.cross-actor", { url, attacker, owner: "b", id: "bob" }), env("post_of_bob_mk"));
+      assert.equal(v.state, "unproven", `${attacker} ${url}: ${v.reason}`);
+      assert.match(v.reason, /B's marker is shown to any visitor at \/wall\/bob, a page the application's own entry page leads to/);
+    }
+    // A marker no public page shows still proves the read without a token, on the same application.
+    for (const attacker of ["anon", "a"] as const) {
+      const v = await validateClaim(claim("explore.cross-actor", { url: "/private/6", attacker, owner: "b", id: "6" }), env("secret_of_bob_mk"));
+      assert.equal(v.state, "proven", `${attacker}: ${v.reason}`);
+      assert.match(v.reason, /no token at all/i);
+    }
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("injection: NoSQL operator injection on a single-param endpoint is proven via the boolean differential", async () => {
   // POST /coupon {code}: a valid literal and an always-true operator ($ne) both validate;
   // an always-false operator ($in: []) does not. GET probes (sqli/xss) stay neutral.
