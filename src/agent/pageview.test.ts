@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formsOf, looksHtml, pageMap, pageView, sentValues } from "./pageview.js";
+import { formsOf, linksOf, looksHtml, PAGE_VIEW_MAX, pageMap, pageView, sentValues } from "./pageview.js";
 
 const chrome = `<!doctype html><html><head><title>App</title><style>${"a{}".repeat(400)}</style></head><body><nav>${Array.from({ length: 40 }, (_, i) => `<a href="/section-${i}?tab=1">Section ${i}</a>`).join("\n")}</nav><!-- main -->`;
 const page = (inner: string): string => `${chrome}<main>${inner}</main><script src="/app.js"></script></body></html>`;
@@ -54,6 +54,34 @@ test("pageView: an inline script is shown once, a script loaded by address is no
   const seen = new Set<string>(), html = page(`<script>var target = new URLSearchParams(location.search).get("next"); document.write(target);</script>`);
   assert.match(pageView(html, { seen, max: 3000 })!, /Scripts en ligne nouveaux:\nvar target = new URLSearchParams/);
   assert.doesNotMatch(pageView(html, { seen, max: 3000 })!, /Scripts en ligne/);
+  // The script the fixture loads by address is never shown as text, on the first view either.
+  assert.doesNotMatch(pageView(html, { seen: new Set(), max: 3000 })!, /app\.js/);
+});
+
+test("pageView: a value written back escaped or encoded is shown too, a long one is cut, the whole stays bounded", () => {
+  const probe = `zq7"><b>x'y`, html = page(`<p>raw: ${probe}</p><p>escaped: zq7&quot;&gt;&lt;b&gt;x&#x27;y</p><a href="/next?q=${encodeURIComponent(probe)}">n</a>`);
+  const v = pageView(html, { seen: new Set(), sent: [probe], max: 3000 })!;
+  assert.match(v, /raw: zq7"><b>x'y/);
+  assert.match(v, /escaped: zq7&quot;&gt;&lt;b&gt;x&#x27;y/);
+  assert.match(v, /q=zq7%22%3E%3Cb%3Ex'y/);
+  const long = "L".repeat(4000), cut = pageView(page(`<p>${long}</p><form method=post action=/after><input name=kept></form>`), { seen: new Set(), sent: [long], max: 3000 })!;
+  assert.match(cut, /L{120}\[…\]/);
+  assert.match(cut, /POST \/after: kept/, "the form after a long echo is still shown");
+  // The worst page: many long forms, lines, scripts, comments and links, and echoes of every spelling.
+  const worst = page(`${Array.from({ length: 30 }, (_, i) => `<form method="post" action="/f${i}/${"p".repeat(150)}">${Array.from({ length: 40 }, (_, k) => `<input name="field_${i}_${k}_${"n".repeat(60)}" value="${"v".repeat(80)}">`).join("")}</form>`).join("")}${Array.from({ length: 80 }, (_, i) => `<p>${i} ${"t".repeat(400)}</p><script>var s${i} = "${"s".repeat(500)}";</script><!-- ${i} ${"c".repeat(200)} --><a href="/l${i}/${"k".repeat(300)}">l</a>`).join("")}<p>${probe} zq7&quot;&gt;&lt;b&gt;x&#39;y ${encodeURIComponent(probe)}</p>`);
+  const big = pageView(worst, { seen: new Set(), sent: [probe, long], max: 3000 })!;
+  assert.ok(big.length <= PAGE_VIEW_MAX, `${big.length} characters`);
+  assert.match(big, /\(et \d+ autre\(s\) champ\(s\)\)/);
+  assert.match(big, /\(et \d+ autre\(s\) formulaire\(s\) non montré\(s\)\)/);
+  assert.match(big, /nouvelle\(s\) non montrée\(s\) faute de place/);
+  assert.match(big, /Scripts en ligne nouveaux:[\s\S]*\(et \d+ autre\(s\), faute de place\)/);
+  assert.match(big, /Liens nouveaux: [^\n]*\(et \d+ autres, faute de place\)/);
+});
+
+test("formsOf, linksOf: what a browser does not render is not a form or a link; an unquoted href is one", () => {
+  const html = `<!-- <form action="/ghost"><input name="g"></form> <a href="/ghost-link">g</a> --><script>var t = '<form action="/in-script"><input name="s"></form><a href="/script-link">s</a>';</script><template><form action="/in-template"><input name="t"></form></template><form action=/real method=post><input name=r></form><a href=/plain>p</a><a class="x" href='/single#frag'>s</a><a href="#top">t</a><a href="javascript:void(0)">j</a>`;
+  assert.deepEqual(formsOf(html).map((f) => [f.method, f.action, f.fields.map((x) => x.name)]), [["POST", "/real", ["r"]]]);
+  assert.deepEqual(linksOf(html), ["/plain", "/single"]);
 });
 
 test("formsOf: fields outside any form are kept apart, an unclosed form ends at the next one", () => {
@@ -61,10 +89,14 @@ test("formsOf: fields outside any form are kept apart, an unclosed form ends at 
   assert.deepEqual(forms.map((f) => [f.method, f.action, f.fields.map((x) => x.name)]), [["GET", "/a", ["x"]], ["POST", "/b", ["y"]], ["", "", ["loose"]]]);
 });
 
-test("pageMap: same-origin links by path and forms by method and path, resolved against the page", () => {
-  const m = pageMap(`<a href="./list?page=2">l</a><a href="/list?page=3">again</a><a href="https://elsewhere.example/x">out</a><a href="mailto:a@b.c">m</a><form method="post" action="save?draft=1"><input name="title"><input type="hidden" name="id" value="7"></form><!-- <a href="/commented">c</a> -->`, "http://app.test/docs/edit?id=7");
-  assert.deepEqual([...m], [["POST /docs/save", `POST /docs/save?draft=1: title, id (hidden)="7"`], ["/docs/list", "/docs/list?page=2"], ["/list", "/list?page=3"]]);
-  assert.equal(pageMap("<a href='/x'>x</a>", "not a url").size, 0);
+test("pageMap: a link is a place by its path and parameter names, a form by its method, address and field names", () => {
+  const m = pageMap(`<a href="./list?page=2">l</a><a href="/docs/list?page=3">same place</a><a href="/docs/list?sort=name">another parameter</a><a href="https://elsewhere.example/x">out</a><a href="mailto:a@b.c">m</a>`
+    + `<form method="post" action="save?draft=1"><input name="title"><input type="hidden" name="id" value="7"></form><form method="post" action="save?draft=1"><input type="hidden" name="remove" value="7"></form>`
+    + `<form method="post" action="/logout"><button>Leave</button></form><input name="loose"><!-- <a href="/commented">c</a> -->`, "http://app.test/docs/edit?id=7");
+  assert.deepEqual([...m.links.values()], ["/docs/list?page=2", "/docs/list?sort=name"]);
+  assert.deepEqual([...m.forms.values()], [`POST /docs/save?draft=1: title, id (hidden)="7"`, `POST /docs/save?draft=1: remove (hidden)="7"`, "POST /logout: aucun champ nommé", "(champs envoyés par script) /docs/edit?id=7: loose"]);
+  const none = pageMap("<a href='/x'>x</a>", "not a url");
+  assert.equal(none.forms.size + none.links.size, 0);
 });
 
 test("sentValues: the values of the query and of a form or JSON body", () => {

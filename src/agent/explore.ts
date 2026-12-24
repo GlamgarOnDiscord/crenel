@@ -37,7 +37,7 @@ import type { PlannedRequest } from "./gate.js";
 import { estimateTokens, type Llm } from "./llm.js";
 import { discoverSourceRoutes } from "./source-routes.js";
 import { fence, untrusted, UNTRUSTED_PREAMBLE } from "./untrusted.js";
-import { looksHtml, pageMap, pageView, sentValues } from "./pageview.js";
+import { looksHtml, PAGE_VIEW_MAX, pageMap, pageView, sentValues } from "./pageview.js";
 import {
   ACTORS, actorMarker, actorToken, actorCred, cleanHeaders, insideProject, resolveExploreUrl, validateClaim,
   type Actor, type AuthzOptions, type Claim, type ClaimVerdict, type ExploreRequest, type ValidatorEnv,
@@ -386,7 +386,7 @@ export class Explorer {
     const accounts = (["a", "b", "c"] as const).filter((k) => actorCred(cfg.options, k)).map((k) => `${k}${actorMarker(this.options, k) ? ` (marqueur présent seulement dans ses objets: ${actorMarker(this.options, k)})` : ""}`);
     const b = this.d.budget;
     const tools = [
-      `http.request {method?, url, as?, headers?, body?, fresh?}: une requête vers un hôte déclaré (url absolue ou chemin relatif à la cible). as = "a" | "b" | "c" | "anon" (le jeton du compte est ajouté par l'outil; tu ne le vois jamais). Une lecture strictement identique est évitée; mets fresh:true seulement quand une seconde observation est volontaire (stabilité/temps). GET/HEAD seulement${this.d.mode === "full" ? "; une écriture (POST, PUT, PATCH, DELETE) passe par la porte et allowActiveTesting, et l'utilisateur est sollicité à chaque fois" : ""}. Une réponse de plus de 3000 caractères est coupée; une page HTML plus longue est montrée en vue résumée: tes valeurs là où elles reviennent (brut), ses formulaires (méthode, action, champs avec nom, type et valeur: prends les noms de champs là, ne les devine pas), puis le texte, les scripts en ligne, les commentaires et les liens qu'aucune page précédente ne portait.`,
+      `http.request {method?, url, as?, headers?, body?, fresh?}: une requête vers un hôte déclaré (url absolue ou chemin relatif à la cible). as = "a" | "b" | "c" | "anon" (le jeton du compte est ajouté par l'outil; tu ne le vois jamais). Une lecture strictement identique est évitée; mets fresh:true seulement quand une seconde observation est volontaire (stabilité/temps). GET/HEAD seulement${this.d.mode === "full" ? "; une écriture (POST, PUT, PATCH, DELETE) passe par la porte et allowActiveTesting, et l'utilisateur est sollicité à chaque fois" : ""}. Une réponse de plus de 3000 caractères est coupée; une page HTML plus longue est montrée en vue résumée: tes valeurs là où elles reviennent (brut), ses formulaires (méthode, action, champs avec nom, type et valeur: prends les noms de champs là, ne les devine pas), puis le texte, les scripts en ligne, les commentaires et les liens qu'aucune page précédente ne portait, chacun dans sa place: ce qui n'a pas tenu est compté, et revient avec la page suivante qui le porte.`,
       `code.search {pattern, glob?, ignoreCase?}: regex sur les fichiers texte du projet (40 résultats max).`,
       `code.read {path, from?, to?}: lire un fichier du projet (300 lignes max), chemin relatif.`,
       `bundle.fetch {path?, grep?}: sans path, la liste des fichiers JS servis par le site et les routes qu'ils citent; avec path, le contenu (ou les lignes qui contiennent grep).`,
@@ -525,14 +525,21 @@ export class Explorer {
 
   /** What the pages already shown to the model carried (pageview.ts): a line of chrome is shown once. */
   private readonly pageSeen = new Set<string>();
-  /** The links and forms of the pages read, kept whatever the history still shows (pageMap). First seen, first kept. */
-  private readonly siteMap = new Map<string, string>();
+  /** The forms and the links of the pages read, kept whatever the history still shows (pageMap). Each has its own
+   * bound, first seen first kept, so a page full of links cannot keep a later form out. */
+  private readonly siteForms = new Map<string, string>();
+  private readonly siteLinks = new Map<string, string>();
 
-  /** The map of the pages read, bounded: forms first, they name the fields. */
+  /** The map of the pages read, bounded: forms first, they name the fields; what does not fit is counted. */
   private siteMapText(max = 2200): string {
-    if (!this.siteMap.size) return "";
-    const lines = [...this.siteMap.values()], forms = lines.filter((l) => l.includes(": ")), links = lines.filter((l) => !l.includes(": "));
-    return `\nCarte des pages lues (formulaires et liens relevés; elle reste quand les résultats plus bas sont raccourcis; une carte, jamais une preuve):\n${fence(untrusted("site-map", `${forms.join("\n")}${forms.length && links.length ? "\n" : ""}${links.join(" ")}`, max))}`;
+    if (!this.siteForms.size && !this.siteLinks.size) return "";
+    const fit = (lines: string[], room: number, sep: string): string => {
+      const shown: string[] = [];
+      for (let used = 0; shown.length < lines.length && used + lines[shown.length]!.length + sep.length <= room; used += lines[shown.length - 1]!.length + sep.length) shown.push(lines[shown.length]!);
+      return `${shown.join(sep)}${shown.length < lines.length ? `${shown.length ? sep : ""}(et ${lines.length - shown.length} de plus, non montré(s))` : ""}`;
+    };
+    const forms = fit([...this.siteForms.values()], this.siteLinks.size ? Math.round(max * 0.6) : max, "\n"), links = fit([...this.siteLinks.values()], max - forms.length, " ");
+    return `\nCarte des pages lues (formulaires et liens relevés, dans la limite de la place; elle reste quand les résultats plus bas sont raccourcis; une carte, jamais une preuve):\n${fence(untrusted("site-map", [forms, links].filter(Boolean).join("\n"), max + 200))}`;
   }
 
   private async httpRequest(r: z.infer<typeof requestShape>, refuse: (w: string) => { text: string; summary: string }) {
@@ -581,11 +588,15 @@ export class Explorer {
     const keep = ["content-type", "location", "server", "x-powered-by", "access-control-allow-origin", "access-control-allow-credentials", "www-authenticate", "cache-control"];
     const head = keep.map((k) => [k, res.headers.get(k)] as const).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`);
     const cookies = res.headers.getSetCookie?.().map((c) => c.split("=")[0]) ?? [];
-    if (looksHtml(res.body, res.headers.get("content-type"))) for (const [k, v] of pageMap(res.body, url)) if (!this.siteMap.has(k) && this.siteMap.size < 150) this.siteMap.set(k, v);
+    if (looksHtml(res.body, res.headers.get("content-type"))) {
+      const map = pageMap(res.body, url);
+      for (const [k, v] of map.forms) if (!this.siteForms.has(k) && this.siteForms.size < 60) this.siteForms.set(k, v);
+      for (const [k, v] of map.links) if (!this.siteLinks.has(k) && this.siteLinks.size < 150) this.siteLinks.set(k, v);
+    }
     // A long HTML page is shown by its forms and by what no page shown before carried, never by its first kilobytes.
     const view = pageView(res.body, { seen: this.pageSeen, sent: sentValues(url, r.body), max: 3000, contentType: res.headers.get("content-type") });
     const text = `HTTP ${res.status} (${res.body.length} octets${res.truncated ? ", tronqué" : ""}, sha256 ${sha(res.body).slice(0, 12)})\n${head.join("\n")}${cookies.length ? `\nset-cookie: ${cookies.join(", ")} (valeurs masquées)` : ""}\n` +
-      (view ? `Page HTML trop longue pour être montrée entière: vue résumée (formulaires, texte et scripts que les pages précédentes ne portaient pas).\n${fence(untrusted(`http:${method} ${url} as=${as}`, view, 5200))}` : fence(untrusted(`http:${method} ${url} as=${as}`, res.body, 3000)));
+      (view ? `Page HTML trop longue pour être montrée entière: vue résumée (formulaires, texte et scripts que les pages précédentes ne portaient pas).\n${fence(untrusted(`http:${method} ${url} as=${as}`, view, PAGE_VIEW_MAX))}` : fence(untrusted(`http:${method} ${url} as=${as}`, res.body, 3000)));
     return { text, summary: `${method} ${pathOf(url)} as ${as} -> ${res.status}` };
   }
 

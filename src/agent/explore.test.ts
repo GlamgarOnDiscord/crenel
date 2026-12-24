@@ -240,7 +240,7 @@ test("explore: a long page is shown by its form and by what is new on it, and it
     // The menu of the first page is not repeated in the later views, and stays in the map the prompt keeps.
     const laterViews = third.slice(third.lastIndexOf("→ http.request", third.indexOf("Formulaires:")));
     assert.doesNotMatch(laterViews, /Topic 0\n/);
-    assert.match(third, /Carte des pages lues[^\n]*\n[^\n]*\nPOST \/pages\/lookup: hostname, step \(hidden\)="2"\n[^\n]*\/pages\/topic-0 /);
+    assert.match(third, /Carte des pages lues[^\n]*\n[^\n]*\nPOST \/pages\/lookup: hostname, step \(hidden\)="2"\n\/pages\/topic-0 /);
   } finally { t.close(); }
 });
 
