@@ -24,13 +24,15 @@ const LOOPBACK = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
  * deletes the cookie, `dropped` when the browser never stores it (a Domain the setting host is not under), `off`
  * when it is stored but stays home for this request (another host, another path, Secure over plain http). Pure.
  */
-export function cookieFor(sc: string, src: URL, dst: URL): { name: string; value: string; gone: boolean; dropped: boolean; off?: string; secure: boolean; sameSite?: string } | null {
+export function cookieFor(sc: string, src: URL, dst: URL, now = Date.now()): { name: string; value: string; gone: boolean; dropped: boolean; off?: string; secure: boolean; sameSite?: string; path: string; slot: string } | null {
   const [pair = "", ...attrs] = sc.split(";");
   const eq = pair.indexOf("=");
   if (eq <= 0) return null;
   const name = pair.slice(0, eq).trim(), value = pair.slice(eq + 1).trim();
   const attr = (key: string) => attrs.map((a) => new RegExp(`^\\s*${key}\\s*=\\s*(.*?)\\s*$`, "i").exec(a)?.[1]).find((x) => x !== undefined);
-  const gone = !value || /^(0|-\d+)$/.test(attr("max-age") ?? "") || /^thu, 01 jan 1970/i.test(attr("expires") ?? "");
+  // Max-Age, when it is a number, wins over Expires; a date that does not parse is ignored; an empty value is a value.
+  const maxAge = attr("max-age"), expires = attr("expires"), until = expires === undefined ? NaN : Date.parse(expires);
+  const gone = maxAge !== undefined && /^-?\d+$/.test(maxAge) ? Number(maxAge) <= 0 : Number.isFinite(until) && until <= now;
   const domain = attr("domain")?.replace(/^\./, "").toLowerCase(), path = attr("path"), secure = attrs.some((a) => a.trim().toLowerCase() === "secure");
   const within = (host: string, d: string) => host === d || host.endsWith(`.${d}`);
   const cut = src.pathname.lastIndexOf("/"), scope = path?.startsWith("/") ? path : cut > 0 ? src.pathname.slice(0, cut) : "/";
@@ -38,7 +40,8 @@ export function cookieFor(sc: string, src: URL, dst: URL): { name: string; value
   const off = (domain ? !within(dst.hostname, domain) : dst.hostname !== src.hostname) ? "not for this host"
     : !under ? "not for this path"
     : secure && !(dst.protocol === "https:" || LOOPBACK.test(dst.hostname)) ? "Secure, over plain http" : undefined;
-  return { name, value, gone, dropped: !!domain && !within(src.hostname, domain), off, secure, sameSite: attr("samesite")?.toLowerCase() };
+  // A jar tells cookies apart by name, by host or Domain, and by Path: `slot` is that identity.
+  return { name, value, gone, dropped: !!domain && !within(src.hostname, domain), off, secure, sameSite: attr("samesite")?.toLowerCase(), path: scope, slot: `${name};${domain ? `.${domain}` : src.hostname};${scope}` };
 }
 
 /**

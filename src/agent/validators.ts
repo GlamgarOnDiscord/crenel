@@ -26,7 +26,7 @@ import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
 import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, withoutEcho, volatileMarks, steady, type Volatile, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { crossSiteCookies, forgedText, forgedUrl, forgedFields, csrfOracle, FOREIGN_ORIGIN, type Read as CsrfRead } from "./csrf.js";
-import { fixationOracle, heldCookies, readerOf, type Page } from "./fixation.js";
+import { cookieHeader, fixationOracle, heldCookies, readerOf, type Jar, type Page } from "./fixation.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, loginTells, answeredAsAccepted, answeredAsRefused, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
@@ -2687,11 +2687,11 @@ const exploreFixationValidator: Validator = {
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     const at = loginUrl(ctx, spec), url = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin || new URL(at).origin !== new URL(url).origin) return no("the page and the login are read only on the declared stagingUrl's origin");
-    const header = (jar: Map<string, string>) => [...jar].map(([k, v]) => `${k}=${v}`).join("; ");
+    const header = cookieHeader;
     // What a visitor holds before signing in: the cookies of the home page then of the login page, as a browser
     // that walks to the form keeps them, and only those it would send to the login and to the page alike.
-    const visit = async (): Promise<Map<string, string>> => {
-      const jar = new Map<string, string>();
+    const visit = async (): Promise<Jar> => {
+      const jar: Jar = new Map();
       for (const start of [env.stagingUrl!, at]) {
         // One redirect is walked by hand, on the same origin: a cookie set by the answer that redirects is kept.
         for (let u = start, hop = 0; hop < 2; hop++) {
@@ -2711,7 +2711,7 @@ const exploreFixationValidator: Validator = {
       if (!header(fixed) || !header(stranger)) return no(`neither the home page nor ${pathOnly(at)} gives a visitor a cookie it would bring to the login and to ${pathOnly(url)}: there is no identifier to follow`);
       const before = await page(header(fixed)), strangerBefore = await page(header(stranger));
       const reader = readerOf([await mine(), await mine()], [before, strangerBefore], [username, ...(acct?.marker ? [acct.marker] : [])]);
-      if (!reader) return no(`${pathOnly(url)} is answered alike to account ${A} and to a visitor: give a page only the signed-in account reads`);
+      if (!reader) return no(`${pathOnly(url)} is answered alike to account ${A} and to a visitor, or shows the account no name of its own that a visitor does not see: give a page only the signed-in account reads and that names it`);
       // The account logs in with the visitor's cookie in its browser, which then holds whatever the login set over it.
       const login = await loginAttempt(ctx, spec, username, pw, process.env, header(fixed));
       // A session the client holds as a token is not an identifier a visitor's browser carries: nothing to fix.
@@ -2720,7 +2720,7 @@ const exploreFixationValidator: Validator = {
       const attacker = await page(header(fixed));
       const other = await page(header(stranger));
       const r = fixationOracle({ before: reader(before), victim: reader(victim), attacker: reader(attacker), other: reader(other) });
-      const names = [...fixed.keys()].join(", "), renewed = [...heldCookies(login.setCookie, at, [url])].filter(([k, v]) => fixed.has(k) && fixed.get(k) !== v).map(([k]) => k);
+      const names = [...new Set([...fixed.values()].map((c) => c.name))].join(", "), renewed = [...heldCookies(login.setCookie, at, [url])].filter(([k, c]) => fixed.has(k) && fixed.get(k)!.value !== c.value).map(([, c]) => c.name);
       const evidence: Evidence = { request: `POST ${pathOnly(at)} as account ${A} with a visitor's cookie (${names}), then GET ${pathOnly(url)} with that cookie alone`, response: `HTTP ${attacker.status}${attacker.location ? ` -> ${attacker.location}` : ""}: read as ${reader(attacker) === "account" ? `account ${A}` : reader(attacker) === "visitor" ? "a visitor" : "neither"}`, control: `before the login the same cookie got HTTP ${before.status}; another visitor's cookie gets HTTP ${other.status} after it` };
       if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Session fixation at ${pathOnly(at)}: the login keeps the identifier a visitor already had (${names}); ${r.reason}. The session opened for the proof stays open until it expires`, evidence, ceiling: "medium" };
       return refute(no(`${r.reason}${r.verdict === "refuted" && renewed.length ? ` (${renewed.join(", ")} changed)` : ""}`, evidence), r.verdict === "refuted");

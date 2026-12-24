@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fixationOracle, heldCookies, readerOf, type Page } from "./fixation.js";
+import { cookieHeader, fixationOracle, heldCookies, readerOf, type Page } from "./fixation.js";
 
 const page = (status: number, body = "", location?: string): Page => ({ status, body, location });
 
@@ -47,11 +47,42 @@ test("readerOf asks for the account's own name when its page shows it and a visi
 
 test("heldCookies keeps what a browser brings to the login and to the page alike", () => {
   const at = "https://app.test/auth/login", to = [at, "https://app.test/account"];
-  assert.deepEqual([...heldCookies(["sid=v1; Path=/", "form=f1; Path=/auth", "x=1; Domain=other.test"], at, to)], [["sid", "v1"]]);
-  // The directory of the page that set it, when the cookie names no path.
-  assert.deepEqual([...heldCookies(["sid=v1"], at, to)], []);
-  assert.deepEqual([...heldCookies(["sid=v1"], "https://app.test/", to)], [["sid", "v1"]]);
-  // A later answer replaces a value and deletes a cookie it expires.
+  assert.equal(cookieHeader(heldCookies(["sid=v1; Path=/", "form=f1; Path=/auth", "x=1; Domain=other.test"], at, to)), "sid=v1");
+  // No Path: the cookie is scoped to the directory of the page that set it.
+  assert.equal(cookieHeader(heldCookies(["sid=v1"], at, to)), "");
+  assert.equal(cookieHeader(heldCookies(["sid=v1"], "https://app.test/", to)), "sid=v1");
+  // A later answer replaces a value and deletes a cookie.
   const jar = heldCookies(["sid=v1; Path=/", "csrf=c1; Path=/"], at, to);
-  assert.deepEqual([...heldCookies(["sid=v2; Path=/", "csrf=; Max-Age=0; Path=/"], at, to, jar)], [["sid", "v2"]]);
+  assert.equal(cookieHeader(heldCookies(["sid=v2; Path=/", "csrf=; Max-Age=0; Path=/"], at, to, jar)), "sid=v2");
+});
+
+test("heldCookies: a deletion removes the cookie of its own path only, and follows the expiry rules", () => {
+  const at = "https://app.test/auth/login", to = [at, "https://app.test/account"], now = Date.parse("2026-06-01T00:00:00Z");
+  // The same name deleted under another path leaves the one the proof follows.
+  const jar = heldCookies(["sid=v1; Path=/"], at, to, new Map(), now);
+  assert.equal(cookieHeader(heldCookies(["sid=; Max-Age=0; Path=/auth"], at, to, jar, now)), "sid=v1");
+  assert.equal(cookieHeader(heldCookies(["sid=; Max-Age=0; Path=/"], at, to, jar, now)), "");
+  // A host-only cookie and a Domain cookie of one name are two cookies.
+  const two = heldCookies(["sid=host; Path=/", "sid=wide; Path=/; Domain=app.test"], at, to, new Map(), now);
+  assert.equal(two.size, 2);
+  assert.equal(cookieHeader(heldCookies(["sid=x; Path=/; Domain=app.test; Max-Age=0"], at, to, two, now)), "sid=host");
+  // Any past date deletes, a future one does not; a positive Max-Age wins over a past Expires; an empty value is a value.
+  const held = (sc: string) => cookieHeader(heldCookies([sc], "https://app.test/", to, new Map(), now));
+  assert.equal(held("sid=v; Path=/; Expires=Wed, 01 Jan 2020 00:00:00 GMT"), "");
+  assert.equal(held("sid=v; Path=/; Expires=Fri, 01 Jan 2100 00:00:00 GMT"), "sid=v");
+  assert.equal(held("sid=v; Path=/; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT"), "sid=v");
+  assert.equal(held("sid=v; Path=/; Max-Age=-1; Expires=Fri, 01 Jan 2100 00:00:00 GMT"), "");
+  assert.equal(held("sid=v; Path=/; Expires=not a date"), "sid=v");
+  assert.equal(held("flag=; Path=/"), "flag=");
+  // Two cookies of one name both go, the longer path first.
+  assert.equal(cookieHeader(heldCookies(["sid=root; Path=/", "sid=deep; Path=/account"], "https://app.test/", ["https://app.test/account"], new Map(), now)), "sid=deep; sid=root");
+});
+
+test("readerOf: names given and none shown to the account alone, the page does not tell the account", () => {
+  const page = (status: number, body: string, location?: string): Page => ({ status, body, location });
+  // By status alone the page would tell, but it names nobody: with names given, that is not enough.
+  assert.equal(readerOf([page(200, "settings"), page(200, "settings")], [page(302, "", "/login"), page(302, "", "/login")], ["solveig5b"]), null);
+  // A name a visitor's read shows too is no name of the account's own.
+  assert.equal(readerOf([page(200, "hello solveig5b"), page(200, "hello solveig5b")], [page(403, "no, solveig5b"), page(403, "no, solveig5b")], ["solveig5b"]), null);
+  assert.ok(readerOf([page(200, "settings"), page(200, "settings")], [page(302, "", "/login"), page(302, "", "/login")], ["", ""]));
 });
