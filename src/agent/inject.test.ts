@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle } from "./inject.js";
 
 test("nonce is unique and url-safe", () => {
   const a = nonce("x"), b = nonce("x");
@@ -159,4 +159,21 @@ test("sqli: a search that reflects the term is never proven by the two TRUE spel
   const echo = (q: string) => ({ status: 200, body: `{"q":"${q}","data":[]}` });
   const r = sqliOracle({ baseline: echo("1"), truthy: echo("1' AND '1'='1"), truthy2: echo("1' AND '2'='2"), falsy: echo("1' AND '1'='2") });
   assert.notEqual(r.verdict, "proven");
+});
+
+test("expression: TRUE written twice the same and FALSE different is proven, whatever the order of the lines", () => {
+  const all = "<ul>\n<li>ana 10</li>\n<li>bob 40</li>\n</ul>", shuffled = "<ul>\n<li>bob 40</li>\n<li>ana 10</li>\n</ul>";
+  const r = expressionOracle({ truthy: { status: 200, body: all }, truthy2: { status: 200, body: shuffled }, falsy: { status: 200, body: "<ul>\n</ul>" } });
+  assert.equal(r.verdict, "proven"); assert.equal(r.kind, "expression-boolean");
+  assert.equal(expressionOracle({ truthy: { status: 200, body: all }, truthy2: { status: 200, body: all }, falsy: { status: 500, body: "error" } }).verdict, "proven");
+});
+
+test("expression: an echoed value, an error page as TRUE, or no differential never prove", () => {
+  const echo = (v: string) => ({ status: 200, body: `no result for ${v}` });
+  assert.equal(expressionOracle({ truthy: echo("1' || '1'=='1"), truthy2: echo("1' || '2'=='2"), falsy: echo("1' && '1'=='2") }).verdict, "lead");
+  assert.equal(expressionOracle({ truthy: { status: 200, body: "same" }, truthy2: { status: 200, body: "same" }, falsy: { status: 200, body: "same" } }).verdict, "denied");
+  assert.equal(expressionOracle({ truthy: { status: 500, body: "boom" }, truthy2: { status: 500, body: "boom" }, falsy: { status: 200, body: "ok" } }).verdict, "lead");
+  assert.equal(expressionOracle({ truthy: { status: 200, body: " " }, truthy2: { status: 200, body: " " }, falsy: { status: 404, body: "x" } }).verdict, "lead");
+  // Another set of lines is not another order.
+  assert.equal(expressionOracle({ truthy: { status: 200, body: "a\nb" }, truthy2: { status: 200, body: "a\nc" }, falsy: { status: 200, body: "" } }).verdict, "lead");
 });

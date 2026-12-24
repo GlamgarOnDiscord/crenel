@@ -109,6 +109,23 @@ export function sqliOracle(input: {
   return { verdict: "denied", kind: "sqli", reason: "no differential between TRUE and FALSE injections" };
 }
 
+/* ---------------- expression injection (boolean) ---------------- */
+// The value is pasted into an expression the server evaluates (a MongoDB $where, a filter run as JavaScript).
+// truthy and truthy2: the value closed and joined with || to a TRUE comparison written two ways ('1'=='1',
+// '2'=='2'); falsy: joined with && to a FALSE one. Proven iff the two TRUE forms answer the same and FALSE
+// differently: a value compared or echoed as text cannot do both. No baseline and no error text are read.
+// Answers are compared by their lines whatever the order: a store read without a sort returns the same records in
+// another order from one request to the next.
+export function expressionOracle(input: { truthy: { status: number; body: string }; truthy2: { status: number; body: string }; falsy: { status: number; body: string } }): InjVerdict {
+  const { truthy, truthy2, falsy } = input;
+  const lines = (b: string) => b.split("\n").sort().join("\n");
+  const same = (a: { status: number; body: string }, b: { status: number; body: string }) => a.status === b.status && (a.body === b.body || lines(a.body) === lines(b.body));
+  if (same(truthy, falsy)) return { verdict: "denied", kind: "expression", reason: "no differential between TRUE and FALSE conditions" };
+  if (truthy.status < 200 || truthy.status >= 300 || !truthy.body.trim()) return { verdict: "lead", kind: "expression", reason: `TRUE and FALSE differ but TRUE is not a served page (HTTP ${truthy.status}): review by hand` };
+  if (!same(truthy, truthy2)) return { verdict: "lead", kind: "expression", reason: "TRUE and FALSE differ, but TRUE written another way differs too: the value is echoed or compared as text" };
+  return { verdict: "proven", kind: "expression-boolean", reason: "two differently written TRUE conditions joined with || give the same response while a FALSE one joined with && differs" };
+}
+
 /* ---------------- NoSQL injection ---------------- */
 // Mongo/document stores: operator injection ($ne, $gt, $in) through bracket query
 // keys or a JSON body turns a filter into always-true / always-false. The proof is

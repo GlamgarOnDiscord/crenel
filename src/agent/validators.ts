@@ -23,7 +23,7 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 // Key shapes that are routinely PUBLIC in a browser context: proven only when liveness shows them usable.
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
-import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
@@ -1022,20 +1022,16 @@ const exploreInjectionValidator: Validator = {
     } catch (e) { leads.push(`sqli probe failed: ${(e as Error).message}`); }
 
     // 1b. The same differential where the value lands in a server-side expression instead of SQL (a MongoDB $where, a
-    // filter evaluated as JavaScript): that language's closers and operators. Only the boolean differential counts
-    // here, with TRUE written twice; an error message proves nothing about an expression.
+    // filter evaluated as JavaScript): that language's closers and operators, TRUE written twice (inject.ts).
     try {
-      // A store asked for every record without a sort may return them in another order each time: two answers are
-      // compared by their lines, whatever the order.
-      const lines = (r: { status: number; body: string }) => ({ status: r.status, body: r.body.split("\n").sort().join("\n") });
-      for (const [q, eq] of [["'", "=="], ['"', "=="], ["", "=="]] as const) {
-        const cond = (op: string, l: string, r: string) => q ? `${baseVal}${q} ${op} ${q}${l}${q}${eq}${q}${r}` : `${baseVal} ${op} ${l}${eq}${r}`;
-        const truthy = lines(await fetchWith(cond("||", "1", "1")));
-        const falsy = lines(await fetchWith(cond("&&", "1", "2")));
+      for (const q of ["'", '"', ""]) {
+        const cond = (op: string, l: string, r: string) => `${baseVal}${q} ${op} ${q}${l}${q}==${q}${r}`;
+        const truthy = await fetchWith(cond("||", "1", "1"));
+        const falsy = await fetchWith(cond("&&", "1", "2"));
         if (truthy.status === falsy.status && truthy.body === falsy.body) continue;
-        // No baseline: only "TRUE written twice answers the same, FALSE differently" may prove here.
-        const r = sqliOracle({ baseline: { status: -1, body: "" }, truthy, falsy, truthy2: lines(await fetchWith(cond("||", "2", "2"))) });
-        if (r.verdict === "proven" && r.kind === "sqli-boolean") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: two differently written TRUE conditions (${q}1${q}${eq}${q}1${q}, ${q}2${q}${eq}${q}2${q}) joined with || give the same response while a FALSE one joined with && differs: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev("TRUE twice the same, FALSE different (expression operators || and &&)"), ceiling: "high" };
+        const r = expressionOracle({ truthy, truthy2: await fetchWith(cond("||", "2", "2")), falsy });
+        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: ${r.reason}: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev(r.reason), ceiling: "high" };
+        if (r.verdict === "lead") leads.push(`expression: ${r.reason}`);
       }
     } catch (e) { leads.push(`expression probe failed: ${(e as Error).message}`); }
 
