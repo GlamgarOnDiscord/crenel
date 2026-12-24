@@ -179,6 +179,13 @@ target never reuses it; whatever the login gives is carried: a bearer, a
 session cookie, or both. A cookie-only session has no token to read an
 identity from, and a write behind a CSRF token is not handled.
 
+**A login form with an anti-forgery token.** The declared login is sent the same
+way (see the next paragraph): a login that refuses the form without the token of
+its own page is read once, and the form goes again with that token and the cookie
+the page set. The cookies the form carried are part of the session, replaced or
+cleared by the answer's own: a server that opened the session on the login page
+does not set it again on the login.
+
 **Forms with an anti-forgery token.** A write the server refuses (HTTP 403, 419 or
 422) is sent once more with what a browser would have sent: the hidden fields that
 hold a long opaque value in the form that posts to this route (every such field of
