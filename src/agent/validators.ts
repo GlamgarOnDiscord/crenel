@@ -25,6 +25,7 @@ const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
 import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, withoutEcho, volatileMarks, steady, type Volatile, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
+import { crossSiteCookies, forgedText, forgedUrl, forgedFields, csrfOracle, FOREIGN_ORIGIN, type Read as CsrfRead } from "./csrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, loginTells, answeredAsAccepted, answeredAsRefused, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
@@ -2660,6 +2661,92 @@ const exploreFlagValidator: Validator = {
   },
 };
 
+/* ---------------- explore.csrf ---------------- */
+// A write a page of another site can make a signed-in browser send (csrf.ts). The validator logs the account in
+// to read the attributes of its session cookies, then sends the write twice as a foreign page would: with no
+// cookie (the control), then with only the cookies a browser adds from another site. The account reads its own
+// page after each. Of the claim, only the route and the fields are used: no header of the model's goes out, and
+// a value that reads as a token is replaced. Active mode, the staging origin only.
+const exploreCsrfValidator: Validator = {
+  class: "explore.csrf",
+  name: "cross-site request forgery (a foreign page's write, a cookieless control, read back by the account)",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; method?: unknown; body?: unknown; bodyType?: unknown; readUrl?: unknown; as?: unknown };
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    if (typeof d.url !== "string" || typeof d.readUrl !== "string") return no("need detail.url (the write) and detail.readUrl (the page where the account then reads what was written)");
+    if (!env.scope.allowActiveTesting) return no("a forged write changes data: needs allowActiveTesting");
+    const actor = parseActor(d.as) ?? "a";
+    if (actor === "anon") return no("need detail.as: the account whose browser is made to send the write");
+    const A = actor.toUpperCase();
+    const method = typeof d.method === "string" ? d.method.toUpperCase() : "POST";
+    if (method !== "GET" && method !== "POST") return no(`a page of another site cannot send a ${method} without the server's leave (a preflight): give the GET or the form POST that writes`);
+    const text = d.bodyType === "text", type = text ? "text/plain" : "application/x-www-form-urlencoded";
+    const fields: [string, string][] | null = method === "GET" || text ? null
+      : typeof d.body === "string" ? [...new URLSearchParams(d.body)]
+      : d.body && typeof d.body === "object" && !Array.isArray(d.body) ? Object.entries(d.body as Record<string, unknown>).map(([k, v]): [string, string] => [k, String(v ?? "")]) : [];
+    const plain = text ? (typeof d.body === "string" ? d.body : JSON.stringify(d.body ?? "")) : "";
+    if (![d.url, plain, ...(fields ?? []).map(([, v]) => v)].some((x) => x.includes("__UNIQUE__"))) return no('put "__UNIQUE__" where the written value goes (a field of detail.body, or detail.url for a GET): the proof reads it back');
+    const readUrl = resolveExploreUrl(d.readUrl, env.stagingUrl), probe = resolveExploreUrl(d.url.split("__UNIQUE__").join("x"), env.stagingUrl);
+    if (!readUrl || !probe || !env.stagingUrl || new URL(probe).origin !== new URL(env.stagingUrl).origin || new URL(readUrl).origin !== new URL(probe).origin) return no("the write and the read go only to the declared stagingUrl's origin");
+    // What a browser would add: the cookies the account's own login sets, by their SameSite attribute.
+    const acct = ((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: LoginSpec; cookie?: string; token?: string } | undefined;
+    const bearer = `account ${A}'s session is a token its client adds to each request: a page of another site cannot send it`;
+    // The account's own browser: the session that reads the page is the one the forged write rides on.
+    let jar: ReturnType<typeof crossSiteCookies>, declared = false, own: Record<string, string> | null = null;
+    try {
+      if (acct?.login?.url) {
+        const username = acct.login.usernameEnv ? process.env[acct.login.usernameEnv] : acct.login.username, pw = declaredPassword(env.options, actor);
+        if (!username || !pw) return no(`account ${A}'s username or password is not set`);
+        const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, at = loginUrl(ctx, acct.login);
+        // The cookies are read from the login's answer and sent to the write: both on the one declared origin.
+        if (new URL(at).origin !== new URL(probe).origin) return no(`account ${A} logs in on another origin than the write: its cookies are not followed there`);
+        const a = await loginAttempt(ctx, acct.login, username, pw);
+        if (!a.session?.cookie) return refute(no(a.session?.token ? bearer : `the login of account ${A} set no session cookie (HTTP ${a.status})`), a.session?.token);
+        jar = crossSiteCookies(a.setCookie, method, at, probe);
+        own = { ...(a.session.token ? { authorization: `Bearer ${a.session.token}` } : {}), cookie: a.session.cookie };
+      } else if (acct?.cookie && !acct.token) { jar = { cookie: acct.cookie, unset: [], withheld: [], unsure: [] }; declared = true; }
+      else return refute(no(acct?.token ? bearer : `no session for account ${A}`), acct?.token);
+    } catch (e) { return no(`the login of account ${A} failed: ${(e as Error).message}`); }
+    const absent: CsrfRead = { status: 0, control: false, forged: false };
+    if (!jar.cookie) { const r = csrfOracle({ method, contentType: type, ...jar, before: absent, afterControl: absent, after: absent, forgedStatus: 0 }); return refute(no(r.reason), r.verdict === "refuted"); }
+    const n1 = nonce("csrf-control"), n2 = nonce("csrf-forged");
+    let replaced: string[] = [], sentBody = "";
+    const random = (n: number) => randomBytes(n).toString("hex").slice(0, n);
+    const send = async (unique: string, cookie?: string) => {
+      // What the foreign page cannot know is replaced wherever the claim put it: the URL, the form, the text.
+      const u = forgedUrl(d.url as string, unique, random), url = resolveExploreUrl(u.url, env.stagingUrl)!;
+      const f = fields ? forgedFields(fields, unique, random) : null, t = text ? forgedText(plain, unique, random) : null;
+      const body = f ? new URLSearchParams(f.fields).toString() : t?.text;
+      replaced = [...new Set([...u.replaced, ...(f?.replaced ?? []), ...(t?.replaced ?? [])])];
+      sentBody = body ?? "";
+      // A form POST carries its page's Origin; a navigation by GET carries none, only where it comes from.
+      const headers: Record<string, string> = { ...(body !== undefined ? { "content-type": type } : {}), ...(method === "POST" ? { origin: FOREIGN_ORIGIN } : {}), referer: `${FOREIGN_ORIGIN}/`, "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", ...(cookie ? { cookie } : {}) };
+      return safeFetch(url, env.scope, { method, headers, body, maxBytes: 256 * 1024 });
+    };
+    const read = async (): Promise<CsrfRead> => {
+      const r = own ? await safeFetch(readUrl, env.scope, { method: "GET", headers: own, maxBytes: 512 * 1024 }) : await sendAs({ url: readUrl, method: "GET" }, actor, env, readUrl);
+      if (own) env.onActor?.(actor);
+      return { status: r.status, control: r.body.includes(n1), forged: r.body.includes(n2) };
+    };
+    try {
+      const before = await read();
+      const control = await send(n1);
+      const afterControl = await read();
+      // A route that writes for anyone is not pushed further: the second write would prove nothing more.
+      const forged = afterControl.control ? null : await send(n2, jar.cookie);
+      const after = forged ? await read() : afterControl;
+      const open = afterControl.control || after.control;
+      const r = csrfOracle({ method, contentType: type, ...jar, before, afterControl, after, forgedStatus: forged?.status ?? 0 });
+      const path = pathOnly(probe), left = after.forged || open ? `the value${after.forged && open ? "s" : ""} ${[...(open ? [n1] : []), ...(after.forged ? [n2] : [])].map((v) => `"${v}"`).join(" and ")} written through ${path}` : undefined;
+      const evidence: Evidence = { request: `${method} ${path} as a page of ${FOREIGN_ORIGIN} sends it, with the cookies a browser adds for account ${A}\n${sentBody.slice(0, 300)}`, response: `HTTP ${forged?.status ?? control.status}`, control: `the same ${method} with no cookie: HTTP ${control.status}, its value ${open ? "IS" : "is not"} in account ${A}'s read of ${pathOnly(readUrl)}` };
+      const token = replaced.length ? ` (the value of ${replaced.join(", ")} read as a token and was replaced)` : "";
+      if (r.verdict === "proven" && declared) return { ...no(`the forged ${method} to ${path} lands with account ${A}'s declared cookie and not without it${token}, but a declared cookie does not say its SameSite attribute: declare a login flow for the account, or check the attribute by hand`, evidence), ...(left ? { left } : {}) };
+      if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Cross-site request forgery at ${path}: ${r.reason}${token}; ${left} stays in account ${A}'s data`, evidence, ceiling: "medium", ...(left ? { left } : {}) };
+      return { ...refute(no(`${r.reason}${token}`, evidence), r.verdict === "refuted"), ...(left ? { left } : {}) };
+    } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+  },
+};
+
 type LoginAnswer = Awaited<ReturnType<typeof loginAttempt>>;
 const cookieOnly = (a: LoginAnswer): boolean => !a.session?.token && !!a.session?.cookie;
 /**
@@ -2810,7 +2897,7 @@ const exploreWeakCredentialValidator: Validator = {
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 

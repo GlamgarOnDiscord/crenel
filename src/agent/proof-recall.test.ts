@@ -21,6 +21,9 @@ function fixture() {
   const failed: Record<string, number> = {};
   let logins = 0, flaky = false;
   const once = new Set<string>();
+  // What an account wrote (0: what anyone wrote), and the token its forms carry.
+  const notes: Record<number, string[]> = {};
+  const formToken = (id: number) => `tk${id}a9f3c2e17b6d5048`;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     let raw = "";
@@ -63,6 +66,37 @@ function fixture() {
         if (ok) return res.end(`<nav>Signed in as ${user} <a href="/logout">Log out</a></nav>${field}`);
         if (u.pathname === "/policy-page-session" && given.length < 8) return res.end(`<form><p class="note">Eight characters or more</p>${field}</form>`);
         return res.end(`<form><p class="err">Invalid username or password</p>${field}</form>`);
+      }
+      // Form logins whose session cookie says when a browser may send it from another site.
+      const ss = /^\/(strict|lax|none)-session$/.exec(u.pathname);
+      if (ss && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = f.get("username") ?? "";
+        if (pw[user] === undefined || f.get("password") !== pw[user]) { res.writeHead(302, { location: u.pathname }); return res.end(); }
+        const sid = `s${Math.random().toString(36).slice(2)}`;
+        issued.set(sid, ids[user]!);
+        res.writeHead(302, { location: "/home", "set-cookie": `sid=${sid}; Path=/; HttpOnly; SameSite=${ss[1]![0]!.toUpperCase()}${ss[1]!.slice(1)}${ss[1] === "none" ? "; Secure" : ""}` });
+        return res.end();
+      }
+      // Notes an account writes and reads back. /notes asks for the session and nothing else; /token-notes also for
+      // the token its form carries (/text-notes the same, in a JSON document); /origin-notes for a request that comes from its own pages; /open-notes writes for
+      // anyone; /get-notes writes on a GET.
+      const nt = /^\/(notes|token-notes|text-notes|origin-notes|open-notes|get-notes)$/.exec(u.pathname);
+      if (nt) {
+        const kind = nt[1]!, list = (k: number) => (notes[k] ??= []);
+        if (!(kind === "get-notes" ? u.searchParams.has("text") : req.method === "POST")) {
+          if (!who && kind !== "open-notes") { res.writeHead(401); return res.end("sign in"); }
+          res.writeHead(200, { "content-type": "text/html" });
+          return res.end(`<ul>${list(kind === "open-notes" ? 0 : who!).map((t) => `<li>${t}</li>`).join("")}</ul><input type="hidden" name="_csrf" value="${formToken(who ?? 0)}">`);
+        }
+        // /text-notes takes a JSON document whatever its content type, with the token in it.
+        const f = kind === "text-notes" ? new URLSearchParams(Object.entries(body).map(([k, v]) => [k, String(v)] as [string, string])) : new URLSearchParams(raw), text = kind === "get-notes" ? u.searchParams.get("text")! : f.get("text") ?? "";
+        if (kind === "open-notes") { list(0).push(text); res.writeHead(200); return res.end("saved"); }
+        if (!who) { res.writeHead(401); return res.end("sign in"); }
+        if ((kind === "token-notes" || kind === "text-notes") && f.get("_csrf") !== formToken(who)) { res.writeHead(403); return res.end("bad token"); }
+        if (kind === "origin-notes" && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) { res.writeHead(403); return res.end("foreign origin"); }
+        list(who).push(text);
+        res.writeHead(200);
+        return res.end("saved");
       }
       // An account page and its form, as a server-rendered site has them: the account is named by an id in the body,
       // and every answer is a 200 page. /account-form takes any id, /safe-account-form only the sender's own, and
@@ -394,6 +428,64 @@ test("form login that answers 200 with a page and a cookie whatever the password
     assert.equal(to.state, "proven", to.reason);
     assert.match(to.reason, /restored/);
     assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), page)).state, "unproven");
+  });
+});
+
+test("csrf: a write the session cookie alone carries from another site is proven, against a cookieless control", async () => {
+  await withFixture(async (env) => {
+    const form = formLoginAt(env, "/form-session");
+    const note = (path: string, more: Record<string, unknown> = {}) => claim("explore.csrf", { url: path, body: { text: "note __UNIQUE__" }, readUrl: path, as: "b", ...more });
+    const plain = await validateClaim(note("/notes"), form);
+    assert.equal(plain.state, "proven", plain.reason);
+    assert.match(plain.reason, /sid has no SameSite attribute/);
+    assert.match(plain.left ?? "", /written through \/notes/);
+    // The claim carries the form's real token: a foreign page does not know it, so it does not go out.
+    const token = await validateClaim(note("/token-notes", { body: { text: "note __UNIQUE__", _csrf: "tk22a9f3c2e17b6d5048" } }), form);
+    assert.equal(token.state, "unproven", token.reason);
+    assert.equal(token.refuted, true);
+    assert.match(token.reason, /answered 403.*_csrf read as a token and was replaced/);
+    const origin = await validateClaim(note("/origin-notes"), form);
+    assert.equal(origin.state, "unproven", origin.reason);
+    assert.equal(origin.refuted, true);
+    // A route that writes without any session is another finding, never a forgery.
+    const anyone = await validateClaim(note("/open-notes"), form);
+    assert.equal(anyone.state, "unproven", anyone.reason);
+    assert.match(anyone.reason, /writes for anyone/);
+    assert.equal(anyone.refuted, undefined);
+    // The same through a JSON document a form sends as plain text: the token in it is replaced too.
+    const asText = await validateClaim(note("/text-notes", { bodyType: "text", body: JSON.stringify({ text: "note __UNIQUE__", _csrf: "tk22a9f3c2e17b6d5048" }) }), form);
+    assert.equal(asText.state, "unproven", asText.reason);
+    assert.match(asText.reason, /answered 403.*_csrf read as a token and was replaced/);
+    const asTextOpen = await validateClaim(note("/text-notes", { bodyType: "text", body: JSON.stringify({ text: "note __UNIQUE__", _csrf: "none" }) }), form);
+    assert.equal(asTextOpen.state, "unproven", asTextOpen.reason);
+    assert.match((await validateClaim(note("/notes", { method: "PUT" }), form)).reason, /cannot send a PUT/);
+    assert.match((await validateClaim(note("/notes", { body: { text: "fixed" } }), form)).reason, /__UNIQUE__/);
+    assert.match((await validateClaim(note("/notes", { as: "anon" }), form)).reason, /need detail\.as/);
+  });
+  await withFixture(async (env) => { assert.match((await validateClaim(claim("explore.csrf", { url: "/notes", body: { text: "__UNIQUE__" }, readUrl: "/notes", as: "b" }), formLoginAt(env, "/form-session"))).reason, /allowActiveTesting/); }, false);
+});
+
+test("csrf: SameSite and a bearer session decide what a browser sends from another site", async () => {
+  await withFixture(async (env) => {
+    const note = { url: "/notes", body: { text: "note __UNIQUE__" }, readUrl: "/notes", as: "a" };
+    const byGet = { url: "/get-notes?text=note__UNIQUE__", method: "GET", readUrl: "/get-notes", as: "a" };
+    const strict = await validateClaim(claim("explore.csrf", note), formLoginAt(env, "/strict-session"));
+    assert.equal(strict.state, "unproven", strict.reason);
+    assert.equal(strict.refuted, true);
+    assert.match(strict.reason, /keeps back sid \(SameSite=Strict\)/);
+    assert.equal((await validateClaim(claim("explore.csrf", byGet), formLoginAt(env, "/strict-session"))).refuted, true);
+    // Lax keeps the cookie back on a POST and lets it go with a GET that writes.
+    assert.equal((await validateClaim(claim("explore.csrf", note), formLoginAt(env, "/lax-session"))).refuted, true);
+    const lax = await validateClaim(claim("explore.csrf", byGet), formLoginAt(env, "/lax-session"));
+    assert.equal(lax.state, "proven", lax.reason);
+    const none = await validateClaim(claim("explore.csrf", note), formLoginAt(env, "/none-session"));
+    assert.equal(none.state, "proven", none.reason);
+    assert.doesNotMatch(none.reason, /no SameSite attribute/);
+    // The fixture's default login returns a bearer token: nothing a foreign page can send.
+    const bearer = await validateClaim(claim("explore.csrf", note), env);
+    assert.equal(bearer.state, "unproven", bearer.reason);
+    assert.equal(bearer.refuted, true);
+    assert.match(bearer.reason, /a page of another site cannot send it/);
   });
 });
 
