@@ -33,7 +33,7 @@ import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import { crossWriteOracle } from "./xwrite.js";
 import { userEnumOracle } from "./userenum.js";
 import { timingOracle } from "./timing.js";
-import { privEscOracle } from "./privesc.js";
+import { gateDenied, privEscOracle } from "./privesc.js";
 import { bflaOracle } from "./bfla.js";
 import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
@@ -2037,9 +2037,11 @@ const exploreePrivEscValidator: Validator = {
     if (!["POST", "PUT", "PATCH"].includes(method)) return no(`method ${method}: a self-update is POST, PUT or PATCH`);
     const bodyType: "json" | "form" = d.bodyType === "form" ? "form" : "json";
     const base = d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {};
-    const gateAs = async (a: Actor | undefined) => { const r = await sendAs({ url: gate, method: "GET", as: a }, a, env, gate); return { status: r.status, body: r.body }; };
-    const writeField = async (v: unknown) => { const { body, contentType } = buildBody(base, { [d.field as string]: v }, bodyType); await sendAs({ url: upUrl, method, headers: { "content-type": contentType }, body, as: actor }, actor, env, upUrl); };
-    let before1, before2, gateAnon, after, restore = "";
+    // Read without following redirects: an application that renders pages refuses by sending the caller elsewhere.
+    const gateAs = async (a: Actor | undefined) => { const r = await sendAs({ url: gate, method: "GET", as: a }, a, env, gate, undefined, false); return { status: r.status, body: r.body, location: r.headers.get("location") ?? undefined }; };
+    const writeField = async (v: unknown) => { const { body, contentType } = buildBody(base, { [d.field as string]: v }, bodyType); return (await sendAs({ url: upUrl, method, headers: { "content-type": contentType }, body, as: actor }, actor, env, upUrl, undefined, false)).status; };
+    const inverse = (v: unknown): unknown => (v === true ? false : v === "true" ? "false" : v === 1 ? 0 : v === "1" ? "0" : undefined);
+    let before1, before2, gateAnon, after, restore = "", wrote: number | undefined;
     try {
       // Read the field first so it can be restored; refuse if the account cannot read its own object.
       const own = await sendAs({ url: upUrl, method: "GET", as: actor }, actor, env, upUrl);
@@ -2048,19 +2050,30 @@ const exploreePrivEscValidator: Validator = {
       before2 = await gateAs(actor);
       gateAnon = await gateAs("anon");
       // Only write once the gate is shown to be a boundary this account is behind: avoids a needless mutation.
-      if (!(before1.status === before2.status && (before1.status === 401 || before1.status === 403 || before1.status === 404)) || ok2xx(gateAnon.status)) {
+      if (!(before1.status === before2.status && gateDenied(before1, gate) && gateDenied(before2, gate)) || ok2xx(gateAnon.status)) {
         after = before1;
       } else {
-        await writeField(d.value);
+        wrote = await writeField(d.value);
         after = await gateAs(actor);
-        if (v0 !== undefined) { try { await writeField(v0); restore = `; "${d.field}" restored to ${String(v0)}`; } catch { restore = `; WARNING: could not restore "${d.field}" to ${String(v0)}`; } }
-        else restore = `; WARNING: "${d.field}" was not in the account's read, left as written (${JSON.stringify(d.value)})`;
+        // A field the account's read does not show is put back to the opposite of a boolean value, and only
+        // called restored when the gate refuses the account again: an account left privileged would turn every
+        // later comparison between accounts into a comparison with an administrator.
+        const back = v0 !== undefined ? v0 : inverse(d.value);
+        if (back !== undefined) {
+          try {
+            await writeField(back);
+            const closed = v0 !== undefined || !ok2xx(after.status) || gateDenied(await gateAs(actor), gate);
+            restore = closed ? `; "${d.field}" restored to ${String(back)}` : `; WARNING: "${d.field}" was written back to ${String(back)} but the gate still answers the account: it keeps the access`;
+          } catch { restore = `; WARNING: could not restore "${d.field}" to ${String(back)}`; }
+        } else restore = `; WARNING: "${d.field}" was not in the account's read, left as written (${JSON.stringify(d.value)})`;
       }
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-    const r = privEscOracle({ gateBefore1: before1, gateBefore2: before2, gateAfter: after, gateAnon });
-    const evidence: Evidence = { request: `${method} ${pathOnly(upUrl)} as ${actor.toUpperCase()} with {"${d.field}": ${JSON.stringify(d.value)}}, gate GET ${pathOnly(gate)}`, response: r.reason, control: `${actor.toUpperCase()} gate before: HTTP ${before1.status}, ${before2.status}; anonymous gate: HTTP ${gateAnon.status}; after: HTTP ${after.status}` };
+    const r = privEscOracle({ gateBefore1: before1, gateBefore2: before2, gateAfter: after, gateAnon, gateUrl: gate });
+    const evidence: Evidence = { request: `${method} ${pathOnly(upUrl)} as ${actor.toUpperCase()} with {"${d.field}": ${JSON.stringify(d.value)}}, gate GET ${pathOnly(gate)}`, response: r.reason, control: `${actor.toUpperCase()} gate before: HTTP ${before1.status}, ${before2.status}; anonymous gate: HTTP ${gateAnon.status}; after: HTTP ${after.status}${wrote !== undefined ? `; write: HTTP ${wrote}` : ""}` };
     if (r.verdict === "escalated") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Privilege escalation: account ${actor.toUpperCase()} at ${pathOnly(upUrl)}: ${r.reason}${restore}`, evidence, ceiling: "critical" };
-    return refute(no(r.reason + restore, evidence), r.held);
+    // A write the server refused tested nothing; one it redirected may have been stored (a form posts, then redirects) or not.
+    const unwritten = wrote === undefined || ok2xx(wrote) ? "" : wrote >= 400 ? `; the write itself was refused (HTTP ${wrote}, sent as ${bodyType}): the boundary was not tested` : `; the write was answered HTTP ${wrote} (sent as ${bodyType}): if it was not stored, check detail.method and detail.bodyType ("form" for a page's form)`;
+    return refute(no(r.reason + unwritten + restore, evidence), wrote !== undefined && wrote >= 400 ? undefined : r.held);
   },
 };
 
