@@ -97,6 +97,8 @@ export interface ValidatorEnv {
   stagingUrl?: string;
   /** Checks available for deterministic replay (the registry, or a test double). */
   checks: Check[];
+  /** Told the actor of each request a validator sends through sendAs ("anon" when it carries no session). */
+  onActor?: (actor: Actor) => void;
 }
 
 export interface Validator {
@@ -507,13 +509,14 @@ export function actorMarker(options: Record<string, unknown>, actor: Actor): str
 }
 
 /** Send a model-described request as `actor`, through the scoped client. */
-export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl">, urlOverride?: string, own?: Record<string, string>, followRedirects = true): Promise<SafeResponse> {
+export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor">, urlOverride?: string, own?: Record<string, string>, followRedirects = true): Promise<SafeResponse> {
   const url = urlOverride ?? resolveExploreUrl(req.url, env.stagingUrl);
   if (!url) throw new Error(`not an http(s) URL: ${String(req.url).slice(0, 120)}`);
   // An account that declares a login flow is logged in (again) when its token is missing or about to expire.
   if (actor && actor !== "anon") await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl);
   const token = actorToken(env.options, actor);
   if (actor && actor !== "anon" && !actorCred(env.options, actor)) throw new Error(`no session for account ${actor.toUpperCase()}`);
+  env.onActor?.(actor ?? "anon");
   // A login that set a cookie next to its bearer needs both: the same session carries them together.
   const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url, env.stagingUrl) : undefined;
   // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
@@ -1049,13 +1052,13 @@ const exploreInjectionValidator: Validator = {
       const t = nonce(pname);
       let res = await fetchWith(`<svg/onload=1>${t}`);
       let r = xssOracle({ token: t, body: res.body, status: res.status });
-      // Reflected inside a quoted attribute: the same markup behind that quote and a closing bracket. If the quote
-      // gets through, the markup lands in the page; if it is escaped, the value stays a string.
-      if (r.kind === "xss-attribute" && r.quote) {
+      // Reflected inside a quoted attribute, a comment, or the text of a script or style element: the same markup
+      // behind what closes that context. If it gets through, the markup lands in the page; if not, it stays a string.
+      if ((r.kind === "xss-attribute" || r.kind === "xss-inert") && r.close) {
         const t2 = nonce(pname + "q");
-        const res2 = await fetchWith(`${r.quote}><svg/onload=1>${t2}`);
+        const res2 = await fetchWith(`${r.close}<svg/onload=1>${t2}`);
         const r2 = xssOracle({ token: t2, body: res2.body, status: res2.status });
-        if (r2.verdict === "proven") { res = res2; r = { ...r2, reason: `the value closes the ${r.quote === '"' ? "double" : "single"}-quoted attribute it is reflected in, and the injected markup lands in the page unescaped` }; }
+        if (r2.verdict === "proven") { res = res2; r = { ...r2, reason: `the value closes the ${r.quote ? `${r.quote === '"' ? "double" : "single"}-quoted attribute` : r.close === "-->" ? "HTML comment" : `${r.close.slice(2, -1)} element`} it is reflected in, and the injected markup lands in the page unescaped` }; }
       }
       // A policy that forbids inline script keeps this markup from running: what is left is an injection of markup.
       if (r.verdict === "proven" && cspForbidsInline(res.csp)) r = { verdict: "lead", kind: "xss-csp", reason: "the markup is reflected unescaped, but the page's Content-Security-Policy forbids inline script: a browser would not run it, an exploit needs a script from a source the policy allows" };

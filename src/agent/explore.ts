@@ -798,6 +798,7 @@ export class Explorer {
     const writes = ownWrite ?? foothold?.write ?? null;
     let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks };
     let verdict: ClaimVerdict;
+    const actors = new Set<string>();
     const offline = new Scope({ allowedHosts: [], signal: this.ac.signal });
     if (urls === null) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "no request or file to replay in the detail" };
     else if (urls.some((u) => !this.scope.isHostAllowed(u))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "a URL of the claim is not on a declared host: nothing was sent" };
@@ -808,7 +809,7 @@ export class Explorer {
     else if (urls.length && !(await this.gateFor(writes ? "explore.write" : "explore.http", [...(own ?? []).map((url, i) => ({ method: i === 0 && ownWrite ? ownWrite : "GET", url })), ...(foothold?.requests ?? [])]))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "the gate refused the replay: nothing was sent" };
     else {
       if (!urls.length) env = { ...env, scope: offline };
-      verdict = await validateClaim(claim, env);
+      verdict = await validateClaim(claim, { ...env, onActor: (x) => actors.add(x) });
       // A proof can leave the target hung (a server-side fetch that never returns, a blocked worker): find out now.
       if (urls.length && verdict.state !== "proven") {
         const down = await this.targetDown(`la preuve ${a.class}`);
@@ -841,7 +842,8 @@ export class Explorer {
     // A claim that names no account is replayed without a session. When the model itself only reached that route as an
     // account, say so: the same claim with "as" is another claim, and it may submit it.
     let hint = "";
-    if (!proven && urls?.length && !NAMES_ACCOUNT.some((k) => a.detail[k] !== undefined) && (a.detail.request as ExploreRequest | undefined)?.as === undefined) {
+    // Said only when the replay was seen to go out without a session: some classes take an account by default.
+    if (!proven && urls?.length && actors.size > 0 && [...actors].every((x) => x === "anon") && !NAMES_ACCOUNT.some((k) => a.detail[k] !== undefined) && (a.detail.request as ExploreRequest | undefined)?.as === undefined) {
       const path = pathOf(urls[0]!).split("?")[0];
       const seen = this.log.filter((l) => l.status !== undefined && pathOf(l.url).split("?")[0] === path);
       const by = [...new Set(seen.filter((l) => l.as !== "anon").map((l) => l.as))];
@@ -865,7 +867,7 @@ function readCacheKey(tool: ExploreTool, data: unknown): string | null {
 }
 
 /** Detail fields by which a claim says which account its proof runs as. */
-const NAMES_ACCOUNT = ["as", "attacker", "owner", "victim", "actor"] as const;
+const NAMES_ACCOUNT = ["as", "attacker", "owner", "victim", "actor", "normal", "privileged"] as const;
 const READ_KINDS = new Set(["replay", "cross-actor", "data-exposure"]);
 const kindOf = (id: string) => id.split(":")[1] ?? "";
 /** A location's target: its path and its query, parameters sorted. A parameter can name the object, so two queries are two targets. */

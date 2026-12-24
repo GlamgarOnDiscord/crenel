@@ -27,7 +27,7 @@ const THROTTLED: InjVerdict = { verdict: "lead", kind: "throttled", reason: "a p
 /** Two answers are the same: status and body, or the same lines in another order (a store read without a sort). */
 export const sameAnswer = (a: { status: number; body: string }, b: { status: number; body: string }): boolean =>
   a.status === b.status && (a.body === b.body || a.body.split("\n").sort().join("\n") === b.body.split("\n").sort().join("\n"));
-export type InjVerdict = { verdict: "proven" | "lead" | "denied"; kind: string; reason: string; /** xss-attribute: the quote that encloses the reflected value. */ quote?: string };
+export type InjVerdict = { verdict: "proven" | "lead" | "denied"; kind: string; reason: string; /** xss-attribute: the quote that encloses the reflected value. */ quote?: string; /** xss-attribute, xss-inert: what closes the context the value is reflected in. */ close?: string };
 
 /** A short, unique, URL-safe token to tie a probe to its response. */
 export function nonce(seed = ""): string {
@@ -51,33 +51,41 @@ export const withoutShellDiagnostics = (body: string): string => body.replace(SH
 
 /* ---------------- reflected XSS ---------------- */
 /**
- * The quote that encloses position `at` when it falls inside a quoted attribute value of a tag, else null (text,
- * an unquoted attribute, a script, a comment). There, markup is a string: it runs only if the quote itself gets
- * through. One pass over the page before `at`; comments and the text of script and style elements are skipped. Pure.
+ * Where position `at` falls in a page: the quote that encloses it inside a quoted attribute value, "comment",
+ * "script" or "style" inside a comment or the text of such an element, else null (text, an unquoted attribute).
+ * In the first four, markup is a string: it runs only if what closes that context gets through. One pass over the
+ * page before `at`. Pure.
  */
-export function attributeQuote(body: string, at: number): string | null {
+export function markupContext(body: string, at: number): string | null {
   let q: string | null = null, inTag = false, name = "";
   for (let i = 0; i < at; i++) {
     const c = body[i]!;
     if (!inTag) {
       if (c !== "<") continue;
-      if (body.startsWith("<!--", i)) { const end = body.indexOf("-->", i + 4); if (end < 0 || end >= at) return null; i = end + 2; continue; }
+      if (body.startsWith("<!--", i)) { const end = body.indexOf("-->", i + 4); if (end < 0 || end >= at) return "comment"; i = end + 2; continue; }
       const m = /^<\/?([a-zA-Z][\w:-]*)/.exec(body.slice(i, i + 40));
       if (m) { inTag = true; name = body[i + 1] === "/" ? "" : m[1]!.toLowerCase(); i += m[0].length - 1; }
     } else if (q) { if (c === q) q = null; }
     else if (c === '"' || c === "'") q = c;
     else if (c === ">") {
       inTag = false;
-      if (name === "script" || name === "style") { const end = body.toLowerCase().indexOf(`</${name}`, i); if (end < 0 || end >= at) return null; i = end - 1; }
+      if (name === "script" || name === "style") { const end = body.toLowerCase().indexOf(`</${name}`, i); if (end < 0 || end >= at) return name; i = end - 1; }
     }
   }
   return inTag ? q : null;
+}
+/** The quote that encloses position `at` when it falls inside a quoted attribute value of a tag, else null. Pure. */
+export function attributeQuote(body: string, at: number): string | null {
+  const c = markupContext(body, at);
+  return c === '"' || c === "'" ? c : null;
 }
 
 /** True when a Content-Security-Policy keeps a browser from running inline script (an event handler, a script
  *  element written in the page): it restricts scripts and does not allow 'unsafe-inline'. Pure. */
 export function cspForbidsInline(csp: string | null | undefined): boolean {
   if (!csp) return false;
+  // Several policies (one header each, joined by commas when read) all apply: one that forbids is enough.
+  if (csp.includes(",")) return csp.split(",").some((p) => cspForbidsInline(p));
   const dirs = new Map(csp.split(";").map((d) => d.trim().split(/\s+/)).filter((d) => d[0]).map((d) => [d[0]!.toLowerCase(), d.slice(1).map((x) => x.toLowerCase())] as const));
   const src = dirs.get("script-src-attr") ?? dirs.get("script-src") ?? dirs.get("default-src");
   return !!src && !src.includes("'unsafe-inline'");
@@ -91,11 +99,16 @@ export function xssOracle(input: { token: string; body: string; status: number }
   // Only what the payload itself carries: a page's own inline SVG (`"><svg viewBox…`) is not our markup.
   const rawForms = [`<svg/onload=1>${token}`, `<svg/onload=1>`, `<script>${token}`];
   if (rawForms.some((f) => body.includes(f))) {
-    // Every copy of the markup sits inside a quoted attribute value: a string there, not an element.
+    // Every copy of the markup sits inside a quoted attribute value, a comment, or the text of a script or style
+    // element: a string there, not an element, unless what closes that context gets through too.
     const form = rawForms.find((f) => body.includes(f))!;
-    const quotes: Array<string | null> = [];
-    for (let i = body.indexOf(form); i >= 0; i = body.indexOf(form, i + 1)) quotes.push(attributeQuote(body, i));
-    if (quotes.every((x) => x)) return { verdict: "lead", kind: "xss-attribute", quote: quotes[0]!, reason: `the markup is reflected unescaped, but inside an attribute value in ${quotes[0] === '"' ? "double" : "single"} quotes: it is a string there unless the quote itself gets through` };
+    const ctx: Array<string | null> = [];
+    for (let i = body.indexOf(form); i >= 0; i = body.indexOf(form, i + 1)) ctx.push(markupContext(body, i));
+    if (ctx.every((x) => x)) {
+      const c = ctx.find((x) => x === '"' || x === "'") ?? ctx[0]!;
+      if (c === '"' || c === "'") return { verdict: "lead", kind: "xss-attribute", quote: c, close: `${c}>`, reason: `the markup is reflected unescaped, but inside an attribute value in ${c === '"' ? "double" : "single"} quotes: it is a string there unless the quote itself gets through` };
+      return { verdict: "lead", kind: "xss-inert", close: c === "comment" ? "-->" : `</${c}>`, reason: `the markup is reflected unescaped, but inside ${c === "comment" ? "an HTML comment" : `the text of a ${c} element`}: it is not an element there unless the value closes that ${c === "comment" ? "comment" : "element"}` };
+    }
     return { verdict: "proven", kind: "xss", reason: "the injected markup is reflected unescaped (HTML context)" };
   }
   // Reflected but the angle brackets were encoded -> not exploitable as-is.

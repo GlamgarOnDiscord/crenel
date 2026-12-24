@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, cspForbidsInline } from "./inject.js";
+import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, markupContext, cspForbidsInline } from "./inject.js";
 
 test("nonce is unique and url-safe", () => {
   const a = nonce("x"), b = nonce("x");
@@ -219,3 +219,26 @@ test("differentials: an answer from a rate limiter is never a FALSE condition", 
   }
   assert.equal(sqliOracle({ baseline: page, truthy: page, falsy: none }).verdict, "proven");
 });
+
+test("xss: markup inside a comment or the text of a script or style element is a string until that context is closed", () => {
+  const at = (b: string) => markupContext(b, b.indexOf("HERE"));
+  assert.equal(at(`<script>var q = "HERE";</script>`), "script");
+  assert.equal(at(`<style>.a::after { content: "HERE" }</style>`), "style");
+  assert.equal(at(`<!-- searched: HERE -->`), "comment");
+  assert.equal(at(`<script>var q = 1;</script><p>HERE</p>`), null);
+  const t = "tok123", m = `<svg/onload=1>${t}`;
+  const inScript = xssOracle({ token: t, status: 200, body: `<script>var q = "${m}";</script>` });
+  assert.deepEqual([inScript.verdict, inScript.kind, inScript.close], ["lead", "xss-inert", "</script>"]);
+  const inComment = xssOracle({ token: t, status: 200, body: `<p>results</p><!-- q=${m} -->` });
+  assert.deepEqual([inComment.verdict, inComment.kind, inComment.close], ["lead", "xss-inert", "-->"]);
+  // The value closed the element: what follows is markup of the page.
+  assert.equal(xssOracle({ token: t, status: 200, body: `<script>var q = "</script>${m}";</script>` }).verdict, "proven");
+  // One copy in the page's text is enough.
+  assert.equal(xssOracle({ token: t, status: 200, body: `<!-- ${m} --><p>${m}</p>` }).verdict, "proven");
+});
+
+test("csp: several policies all apply, one that forbids inline script is enough", () => {
+  assert.equal(cspForbidsInline("script-src 'self' 'unsafe-inline', default-src 'self'"), true);
+  assert.equal(cspForbidsInline("script-src 'self' 'unsafe-inline', img-src *"), false);
+});
+

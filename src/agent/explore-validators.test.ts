@@ -751,6 +751,12 @@ test("injection: markup reflected in an attribute is proven only when the quote 
     // Reflected in the page's text, under a policy that runs no inline script; and under one that does.
     if (u.pathname === "/policy") return html(`<p>${q}</p>`, { "content-security-policy": "script-src 'self'" });
     if (u.pathname === "/policy-inline") return html(`<p>${q}</p>`, { "content-security-policy": "script-src 'self' 'unsafe-inline'" });
+    // Two policies, sent as two headers: the second runs no inline script.
+    if (u.pathname === "/two-policies") { res.writeHead(200, [["content-type", "text/html"], ["content-security-policy", "script-src 'self' 'unsafe-inline'"], ["content-security-policy", "default-src 'self'"]]); res.end(`<p>${q}</p>`); return; }
+    // The value goes into a script's string as it came; the same with the slash of a closing tag escaped; and into a comment.
+    if (u.pathname === "/in-script") return html(`<script>var q = "${q}";</script><p>ok</p>`);
+    if (u.pathname === "/in-script-escaped") return html(`<script>var q = "${q.replace(/<\//g, "<\\/")}";</script><p>ok</p>`);
+    if (u.pathname === "/in-comment") return html(`<p>ok</p><!-- q: ${q} -->`);
     res.writeHead(404); res.end();
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -769,6 +775,18 @@ test("injection: markup reflected in an attribute is proven only when the quote 
     assert.equal(policy.state, "unproven", policy.reason);
     assert.match(policy.reason, /Content-Security-Policy forbids inline script/);
     assert.equal((await at("/policy-inline")).state, "proven");
+    const two = await at("/two-policies");
+    assert.equal(two.state, "unproven", two.reason);
+    assert.match(two.reason, /Content-Security-Policy forbids inline script/);
+    const script = await at("/in-script");
+    assert.equal(script.state, "proven", script.reason);
+    assert.match(script.reason, /closes the script element/);
+    const escaped = await at("/in-script-escaped");
+    assert.equal(escaped.state, "unproven", escaped.reason);
+    assert.match(escaped.reason, /inside the text of a script element/);
+    const comment = await at("/in-comment");
+    assert.equal(comment.state, "proven", comment.reason);
+    assert.match(comment.reason, /closes the HTML comment/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

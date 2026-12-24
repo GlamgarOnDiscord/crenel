@@ -189,6 +189,8 @@ test("explore: a claim replayed without a session on a route the model only reac
       turn([
         { tool: "claim.submit", args: { class: "replay", title: "Statement readable", severity: "medium", reasoning: "r", detail: { request: { url: stm }, expect: { status: 200, bodyIncludes: ["acct_a_marker"] } } } },
         { tool: "claim.submit", args: { class: "injection", title: "Plan injectable", severity: "medium", reasoning: "r", detail: { url: "/rpc/billing.getPlan?q=1", param: "q" } } },
+        // A class whose validator takes account A when none is named: its replay carried a session, no note.
+        { tool: "claim.submit", args: { class: "data-exposure", title: "Statement lists everyone", severity: "medium", reasoning: "r", detail: { url: stm } } },
       ]),
       turn([], true),
     ],
