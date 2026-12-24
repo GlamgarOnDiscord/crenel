@@ -52,6 +52,9 @@ test("traceOracle: denied when there is no trace, when the request carries it, o
   const clean = { status: 200, body: "ok" };
   assert.equal(traceOracle({ probe: { status: 500, body: `{"error":"boom"}` }, control: clean, sent: "GET /x", sameRoute: true }).verdict, "denied");
   assert.match(traceOracle({ probe: { status: 500, body: `you sent: ${NODE}` }, control: clean, sent: `GET /x?q=${encodeURIComponent(NODE)}\n${NODE}`, sameRoute: true }).reason, /echo/);
+  // The same echo, sent form-encoded ("+" for a space): still the request's own text.
+  const form = `GET /x?q=${encodeURIComponent(NODE).replace(/%20/g, "+")}`;
+  assert.match(traceOracle({ probe: { status: 500, body: `you sent: ${NODE}` }, control: clean, sent: form, sameRoute: true }).reason, /echo/);
   assert.match(traceOracle({ probe: { status: 500, body: JAVA }, control: { status: 200, body: `tutorial\n${JAVA}` }, sent: "GET /x", sameRoute: true }).reason, /whatever is asked/);
   assert.equal(traceOracle({ probe: { status: 500, body: JAVA }, control: null, sent: "GET /x", sameRoute: true }).verdict, "denied");
 });

@@ -231,7 +231,9 @@ test("login: fixed extra fields are sent with the credentials, a secret one is r
     assert.equal(s.token, "opaque-token-0123456789");
     await assert.rejects(login(ctx, spec, { T_PW: "pw-ana" }), /T_CLIENT_SECRET is not set/, "an unset secret is named, never guessed");
     assert.throws(() => extraFields({ extraEnv: { client_secret: "not a name" } }, {}), /NAME of an env var/);
-    // The credentials win over an extra field of the same name.
-    assert.deepEqual(extraFields({ extra: { grant_type: "password" } }, {}), { grant_type: "password" });
+    // The credentials win over an extra field of the same name: the server still sees the account's own.
+    const s2 = await login(ctx, { ...spec, extra: { ...spec.extra, username: "someone-else", password: "another" } }, { T_PW: "pw-ana", T_CLIENT_SECRET: "s3cr3t-value" });
+    assert.equal(s2.token, "opaque-token-0123456789");
+    assert.equal(seen?.get("username"), "ana"); assert.equal(seen?.get("password"), "pw-ana");
   } finally { await new Promise<void>((r) => server.close(() => r())); }
 });

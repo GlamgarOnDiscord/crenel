@@ -714,7 +714,8 @@ export class Explorer {
     // its own account record gives one, so an object's owner field can be tied to it.
     const noId = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k) && !tokenIdentity(actorToken(this.options, k)).length && (am.accounts?.[k] as { id?: unknown } | undefined)?.id === undefined);
     // At the start only a missing marker is worth the reads; the ids are read the first time a cross-account claim needs them.
-    if (!base || (forIds ? noId.length < 2 : !missing.length) || this.d.budget.maxRequests < 40) return;
+    const sessions = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k)).length;
+    if (!base || (forIds ? !noId.length || sessions < 2 : !missing.length) || this.d.budget.maxRequests < 40) return;
     const paths = [...new Set([...(typeof am.whoami === "string" ? [am.whoami] : []), ...WHOAMI_PATHS])].slice(0, 6);
     const withToken = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k));
     const urls = paths.map((p) => resolveExploreUrl(p, base)).filter((u): u is string => !!u && this.scope.isHostAllowed(u));

@@ -484,6 +484,9 @@ test("error-disclosure: a read that answers with its stack trace is proven; an e
     if (u.pathname.startsWith("/orders/")) return send(500, JSON.stringify({ error: "Internal Server Error" })); // a message, no trace
     if (u.pathname === "/echo") return send(500, u.searchParams.get("q") ?? "");                                 // an echo
     if (u.pathname.startsWith("/docs/")) return send(200, `how to read a trace:\n${trace}`);                    // content
+    if (u.pathname === "/kb/tracing") return send(200, `an article:\n${trace}`);                                // one page prints a trace
+    if (u.pathname === "/kb/intro") return send(200, "an article");                                              // its sibling does not
+    if (u.pathname === "/search") return u.searchParams.get("q") === "ok" ? send(200, "[]") : send(200, trace);  // the query decides
     if (u.pathname === "/crash") return send(500, trace);
     send(404, "{}");
   });
@@ -501,16 +504,21 @@ test("error-disclosure: a read that answers with its stack trace is proven; an e
     assert.match((await run({ url: "/orders/zz/", control: "/orders/1/" })).reason, /no stack trace/);
     assert.match((await run({ url: `/echo?q=${encodeURIComponent(trace)}` })).reason, /echo/);
     assert.match((await run({ url: "/docs/a/", control: "/docs/b/" })).reason, /whatever is asked/);
+    assert.match((await run({ url: "/kb/tracing", control: "/kb/intro" })).reason, /SAME route/, "two pages, one of which shows a trace: the route does not fail on an id of the validator's own");
+    const q = await run({ url: "/search?q=%27", control: "/search?q=ok" });
+    assert.equal(q.state, "proven", q.reason);
+    assert.ok(ok.evidence?.sha256 && /HTTP 200/.test(ok.evidence.response ?? ""), "the proof keeps the status, an excerpt and the hash of the answer");
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("throttle-bypass: a limiter that counts by X-Forwarded-For is proven; one that counts by the connection, or no limiter, is not", async () => {
   for (const mode of ["header", "socket", "none"] as const) {
     const hits = new Map<string, number>();
-    let forwarded = 0;
+    let forwarded = 0, claimed = 0;
     const srv = createServer((req, res) => {
       const xff = req.headers["x-forwarded-for"] as string | undefined;
       if (xff) forwarded++;
+      if (req.headers["x-real-ip"] === "198.51.100.8") claimed++;
       const key = mode === "header" ? xff ?? "socket" : "socket";
       const n = (hits.get(key) ?? 0) + 1; hits.set(key, n);
       if (mode !== "none" && n > 3) { res.writeHead(429, { "retry-after": "3600", "content-type": "application/json" }); return res.end(JSON.stringify({ detail: "throttled" })); }
@@ -522,10 +530,11 @@ test("throttle-bypass: a limiter that counts by X-Forwarded-For is proven; one t
     try {
       const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
       // The model cannot send the address header itself: the one in the claim is dropped.
-      const v = await validateClaim(claim("explore.throttle-bypass", { request: { method: "POST", url: "/lookup", headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.7" }, body: "{\"ref\":\"1\"}" } }), env);
-      if (mode === "header") { assert.equal(v.state, "proven", v.reason); assert.match(v.reason, /X-Forwarded-For/); assert.equal(v.ceiling, "medium"); assert.ok(forwarded <= 2, "only the validator's own spoofed requests carry the header"); }
+      const v = await validateClaim(claim("explore.throttle-bypass", { request: { method: "POST", url: "/lookup", headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.7", "x-real-ip": "198.51.100.8" }, body: "{\"ref\":\"1\"}" } }), env);
+      if (mode === "header") { assert.equal(v.state, "proven", v.reason); assert.match(v.reason, /X-Forwarded-For/); assert.equal(v.ceiling, "medium"); assert.ok(forwarded <= 2, "only the validator's own spoofed requests carry the header"); assert.ok(v.evidence?.sha256, "the answered request's body is kept"); }
       else if (mode === "socket") { assert.equal(v.state, "unproven"); assert.match(v.reason, /does not trust it/); }
       else { assert.equal(v.state, "unproven"); assert.match(v.reason, /no limit was reached/); }
+      assert.equal(claimed, 0, "an address header written in the claim is never sent");
       // A write is repeated only in active mode.
       const passive = await validateClaim(claim("explore.throttle-bypass", { request: { method: "POST", url: "/lookup" } }), { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }) });
       assert.match(passive.reason, /allowActiveTesting/);
@@ -858,6 +867,8 @@ test("cross-actor: with opaque tokens, an object is tied to an account by the id
     // The attacker's own object, and an object owned by neither, prove nothing.
     assert.equal((await read("/api/results/57", mk({ id: 1 }, { id: 2 }))).state, "unproven");
     assert.equal((await read("/api/lessons/3", mk({ id: 1 }, { id: 2 }))).state, "unproven");
+    // Two slots that share an id are not shown to be two tenants.
+    assert.match((await read("/api/results/56", mk({ ids: ["1", "2"] }, { id: 2 }))).reason, /share the id 2/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

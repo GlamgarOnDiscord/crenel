@@ -60,7 +60,7 @@ export function deriveMarkers(reads: Partial<Record<"a" | "b" | "c", Read>>, ano
 
 // The keys that name an account in its own record, and the keys that hold that record's id.
 const RECORD_KEYS = ["email", "username", "login", "handle"];
-const RECORD_ID_KEYS = ["id", "_id", "uid", "pk", "user_id", "userId", "sub"];
+const RECORD_ID_KEYS = ["id", "_id", "uid", "pk", "uuid", "user_id", "userId", "account_id", "accountId", "sub"];
 
 /** The ids of the account record a body holds: the object (the root, or nested up to 3 deep) that names an account
  *  by email, username, login or handle. Only that object's own id fields, so the id of a plan or a team is not taken. */

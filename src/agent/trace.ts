@@ -44,11 +44,16 @@ export function stackTrace(body: string): TraceHit | null {
 export interface TraceInput { probe: { status: number; body: string }; control: { status: number; body: string } | null; sent: string; sameRoute: boolean }
 
 /** Proven when the probe carries a trace that the request did not put there, and a request that does not fail on the
- *  same site (same route when the probe is not an error status) carries none. */
+ *  same site carries none. A trace served with a success status must be shown to come from the input (sameRoute):
+ *  a page that prints a trace as its content, next to a sibling page that does not, is not a failure. */
 export function traceOracle(i: TraceInput): { verdict: "proven" | "denied"; reason: string; hit?: TraceHit } {
   const hit = stackTrace(i.probe.body);
   if (!hit) return { verdict: "denied", reason: "no stack trace in the response (an error message alone is not a trace)" };
-  if (stackTrace(i.sent) || plain(i.sent).includes(hit.sample)) return { verdict: "denied", reason: "the trace is in the request itself: an echo is not a disclosure" };
+  // The request as sent, percent-decoded, and with "+" read as a space (a form-encoded query).
+  let sent = i.sent;
+  try { sent += "\n" + decodeURIComponent(i.sent); } catch { /* keep the raw text */ }
+  try { sent += "\n" + decodeURIComponent(i.sent.replace(/\+/g, " ")); } catch { sent += "\n" + i.sent.replace(/\+/g, " "); }
+  if (stackTrace(sent) || plain(sent).includes(hit.sample)) return { verdict: "denied", reason: "the trace is in the request itself: an echo is not a disclosure" };
   if (!i.control) return { verdict: "denied", reason: "the control request could not be read" };
   if (stackTrace(i.control.body)) return { verdict: "denied", reason: "the control request carries a trace too: the page prints one whatever is asked, which is content, not a failure" };
   if (i.probe.status < 400 && !i.sameRoute) return { verdict: "denied", reason: `the response is HTTP ${i.probe.status}, not an error: give detail.control, a well-formed request on the SAME route that answers without a trace` };

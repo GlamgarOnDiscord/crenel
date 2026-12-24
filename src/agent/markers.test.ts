@@ -41,6 +41,7 @@ test("recordIds and deriveIds: the id of the account record, kept only when it d
   assert.deepEqual(recordIds(JSON.stringify({ id: 9, name: "pro" })), [], "no object names an account");
   assert.deepEqual(recordIds(JSON.stringify([{ id: 1, username: "ana" }])), [], "a list is not the account itself");
   assert.deepEqual(recordIds("<html>"), []);
+  assert.deepEqual(recordIds(JSON.stringify({ uuid: "5b0c", accountId: 31, email: "ana@example.test" })), ["5b0c", "31"]);
   const a = { status: 200, body: JSON.stringify({ id: 1, username: "ana", tenant_id: 7 }) }, b = { status: 200, body: JSON.stringify({ id: 2, username: "bob", tenant_id: 7 }) };
   assert.deepEqual(deriveIds({ a, b }, { status: 401, body: "" }), { a: ["1"], b: ["2"] });
   assert.deepEqual(deriveIds({ a, b: a }), {}, "the same record for both accounts identifies neither");

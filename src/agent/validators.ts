@@ -37,7 +37,7 @@ import { privEscOracle } from "./privesc.js";
 import { bflaOracle } from "./bfla.js";
 import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
-import { traceOracle } from "./trace.js";
+import { stackTrace, traceOracle } from "./trace.js";
 import { ADDRESS_HEADERS, bypassOracle, throttled, type ThrottleResp } from "./throttle.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
@@ -708,6 +708,9 @@ const exploreCrossActorValidator: Validator = {
       // owner field (UserId, owner_id, …) must hold the owner's identity from its token, and not the attacker's.
       const owners = ownerFieldValues(ownerRes.body);
       const ownerIds = actorIds(env.options, owner), attackerIds = actorIds(env.options, attacker);
+      // Two slots that share an id may be one account: an object of "the owner" would then be the attacker's own.
+      const shared = ownerIds.find((v) => attackerIds.includes(v));
+      if (shared !== undefined) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} share the id ${shared}: not shown to be two tenants`, evidence);
       // The owner's own account record also counts: the URL names an id that is the owner's id in its token.
       const selfRecord = ownerIds.some((v) => namesObject(url, v) && new URL(url).pathname.split("/").includes(v)) && createdId(ownerRes.body) !== undefined && ownerIds.includes(createdId(ownerRes.body)!);
       if (!selfRecord && (!owners.some((v) => ownerIds.includes(v)) || owners.some((v) => attackerIds.includes(v)))) {
@@ -1960,12 +1963,19 @@ const exploreErrorDisclosureValidator: Validator = {
     let probe, ctl = null;
     try { probe = await read(url); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     try { ctl = await read(control); } catch { /* the oracle refuses without a control */ }
-    // Same route: same path with another query, or a sibling under the same parent (/items/1 and /items/zz).
-    const parent = (u: string) => { const x = new URL(u); return x.origin + x.pathname.replace(/\/+$/, "").replace(/\/[^/]*$/, "/"); };
-    const sameRoute = typeof d.control === "string" && parent(url) === parent(control) && parent(url) !== new URL(url).origin + "/";
+    // A trace served with a success status must come from the input. Same path and another query: it does. A sibling
+    // path (/items/A1 and /items/zz) could be two pages, one of which prints a trace as its content: there the route
+    // must also fail on an identifier of the validator's own choosing, which no page written in advance answers.
+    const U = new URL(url), Cn = new URL(control);
+    const parent = (x: URL) => x.origin + x.pathname.replace(/\/+$/, "").replace(/\/[^/]*$/, "/");
+    let sameRoute = typeof d.control === "string" && U.origin === Cn.origin && U.pathname === Cn.pathname && U.search !== Cn.search;
+    if (!sameRoute && probe.status < 400 && typeof d.control === "string" && parent(U) === parent(Cn) && parent(U) !== U.origin + "/") {
+      const own = parent(U) + `crenel-${nonce("t")}` + (U.pathname.endsWith("/") ? "/" : "") + U.search;
+      try { sameRoute = !!stackTrace((await read(own)).body); } catch { /* stays unproven */ }
+    }
     const v = traceOracle({ probe, control: ctl, sent: `GET ${url}\n${(() => { try { return decodeURIComponent(url); } catch { return ""; } })()}`, sameRoute });
     if (v.verdict !== "proven") return no(v.reason);
-    return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stack trace disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(url)} (control: GET ${pathOnly(control)})`, response: v.hit!.sample }, ceiling: "low" };
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stack trace disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(url)}`, response: `HTTP ${probe.status}\n${excerpt(probe.body)}`, sha256: sha(probe.body), control: `GET ${pathOnly(control)} -> HTTP ${ctl!.status}, no trace; frame: ${v.hit!.sample}` }, ceiling: "low" };
   },
 };
 
@@ -1990,7 +2000,11 @@ const exploreThrottleBypassValidator: Validator = {
     const method = (req.method ?? "GET").toUpperCase();
     if (method !== "GET" && method !== "HEAD" && !env.scope.allowActiveTesting) return no(`repeating a ${method} needs allowActiveTesting`);
     const actor = parseActor(req.as) ?? "anon";
-    const send = async (own?: Record<string, string>): Promise<ThrottleResp> => { const r = await sendAs(req, actor, env, url, own); return { status: r.status, retryAfter: r.headers.has("retry-after") }; };
+    // No address header of the claim's own is sent: the sandwich must be the only thing that sets one.
+    const address = new Set(ADDRESS_HEADERS.map((h) => h.name.toLowerCase()));
+    const bare: ExploreRequest = { ...req, headers: Object.fromEntries(Object.entries(req.headers ?? {}).filter(([k]) => !address.has(k.toLowerCase()))) };
+    let lastBody = "";
+    const send = async (own?: Record<string, string>): Promise<ThrottleResp> => { const r = await sendAs(bare, actor, env, url, own); lastBody = r.body; return { status: r.status, retryAfter: r.headers.has("retry-after") }; };
     try {
       let sent = 0, hit = false;
       while (sent < THROTTLE_TRIES && !hit) { hit = throttled(await send()); sent++; }
@@ -1998,9 +2012,9 @@ const exploreThrottleBypassValidator: Validator = {
       let last = "";
       for (const h of ADDRESS_HEADERS) {
         const ip = `203.0.113.${1 + randomBytes(1)[0]! % 254}`;
-        const before = await send(), inert = await send({ [`x-crenel-${nonce("h")}`]: ip }), spoofed = await send({ [h.name.toLowerCase()]: h.value(ip) }), after = await send();
+        const before = await send(), inert = await send({ [`x-crenel-${nonce("h")}`]: ip }), spoofed = await send({ [h.name.toLowerCase()]: h.value(ip) }), answered = lastBody, after = await send();
         const v = bypassOracle({ before, inert, spoofed, after, header: h.name });
-        if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Rate limit bypass at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)} with ${h.name}: ${h.value(ip)}`, response: `HTTP ${spoofed.status} (HTTP ${before.status} without the header, before and after)` }, ceiling: "medium" };
+        if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Rate limit bypass at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)} with ${h.name}: ${h.value(ip)}`, response: `HTTP ${spoofed.status}\n${excerpt(answered)}`, sha256: sha(answered), control: `without the header -> HTTP ${before.status} before and HTTP ${after.status} after; with an unrelated header -> HTTP ${inert.status}` }, ceiling: "medium" };
         last = v.reason;
         if (!throttled(before)) break;
       }

@@ -91,7 +91,9 @@ export async function ensureSessions(accounts: Record<string, SessionAccount | u
   for (const [k, acc] of Object.entries(accounts)) {
     const spec = acc?.login;
     if (!spec || acc.token) continue;
-    const cred = createHash("sha256").update(`${spec.usernameEnv ? env[spec.usernameEnv] ?? "" : spec.username ?? ""}\n${env[spec.passwordEnv] ?? ""}`).digest("hex");
+    // Everything the login sends: a changed client secret or grant field is another session, like a changed password.
+    const extra = JSON.stringify([Object.entries(spec.extra ?? {}).sort(), Object.entries(spec.extraEnv ?? {}).sort().map(([f, name]) => [f, env[name] ?? ""])]);
+    const cred = createHash("sha256").update(`${spec.usernameEnv ? env[spec.usernameEnv] ?? "" : spec.username ?? ""}\n${env[spec.passwordEnv] ?? ""}\n${extra}`).digest("hex");
     const h = held.get(spec);
     const stale = !!h && (h.cred !== cred || h.origin !== origin);
     if (stale) held.delete(spec);

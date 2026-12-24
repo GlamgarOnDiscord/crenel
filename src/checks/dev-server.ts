@@ -65,8 +65,11 @@ export const devServer: Check = {
     }
     const missing = `/crenel-${randomBytes(5).toString("hex")}`;
     try {
-      const res = await safeFetch(base + missing, ctx.scope, { maxBytes: 256 * 1024 });
-      const page = res.status >= 400 ? debugPage(res.body) : null;
+      // Read without following: the page judged is the direct answer to the missing path, the one the replay shows.
+      const res = await safeFetch(base + missing, ctx.scope, { maxBytes: 256 * 1024, followRedirects: false });
+      let page = res.status >= 400 ? debugPage(res.body) : null;
+      // A site whose home page carries the same marks prints them as content: not the failure of a missing path.
+      if (page) { const home = await safeFetch(base + "/", ctx.scope, { maxBytes: 256 * 1024, followRedirects: false }); if (debugPage(home.body)) page = null; }
       if (page) out.push({
         id: "dev-server:debug-error-page", check: "dev-server", title: `${page.what} on ${new URL(base).host}: error pages show the application's internals`, severity: "medium", state: "proven",
         location: base + missing,
