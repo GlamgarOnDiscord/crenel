@@ -133,9 +133,11 @@ declared marker always wins. Without either, those claims stay leads.
 
 **A marker every account sees.** A page may print the owner's marker whoever
 it belongs to (a recipient list, a directory in the layout). `explore.cross-actor`
-therefore reads the same route twice more as the attacker: with an id that cannot
-exist, in the place of the claim's id, and, when both accounts have an id and the
-URL names the owner's, with the attacker's own. A marker found in either answer
+therefore looks for the marker in the attacker's read of an id that cannot exist,
+put in the place of the claim's id, whatever the status of that answer. If it is
+not there, the attacker is not anonymous, both accounts have an id and the URL
+names the owner's, it reads the route once more per id of the attacker (four at
+most): its own object. A marker found in any of these answers
 is dropped, and the claim is judged as if the owner had none.
 
 **Ownership without a marker.** `explore.cross-actor` with no marker rests on "the

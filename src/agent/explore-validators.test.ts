@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { controlUrl, ownObjectUrl, isTimeout, probeBreaker, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
+import { controlUrl, ownObjectUrls, isTimeout, probeBreaker, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -146,14 +146,18 @@ test("controlUrl replaces the id in the path or the query, else the last segment
   // A short id that is a whole path segment is the object's place, not the segment after it.
   assert.match(controlUrl("http://h/users/9/messages", "9"), /\/users\/crenel-nonexistent-[0-9a-f]+\/messages$/);
   assert.match(controlUrl("http://h/v9/items/9", "9"), /\/v9\/items\/crenel-nonexistent-[0-9a-f]+$/);
+  assert.match(controlUrl("http://h/users/%C3%A9/messages", "é"), /\/users\/crenel-nonexistent-[0-9a-f]+\/messages$/);
 });
 
-test("ownObjectUrl swaps the owner's id for the attacker's, as a whole segment or query value only", () => {
-  assert.equal(ownObjectUrl("http://h/users/9/messages", ["9"], ["8"]), "http://h/users/8/messages");
-  assert.equal(ownObjectUrl("http://h/inbox?user=9&page=19", ["9"], ["8"]), "http://h/inbox?user=8&page=19");
-  assert.equal(ownObjectUrl("http://h/users/19/messages", ["9"], ["8"]), undefined);
-  assert.equal(ownObjectUrl("http://h/users/9/messages", ["9"], []), undefined);
-  assert.equal(ownObjectUrl("http://h/users/9/messages", ["9"], ["9"]), undefined);
+test("ownObjectUrls swaps the owner's id for each id of the attacker, as a whole segment or query value only", () => {
+  assert.deepEqual(ownObjectUrls("http://h/users/9/messages", ["9"], ["8"]), ["http://h/users/8/messages"]);
+  assert.deepEqual(ownObjectUrls("http://h/inbox?user=9&page=19", ["9"], ["8"]), ["http://h/inbox?user=8&page=19"]);
+  assert.deepEqual(ownObjectUrls("http://h/users/19/messages", ["9"], ["8"]), []);
+  assert.deepEqual(ownObjectUrls("http://h/users/9/messages", ["9"], []), []);
+  assert.deepEqual(ownObjectUrls("http://h/users/9/messages", ["9"], ["9"]), []);
+  // An account is known by several identities (a token subject, a declared id): the route may use any of them.
+  assert.deepEqual(ownObjectUrls("http://h/users/9/messages", ["9", "b@x.io"], ["a@x.io", "8"]), ["http://h/users/a%40x.io/messages", "http://h/users/8/messages"]);
+  assert.deepEqual(ownObjectUrls("http://h/users/b%40x.io/messages", ["b@x.io"], ["a@x.io"]), ["http://h/users/a%40x.io/messages"]);
 });
 
 test("cross-actor: a marker the page shows to every account is not a read of the owner's object", async () => {
@@ -172,6 +176,8 @@ test("cross-actor: a marker the page shows to every account is not a read of the
     if (m) return html(200, mine + directory);
     m = u.pathname.match(/^\/inbox\/([^/]+)$/);
     if (m) return names[m[1]!] ? html(200, mine + directory) : html(404, "no such inbox");
+    m = u.pathname.match(/^\/board\/([^/]+)$/);
+    if (m) return names[m[1]!] ? html(200, mine + directory) : html(404, "no such board" + directory);
     m = u.pathname.match(/^\/users\/([^/]+)\/card$/);
     if (m) return names[m[1]!] ? html(200, `<p>card of ${names[m[1]!]}, salary ${m[1]}0000</p>`) : html(404, "no such user");
     return html(404, "nope");
@@ -191,6 +197,15 @@ test("cross-actor: a marker the page shows to every account is not a read of the
     const ownToo = await validateClaim(claim("explore.cross-actor", { url: "/inbox/9", attacker: "a", owner: "b", id: "9" }), env(true));
     assert.equal(ownToo.state, "unproven", ownToo.reason);
     assert.match(ownToo.reason, /A's own object \(\/inbox\/8\).*shows it to every account/);
+    // The attacker is known by a token subject the route does not use and by the id it does: both are tried.
+    const two = env(true); (two.options["authz-matrix"] as { accounts: { a: { ids?: string[] } } }).accounts.a.ids = ["sub-of-a"];
+    const alias = await validateClaim(claim("explore.cross-actor", { url: "/inbox/9", attacker: "a", owner: "b", id: "9" }), two);
+    assert.equal(alias.state, "unproven", alias.reason);
+    assert.match(alias.reason, /A's own object \(\/inbox\/8\)/);
+    // An error page drawn in the layout carries the directory too: its status does not make the marker B's own.
+    const errPage = await validateClaim(claim("explore.cross-actor", { url: "/board/9", attacker: "a", owner: "b", id: "9" }), env(false));
+    assert.equal(errPage.state, "unproven", errPage.reason);
+    assert.match(errPage.reason, /an id that cannot exist .*HTTP 404.*shows it to every account/);
     // The real flaw on the same server stays proven, ids declared or not: the marker is on B's card alone.
     for (const ids of [false, true]) {
       const card = await validateClaim(claim("explore.cross-actor", { url: "/users/9/card", attacker: "a", owner: "b", id: "9" }), env(ids));

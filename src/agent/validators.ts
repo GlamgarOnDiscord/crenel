@@ -542,7 +542,8 @@ export function controlUrl(url: string, id?: string): string {
   const fake = `crenel-nonexistent-${randomBytes(6).toString("hex")}`;
   const u = new URL(url);
   // A path segment that is the id is the object's place in the route, however short the id ("/users/9/messages").
-  if (id && u.pathname.split("/").includes(id)) { u.pathname = u.pathname.split("/").map((s) => (s === id ? fake : s)).join("/"); return u.toString(); }
+  const seg = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
+  if (id && u.pathname.split("/").some((s) => seg(s) === id)) { u.pathname = u.pathname.split("/").map((s) => (seg(s) === id ? fake : s)).join("/"); return u.toString(); }
   if (id && id.length >= 3) {
     const enc = encodeURIComponent(id);
     if (u.pathname.includes(enc) || u.pathname.includes(id)) { u.pathname = u.pathname.split(enc).join(fake).split(id).join(fake); return u.toString(); }
@@ -557,16 +558,20 @@ export function controlUrl(url: string, id?: string): string {
   return u.toString();
 }
 
-/** The same URL with the owner's id (a whole path segment or query value) replaced by the attacker's: the
- * attacker's own object on that route. Undefined when the URL names no id of the owner or the attacker has none. */
-export function ownObjectUrl(url: string, ownerIds: string[], attackerIds: string[]): string | undefined {
-  const mine = attackerIds.find((v) => !ownerIds.includes(v));
-  if (mine === undefined) return undefined;
-  const u = new URL(url);
-  let hit = false;
-  u.pathname = u.pathname.split("/").map((s) => (s && ownerIds.includes(s) ? ((hit = true), encodeURIComponent(mine)) : s)).join("/");
-  for (const [k, v] of [...u.searchParams]) if (ownerIds.includes(v)) { u.searchParams.set(k, mine); hit = true; }
-  return hit ? u.toString() : undefined;
+/** The same URL with the owner's id (a whole path segment or query value) replaced by each id of the attacker:
+ * the attacker's own object on that route, once per identity it is known by (the route may use any of them).
+ * Empty when the URL names no id of the owner or the attacker has none of its own. */
+export function ownObjectUrls(url: string, ownerIds: string[], attackerIds: string[]): string[] {
+  const seg = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
+  const out: string[] = [];
+  for (const mine of attackerIds.filter((v) => !ownerIds.includes(v)).slice(0, 4)) {
+    const u = new URL(url);
+    let hit = false;
+    u.pathname = u.pathname.split("/").map((s) => (s && ownerIds.includes(seg(s)) ? ((hit = true), encodeURIComponent(mine)) : s)).join("/");
+    for (const [k, v] of [...u.searchParams]) if (ownerIds.includes(v)) { u.searchParams.set(k, mine); hit = true; }
+    if (hit) out.push(u.toString());
+  }
+  return [...new Set(out)];
 }
 
 /** True when the URL carries an object identifier: the claim's id, or a path segment or query value shaped like
@@ -719,11 +724,13 @@ const exploreCrossActorValidator: Validator = {
     // object this is: the attacker's read of an id that cannot exist, or of its own object on the same route,
     // carries it too. Such a marker is dropped, and the claim is judged as if the owner had none.
     let shared = "";
-    if (marker && ok2xx(controlRes.status) && controlRes.body.includes(marker)) shared = `an id that cannot exist (${pathOnly(ctl)})`;
-    const own = marker && !shared && attacker !== "anon" ? ownObjectUrl(url, [...new Set([...(id ? [id] : []), ...actorIds(env.options, owner)])], actorIds(env.options, attacker)) : undefined;
-    if (marker && own) {
+    // Whatever its status: an error page drawn in the application's layout shows the same directory.
+    if (marker && controlRes.body.includes(marker)) shared = `an id that cannot exist (${pathOnly(ctl)}, HTTP ${controlRes.status})`;
+    const owns = marker && !shared && attacker !== "anon" ? ownObjectUrls(url, [...new Set([...(id ? [id] : []), ...actorIds(env.options, owner)])], actorIds(env.options, attacker)) : [];
+    for (const own of owns) {
+      if (shared || !marker) break;
       const ownRes = await sendAs(req, attacker, env, own);
-      if (ok2xx(ownRes.status) && ownRes.body.includes(marker)) shared = `${attacker.toUpperCase()}'s own object (${pathOnly(own)})`;
+      if (ownRes.body.includes(marker)) shared = `${attacker.toUpperCase()}'s own object (${pathOnly(own)})`;
     }
     if (shared) marker = undefined;
     const sharedNote = shared ? ` ${owner.toUpperCase()}'s marker is also in the answer to ${shared}: the page shows it to every account, so it does not tell whose object this is.` : "";
