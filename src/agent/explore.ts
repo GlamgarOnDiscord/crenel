@@ -727,7 +727,8 @@ export class Explorer {
         remediation: "Vérifier à la main, ou la reformuler en affirmation qu'un validateur peut rejouer (claim.submit).",
       },
     });
-    return { text: "piste notée (non prouvée)", summary: "lead noted" };
+    // The journal names the lead: a run that is cut before its findings are stored still says what it suspected.
+    return { text: "piste notée (non prouvée)", summary: `lead noted: ${one(a.title, 160)}${a.location ? ` (${one(a.location, 100)})` : ""}` };
   }
 
   /**

@@ -542,7 +542,8 @@ test("explore: the model is shown every claim it already submitted, and a noted 
   try {
     await t.run.start();
     const results = events(t.run, "explore.tool").map((e) => e.result);
-    assert.equal(results.filter((r) => r === "lead noted").length, 30);
+    assert.equal(results.filter((r) => typeof r === "string" && r.startsWith("lead noted: ")).length, 30);
+    assert.equal(results[0], "lead noted: lead 0", "the journal names the lead, so a run cut short still says what it suspected");
     assert.equal(results.filter((r) => r === "lead limit").length, 2);
     assert.equal(results.at(-1), "replay -> proven", "thirty leads noted, the claim is still replayed");
     const last = t.llm.prompts.at(-1)!;
