@@ -12,7 +12,8 @@ export function traversalPayloads(): { payload: string; marker: RegExp; what: st
   // entry of the same shape on the next line, which no prose that mentions "root:x:0:0" carries.
   const unix = /(?:(^|\n)root:[^:\n]*:0:0:[^:\n]*:[^:\n]*:\/[^\n]*|(?<![\w.-])root:[^:\n<]*:0:0:[^:\n<]*:\/[^:\n<]*:\/[^\n<]*\r?\n[a-z_][\w.-]*:[^:\n<]*:\d+:\d+:[^:\n<]*:\/)/;
   // win.ini: the 16-bit comment, or two distinct sections together (one marker alone is too generic).
-  const win = /(; for 16-bit app support|\[fonts\][\s\S]{0,600}\[extensions\]|\[extensions\][\s\S]{0,600}\[fonts\])/i;
+  // The span is lazy: two copies in one body are two matches, not one that runs from the first to the last section.
+  const win = /(; for 16-bit app support|\[fonts\][\s\S]{0,600}?\[extensions\]|\[extensions\][\s\S]{0,600}?\[fonts\])/i;
   const depths = ["../".repeat(8), "..%2f".repeat(8), "....//".repeat(8), "..%252f".repeat(8)];
   const out: { payload: string; marker: RegExp; what: string }[] = [];
   for (const d of depths) {
@@ -24,9 +25,10 @@ export function traversalPayloads(): { payload: string; marker: RegExp; what: st
   return out;
 }
 
-/** A body as a file reads in it: served inside a JSON string, a file has its line ends and its slashes escaped. Pure. */
+/** A body as a file reads in it: served inside a JSON string, a file has its line ends and its slashes escaped. Read
+ *  one escape at a time, so an escaped backslash stays one: the text `\\n` is a backslash and an n, not a line end. Pure. */
 export function fileText(body: string): string {
-  return body.replace(/\\r\\n|\\n/g, "\n").replace(/\\\//g, "/");
+  return body.replace(/\\(\\|r\\n|n|\/)/g, (m, c: string) => (c === "\\" ? m : c === "/" ? "/" : "\n"));
 }
 /** How many times a file's own content stands in a body. Pure. */
 export function fileCopies(body: string, marker: RegExp): number {

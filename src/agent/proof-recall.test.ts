@@ -100,6 +100,8 @@ function fixture() {
       if (u.pathname === "/diag/digests") return who ? json(200, { accounts: [{ name: "ben", pw: createHash("md5").update(PW_B).digest("hex") }] }) : json(401, {});
       if (u.pathname === "/diag/clean") return json(200, { accounts: [{ name: "ben", password: "(hidden)" }] });
       if (u.pathname === "/diag/mine") return who === 11 ? json(200, { name: "ana", password: PW_A }) : json(401, {});
+      // The same create, with the flag read from a nested object of the body.
+      if (u.pathname === "/signup-nested" && req.method === "POST") { roster.push({ handle: String(body.handle ?? ""), staff: (body.profile as { staff?: unknown } | undefined)?.staff === true }); return json(201, { ok: true }); }
       if ((u.pathname === "/signup" || u.pathname === "/signup-safe") && req.method === "POST") {
         roster.push({ handle: String(body.handle ?? ""), staff: u.pathname === "/signup" && body.staff === true });
         return json(200, { message: "created" });
@@ -196,6 +198,9 @@ test("mass-assignment on create: a create that returns no id is read back from a
     // The body the model wrote already sets the field: the control is sent without it all the same.
     const preset = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup", update: { handle: "__UNIQUE__", staff: true } }), env);
     assert.equal(preset.state, "proven", preset.reason);
+    // A field the body had inside an object goes back inside it, not next to it.
+    const nested = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup-nested", update: { handle: "__UNIQUE__", profile: { city: "x", staff: true } } }), env);
+    assert.equal(nested.state, "proven", nested.reason);
     const noUnique = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup", update: { handle: "fixed" } }), env);
     assert.equal(noUnique.state, "unproven");
     assert.match(noUnique.reason, /__UNIQUE__/);

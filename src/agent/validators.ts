@@ -522,8 +522,8 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
   const res = await safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) });
-  // Told once the request was answered: a replay that was refused or failed went out as nobody.
-  env.onActor?.(actor ?? "anon");
+  // Told once the request was answered, and as an account only if its bearer or a cookie valid for this origin went with it.
+  env.onActor?.(actor && actor !== "anon" && (token || cookie) ? actor : "anon");
   return res;
 }
 
@@ -1615,11 +1615,14 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   const actor = parseActor(d.as);
   if (actor && actor !== "anon" && !actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
   // A body that already sets the field would write it in the control too: it is taken out, the probe puts it back.
-  const base = withoutField(d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {}, d.field).base;
+  const stripped = withoutField(d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {}, d.field);
+  const base = stripped.base;
+  // The field goes back where the body had it (a nested object), or where its dotted name says.
+  const setAs = !d.field.includes(".") && stripped.path ? stripped.path : d.field;
   const fresh = (u: string) => JSON.parse(JSON.stringify(base).replace(/__UNIQUE__/g, listing ? () => u : () => nonce("u"))) as Record<string, unknown>;
-  const create = async (extra: Record<string, unknown> | null) => {
+  const create = async (extra: { value: unknown } | null) => {
     const u = nonce("u");
-    const r = await sendAs({ url, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...fresh(u), ...(extra ?? {}) }), as: actor }, actor, env, url);
+    const r = await sendAs({ url, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(extra ? setPath(fresh(u), setAs, extra.value) : fresh(u)), as: actor }, actor, env, url);
     if (listing) {
       if (!ok2xx(r.status)) return { status: r.status, body: r.body, id: undefined };
       const listUrl = resolveExploreUrl(d.readUrl as string, env.stagingUrl);
@@ -1636,7 +1639,7 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
     return { status: rr.status, body: rr.body, id };
   };
   let control, injected;
-  try { control = await create(null); injected = await create({ [d.field]: d.value }); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+  try { control = await create(null); injected = await create({ value: d.value }); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
   if (!control.id || !injected.id) return no(listing ? `a created record was not found in the listing at ${String(d.readUrl)} by its unique value (HTTP ${control.status} / ${injected.status}): nothing to read back` : `the create endpoint did not return a new object's id (HTTP ${control.status}): nothing to read back. If a listing returns the created records, give it as readUrl (without ":id")`);
   const r = createAssignOracle({ field: d.field, injected: d.value, controlRead: control, injectedRead: injected });
   const left = `; two objects were created (ids ${control.id} and ${injected.id}) and left in place: delete them`;
@@ -2160,7 +2163,7 @@ const exploreErrorDisclosureValidator: Validator = {
     }
     const v = traceOracle({ probe, control: ctl, sent: `${method} ${url}\n${(() => { try { return decodeURIComponent(url); } catch { return ""; } })()}${withBody ? `\n${d.body as string}` : ""}`, sameRoute });
     if (v.verdict !== "proven") return no(v.reason);
-    return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stack trace disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)}${withBody ? ` (${excerpt(d.body as string, 120)})` : ""}`, response: `HTTP ${probe.status}\n${excerpt(probe.body)}`, sha256: sha(probe.body), control: `${sameBodyRoute ? `${method} ${pathOnly(url)} with a well-formed body` : `GET ${pathOnly(control)}`} -> HTTP ${ctl!.status}, no trace; frame: ${v.hit!.sample}` }, ceiling: "low" };
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${v.hit?.diagnostic ? "Error detail" : "Stack trace"} disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)}${withBody ? ` (${excerpt(d.body as string, 120)})` : ""}`, response: `HTTP ${probe.status}\n${excerpt(probe.body)}`, sha256: sha(probe.body), control: `${sameBodyRoute ? `${method} ${pathOnly(url)} with a well-formed body` : `GET ${pathOnly(control)}`} -> HTTP ${ctl!.status}, no trace; frame: ${v.hit!.sample}` }, ceiling: "low" };
   },
 };
 
