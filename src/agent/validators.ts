@@ -2050,7 +2050,7 @@ const exploreePrivEscValidator: Validator = {
       before2 = await gateAs(actor);
       gateAnon = await gateAs("anon");
       // Only write once the gate is shown to be a boundary this account is behind: avoids a needless mutation.
-      if (!(before1.status === before2.status && gateDenied(before1, gate) && gateDenied(before2, gate)) || ok2xx(gateAnon.status)) {
+      if (!(before1.status === before2.status && gateDenied(before1, gate) && gateDenied(before2, gate)) || !gateDenied(gateAnon, gate)) {
         after = before1;
       } else {
         wrote = await writeField(d.value);
@@ -2062,7 +2062,8 @@ const exploreePrivEscValidator: Validator = {
         if (back !== undefined) {
           try {
             await writeField(back);
-            const closed = v0 !== undefined || !ok2xx(after.status) || gateDenied(await gateAs(actor), gate);
+            // Read again whatever was written back: a restore the server did not store must not be called one.
+            const closed = gateDenied(await gateAs(actor), gate);
             restore = closed ? `; "${d.field}" restored to ${String(back)}` : `; WARNING: "${d.field}" was written back to ${String(back)} but the gate still answers the account: it keeps the access`;
           } catch { restore = `; WARNING: could not restore "${d.field}" to ${String(back)}`; }
         } else restore = `; WARNING: "${d.field}" was not in the account's read, left as written (${JSON.stringify(d.value)})`;
@@ -2070,6 +2071,8 @@ const exploreePrivEscValidator: Validator = {
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     const r = privEscOracle({ gateBefore1: before1, gateBefore2: before2, gateAfter: after, gateAnon, gateUrl: gate });
     const evidence: Evidence = { request: `${method} ${pathOnly(upUrl)} as ${actor.toUpperCase()} with {"${d.field}": ${JSON.stringify(d.value)}}, gate GET ${pathOnly(gate)}`, response: r.reason, control: `${actor.toUpperCase()} gate before: HTTP ${before1.status}, ${before2.status}; anonymous gate: HTTP ${gateAnon.status}; after: HTTP ${after.status}${wrote !== undefined ? `; write: HTTP ${wrote}` : ""}` };
+    // A write the server refused changed nothing: a gate that opened then opened for another reason.
+    if (r.verdict === "escalated" && wrote !== undefined && wrote >= 400) return no(`the gate answers the account after a write the server refused (HTTP ${wrote}): the write is not what opened it${restore}`, evidence);
     if (r.verdict === "escalated") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Privilege escalation: account ${actor.toUpperCase()} at ${pathOnly(upUrl)}: ${r.reason}${restore}`, evidence, ceiling: "critical" };
     // A write the server refused tested nothing; one it redirected may have been stored (a form posts, then redirects) or not.
     const unwritten = wrote === undefined || ok2xx(wrote) ? "" : wrote >= 400 ? `; the write itself was refused (HTTP ${wrote}, sent as ${bodyType}): the boundary was not tested` : `; the write was answered HTTP ${wrote} (sent as ${bodyType}): if it was not stored, check detail.method and detail.bodyType ("form" for a page's form)`;

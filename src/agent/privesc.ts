@@ -19,7 +19,12 @@
 
 export interface Observed { status: number; body: string; /** The Location header of a redirect, when the gate was read without following it. */ location?: string }
 const ok2xx = (s: number) => s >= 200 && s < 300;
-const samePath = (a: string, b: string) => a.replace(/\/+$/, "").toLowerCase() === b.replace(/\/+$/, "").toLowerCase();
+const samePath = (a: string, b: string) => a.replace(/\/+$/, "") === b.replace(/\/+$/, "");
+/** Where a redirect leads, as a path and query on its host: "/login", "/login/" and "http://h/login" are one place. */
+const target = (o: Observed, gateUrl?: string): string => {
+  if (!o.location) return "";
+  try { const u = new URL(o.location, gateUrl ?? "http://gate.invalid"); return `${u.host}${u.pathname.replace(/\/+$/, "")}${u.search}`; } catch { return o.location; }
+};
 /** The gate refuses this caller: 401/403/404, or a redirect that leads away from the gate's own path. */
 export function gateDenied(o: Observed, gateUrl?: string): boolean {
   if (o.status === 401 || o.status === 403 || o.status === 404) return true;
@@ -37,9 +42,10 @@ export function privEscOracle(input: {
   const denied = (o: Observed) => gateDenied(o, gateUrl);
   // The gate must be a real boundary: an anonymous caller is refused.
   if (ok2xx(gateAnon.status)) return { verdict: "lead", reason: `the gate answers an anonymous caller (HTTP ${gateAnon.status}): it is not a privilege boundary` };
+  if (!denied(gateAnon)) return { verdict: "lead", reason: `the gate does not refuse an anonymous caller (${how(gateAnon)}): not shown to be a privilege boundary` };
   // The account must be refused BEFORE, twice (stable), or there is no boundary to cross.
   if (!denied(gateBefore1) || !denied(gateBefore2)) return { verdict: "denied", reason: `the account already reaches the gate before any write (HTTP ${gateBefore1.status}/${gateBefore2.status}): nothing was escalated` };
-  if (gateBefore1.status !== gateBefore2.status || (gateBefore1.location ?? "") !== (gateBefore2.location ?? "")) return { verdict: "lead", reason: `the gate's denial is unstable before the write (HTTP ${gateBefore1.status} then ${gateBefore2.status}): review by hand` };
+  if (gateBefore1.status !== gateBefore2.status || target(gateBefore1, gateUrl) !== target(gateBefore2, gateUrl)) return { verdict: "lead", reason: `the gate's denial is unstable before the write (HTTP ${gateBefore1.status} then ${gateBefore2.status}): review by hand` };
   // After the account's own write, the gate must answer it.
   if (ok2xx(gateAfter.status)) return { verdict: "escalated", reason: `the account was denied the gate (${how(gateBefore1)}, twice) and reaches it (HTTP ${gateAfter.status}) only after its own write: it gained access it did not have` };
   return { verdict: "denied", held: denied(gateAfter) || undefined, reason: `the gate still denies the account after the write (${how(gateAfter)})` };
