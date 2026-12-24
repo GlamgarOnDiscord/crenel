@@ -502,6 +502,9 @@ test("claimSubject: sample values do not make another claim; another route, para
   same("user-enum", { url: "/login", method: "POST", existing: "ann", field: "username", password: "x", where: "json" }, { url: "/login", method: "POST", existing: "bob", field: "username", password: "y", where: "json" });
   same("mass-assignment", { mode: "create", url: "/users", update: { email: "a@x.test" }, field: "role", value: "admin", as: "a" }, { mode: "create", url: "/users", update: { email: "b@x.test" }, field: "role", value: "owner", as: "a" });
   same("jwt-forge", { url: "/me" }, { url: "/me", as: "a", override: { sub: "admin" } });
+  // The other fields a form needs are sample values of the same sink, written as an object or as a string.
+  same("stored-xss", { storeUrl: "/book", storeParam: "name", storeWhere: "body", storeBody: { msg: "x", sign: "Sign" }, retrieveUrl: "/book", as: "a" }, { storeUrl: "/book", storeParam: "name", storeWhere: "body", storeBody: "msg=x&sign=Sign", retrieveUrl: "/book", as: "a" });
+  other("stored-xss", { storeUrl: "/book", storeParam: "name", retrieveUrl: "/book", as: "a" }, { storeUrl: "/book", storeParam: "msg", retrieveUrl: "/book", as: "a" });
   other("jwt-forge", { url: "/me" }, { url: "/me", as: "anon" });
   other("injection", { url: "/search", param: "q" }, { url: "/search", param: "sort" });
   other("injection", { url: "/search", param: "q" }, { url: "/find", param: "q" });

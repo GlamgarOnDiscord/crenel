@@ -1005,7 +1005,7 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
 
 /** The keys of a claim's detail that only carry sample values: the baseline a probe starts from, the known name
  * an enumeration compares with, the body a create is sent with, what the answer is expected to hold. */
-const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "override", "expect", "control", "timing"]);
+const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "override", "expect", "control", "timing", "storeBody"]);
 /** The classes whose validator acts as account A when the claim names no account; the others act without credentials. */
 const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure"]);
 
