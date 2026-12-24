@@ -734,6 +734,7 @@ test("injection: a rate limiter that sets in between two probes is not a boolean
         const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
         const v = await validateClaim(claim("explore.injection", { url: "/item", param: "q", value: "x" }), env);
         assert.equal(v.state, "unproven", `${mode} after ${after}: ${v.reason}`);
+        if (mode === "limit") { assert.match(v.reason, /rate limiter answered \(HTTP 429\)/); assert.equal(n, after + 1, "the probes stop at the limiter's first answer"); }
       } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
     }
   }

@@ -23,7 +23,7 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 // Key shapes that are routinely PUBLIC in a browser context: proven only when liveness shows them usable.
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
-import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
@@ -962,11 +962,15 @@ const exploreInjectionValidator: Validator = {
     // A template-only claim: the value goes where "__INJECT__" is in the JSON body, as a string (SQL, XSS, template
     // and command probes) or as an operator object (NoSQL, below).
     const tplOnly = !gql && !hasParam && !!template;
+    // Once a rate limiter has answered, the probes stop: more of them tell nothing and feed the limiter.
+    let limited = 0;
     const fetchWith = async (value: string) => {
+      if (limited) throw new Error("rate limited");
       const req = gql ? { ...injectGraphql(d.url as string, gql, value), as: actor }
         : tplOnly ? { url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: template!.replace('"__INJECT__"', JSON.stringify(value)), as: actor }
         : injectParam(base, inPath ? "path-segment" : d.param as string, value, where);
       const res = await send(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
+      if (rateLimited(res)) limited = res.status;
       return { status: res.status, body: res.body, contentType: res.headers.get("content-type") ?? "", csp: res.headers.get("content-security-policy") };
     };
     const ev = (what: string): Evidence => ({ request: `${tplOnly ? (typeof d.method === "string" ? d.method : "POST") : (base.method ?? "GET")} ${pathOnly(url0)} (${tplOnly ? template : `${pname}=…`})`, response: what });
@@ -1141,6 +1145,7 @@ const exploreInjectionValidator: Validator = {
       }
     }
     if (breaker.halted()) return no(`not tested to the end: ${breaker.halted()}`, ev(leads.slice(0, 2).join(" | ")));
+    if (limited) return no(`a rate limiter answered (HTTP ${limited}) while the probes were sent: nothing can be concluded from them. Replay this claim later, once the limit has passed`);
     return no(leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)", ev(leads.slice(0, 2).join(" | ")));
   },
 };
