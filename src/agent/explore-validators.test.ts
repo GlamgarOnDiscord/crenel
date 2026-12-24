@@ -479,6 +479,48 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
 });
 
 // --- explore.lfi: path traversal returns /etc/passwd content ---
+test("ssrf and lfi: a parameter in a JSON body is filled there, next to the fields the claim gives", async () => {
+  const seen: string[] = [];
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => {
+      // JSON routes only: a value in the query or in a form is ignored, and a body without its name is refused.
+      let j: Record<string, unknown> = {};
+      if (/json/.test(req.headers["content-type"] ?? "")) { try { j = JSON.parse(raw || "{}") as Record<string, unknown>; } catch { /* */ } }
+      seen.push(`${req.method} ${u.pathname}${u.search ? "?" : ""} ${Object.keys(j).sort().join(",")}`);
+      if (u.pathname === "/avatar" && req.method === "PUT") {
+        if (typeof j.name !== "string") { res.writeHead(400); return res.end("name required"); }
+        return void (typeof j.image_url === "string" ? fetch(j.image_url).catch(() => {}) : Promise.resolve()).then(() => { res.writeHead(200); res.end("saved"); });
+      }
+      if (u.pathname === "/avatar-safe" && req.method === "PUT") { res.writeHead(200); return res.end("saved"); }
+      if (u.pathname === "/export" && req.method === "POST") {
+        const f = String(j.file ?? "");
+        res.writeHead(200); return res.end(j.format === "raw" && /etc\/passwd/.test(f) ? "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n" : "not found");
+      }
+      res.writeHead(404); res.end("no");
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-wjson-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: { explore: { ssrfCallbackHost: "127.0.0.1" } } };
+    const ssrf = (detail: Record<string, unknown>): Claim => ({ id: "s", class: "explore.ssrf", source: "llm", detail });
+    const v = await validateClaim(ssrf({ url: "/avatar", param: "image_url", where: "json", method: "PUT", body: { name: "probe" } }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.ok(seen.includes("PUT /avatar image_url,name"), `the value went in the JSON body: ${seen.join(" | ")}`);
+    // The same fields as a string, and a route that stores the address without calling it.
+    assert.equal((await validateClaim(ssrf({ url: "/avatar", param: "image_url", where: "json", method: "PUT", bodyTemplate: '{"name":"probe"}' }), env)).state, "proven");
+    assert.equal((await validateClaim(ssrf({ url: "/avatar-safe", param: "image_url", where: "json", method: "PUT", body: { name: "probe" } }), env)).state, "unproven");
+    // Without `where` the value still goes in the query, as before: this route does not read it there.
+    assert.equal((await validateClaim(ssrf({ url: "/avatar", param: "image_url", method: "PUT" }), env)).state, "unproven");
+    const lfi = (detail: Record<string, unknown>): Claim => ({ id: "l", class: "explore.lfi", source: "llm", detail });
+    const f = await validateClaim(lfi({ url: "/export", param: "file", where: "json", body: { format: "raw" } }), env);
+    assert.equal(f.state, "proven", f.reason);
+    assert.equal((await validateClaim(lfi({ url: "/export", param: "file", where: "json", body: { format: "pdf" } }), env)).state, "unproven");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("explore.lfi proves path traversal and denies a param that ignores it", async () => {
   const { readFileSync } = await import("node:fs");
   const stored: string[] = [];
