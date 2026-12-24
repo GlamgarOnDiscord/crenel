@@ -31,6 +31,8 @@ function normalize(body: string, injected: string): string {
 export function userEnumOracle(input: {
   existingName: string; absentName1: string; absentName2: string;
   existing: Observed; absent1: Observed; absent2: Observed;
+  /** The probe is a plain read (GET). */
+  read?: boolean;
 }): { verdict: "enum" | "lead" | "denied"; reason: string; signal?: string } {
   const { existing, absent1, absent2 } = input;
   const nE = normalize(existing.body, input.existingName);
@@ -45,6 +47,12 @@ export function userEnumOracle(input: {
   const bodyDiff = nE !== nA1;
   if (!statusDiff && !bodyDiff) {
     return { verdict: "denied", reason: "an existing and a non-existing username get the same answer: no enumeration" };
+  }
+  // A read that answers with the account it was asked for (a search, a profile, a directory) is a lookup: its purpose
+  // is to say who exists. Whether it should be readable is a question of access, which other classes judge; it is not
+  // the side channel of a login or a reset that this class is about.
+  if (input.read && existing.body.includes(input.existingName) && !absent1.body.includes(input.absentName1) && !absent2.body.includes(input.absentName2)) {
+    return { verdict: "lead", reason: "this read returns the account it is asked for: a lookup or a search, not an enumeration side channel (whether it should be readable is a question of access)" };
   }
   const signal = statusDiff
     ? `existing -> HTTP ${existing.status}, non-existing -> HTTP ${absent1.status}`

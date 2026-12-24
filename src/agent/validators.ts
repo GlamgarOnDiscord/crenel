@@ -1857,7 +1857,7 @@ const exploreUserEnumValidator: Validator = {
       }
       rA2 = await send(a2);
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-    const r = userEnumOracle({ existingName: existing, absentName1: a1, absentName2: a2, existing: rE, absent1: rA1, absent2: rA2 });
+    const r = userEnumOracle({ existingName: existing, absentName1: a1, absentName2: a2, existing: rE, absent1: rA1, absent2: rA2, read: method === "GET" || method === "HEAD" });
     const evidence: Evidence = { request: `${method} ${pathOnly(url0)} with an existing vs two non-existing usernames`, response: r.reason, control: `existing "${existing}" -> HTTP ${rE.status}; non-existing -> HTTP ${rA1.status} and ${rA2.status} (identical)` };
     if (r.verdict === "enum") return { claimId: claim.id, state: "proven", validator: this.name, reason: `User enumeration at ${pathOnly(url0)}: ${r.reason}`, evidence, ceiling: "low" };
     return refute(no(r.reason, evidence), r.verdict === "denied" && [rE, rA1, rA2].every((x) => x.status < 500 && x.status !== 429));
