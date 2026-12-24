@@ -1,19 +1,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formTokens, withFormTokens, sendWithFormTokens } from "./formtoken.js";
+import { formTokens, withFormTokens, sendWithFormTokens, writeLikeBrowser } from "./formtoken.js";
 
 const TOK = "kJ8s2LmQ9xVbN4tR7wYz1AcE";
 const page = (tok: string) => `<form method="post"><input type="hidden" name="_tok" value="${tok}"><input type='hidden' name='blog' value='blog1.txt'><input name="q" value="abcdefghijklmnopqrstuvwx1"></form>`;
 
 test("formTokens: a hidden field holding a long opaque value, not a preset or a visible field", () => {
   assert.deepEqual(formTokens(page(TOK)), { fields: { _tok: TOK } });
-  assert.deepEqual(formTokens(`<meta name="csrf-token" content="${TOK}"><p>no form</p>`), { fields: {}, meta: TOK });
+  assert.deepEqual(formTokens(`<meta name="csrf-token" content="${TOK}"><p>no form</p>`), { fields: {}, meta: TOK, header: "x-csrf-token" });
   assert.deepEqual(formTokens('<input type="hidden" name="next" value="/accounts/profile/settings/">'), { fields: {} });
+});
+
+test("formTokens: with the URL the write goes to, the fields of the form that posts there, not another form's", () => {
+  const OTHER = "Zq7pL0mNw3XeR8tYu2IoB5vC";
+  const html = `<form method="post" action="/search"><input type="hidden" name="_flow" value="${OTHER}"></form><form method="post" action="/w"><input type="hidden" name="_tok" value="${TOK}"></form><form action="/w"><input type="hidden" name="_get" value="${OTHER}"></form>`;
+  assert.deepEqual(formTokens(html, { page: "http://x/page", to: "http://x/w?id=1" }), { fields: { _tok: TOK } });
+  assert.deepEqual(formTokens(html, { page: "http://x/page", to: "http://x/elsewhere" }).fields, { _flow: OTHER, _tok: TOK, _get: OTHER }, "no form posts there: every token of the page");
+  assert.deepEqual(formTokens(page(TOK), { page: "http://x/w", to: "http://x/w" }), { fields: { _tok: TOK } }, "a form without an action posts to its own page");
+  assert.deepEqual(formTokens(`<meta name="xsrf-token" content="${TOK}">`), { fields: {}, meta: TOK, header: "x-xsrf-token" });
 });
 
 test("withFormTokens: adds what the body lacks, to a form or a multipart body, and leaves another kind alone", () => {
   assert.equal(withFormTokens("a=1", "application/x-www-form-urlencoded", { _tok: TOK }), `a=1&_tok=${TOK}`);
   assert.equal(withFormTokens(undefined, undefined, { _tok: TOK }), `_tok=${TOK}`);
+  assert.equal(withFormTokens(undefined, undefined, { _tok: TOK }, "DELETE"), null, "a bare DELETE is not an empty form");
+  assert.equal(withFormTokens("", "application/x-www-form-urlencoded", { _tok: TOK }, "PATCH"), `_tok=${TOK}`, "a body declared as a form is one");
   assert.equal(withFormTokens(`a=1&_tok=mine`, "application/x-www-form-urlencoded", { _tok: TOK }), null, "a field the request sets is kept");
   assert.equal(withFormTokens('{"a":1}', "application/json", { _tok: TOK }), null);
   const mp = '--b1\r\nContent-Disposition: form-data; name="file"; filename="t"\r\n\r\nx\r\n--b1--\r\n';
@@ -64,4 +75,33 @@ test("a token good for one write is read before each write, once that is known",
   assert.equal((await call(s, run, "2")).body, "ok 2");
   assert.equal((await call(s, run, "3")).body, "ok 3");
   assert.deepEqual(s.counts(), { sends: 5, reads: 3 }, "refused twice while learning, then one read and one write each");
+});
+
+test("writeLikeBrowser: the page is read as the same client, its meta token goes in its header, and a cookie it sets again replaces the old one", async () => {
+  const seen: Array<{ method: string; url: string; headers: Record<string, string>; body: string | undefined }> = [];
+  const fetchIt = async (method: string, url: string, headers: Record<string, string>, body: string | undefined) => {
+    seen.push({ method, url, headers, body });
+    if (method === "GET") {
+      if (headers["x-api-key"] !== "k1") return { status: 401, body: "no key", headers: new Headers() };
+      const h = new Headers(); h.append("set-cookie", "csrf=fresh; Path=/"); h.append("set-cookie", "seen=1; Path=/");
+      return { status: 200, body: `<meta name="xsrf-token" content="${TOK}"><form method="post" action="/w"><input type="hidden" name="_tok" value="${TOK}"></form>`, headers: h };
+    }
+    const cookies = Object.fromEntries((headers.cookie ?? "").split("; ").map((c) => c.split("=") as [string, string]));
+    const ok = headers["x-xsrf-token"] === TOK && cookies.csrf === "fresh" && new URLSearchParams(body ?? "").get("_tok") === TOK;
+    return { status: ok ? 200 : 403, body: ok ? "done" : "forgery", headers: new Headers() };
+  };
+  const res = await writeLikeBrowser({ run: {}, who: "a", url: "http://x/w", method: "POST", headers: { cookie: "sid=s1; csrf=stale", "x-api-key": "k1", "content-type": "application/x-www-form-urlencoded" }, body: "a=1", fetchIt });
+  assert.equal(res.body, "done");
+  assert.deepEqual(seen.map((r) => r.method), ["POST", "GET", "POST"]);
+  assert.equal(seen[1]!.headers["x-api-key"], "k1", "the page read carries the client's own headers");
+  assert.equal(seen[1]!.headers["content-type"], undefined);
+  assert.equal(seen[2]!.headers.cookie, "sid=s1; csrf=fresh; seen=1", "one value per cookie name, the page's own last");
+  assert.equal(seen[2]!.headers["x-csrf-token"], undefined, "the header is the one the page's meta names");
+  // A read goes as it is, and a bare DELETE that is refused gets no form body.
+  seen.length = 0;
+  await writeLikeBrowser({ run: {}, who: "a", url: "http://x/w", method: "GET", headers: {}, body: undefined, fetchIt });
+  assert.equal(seen.length, 1);
+  seen.length = 0;
+  await writeLikeBrowser({ run: {}, who: "a", url: "http://x/w", method: "DELETE", headers: { "x-api-key": "k1" }, body: undefined, fetchIt });
+  assert.equal(seen.at(-1)!.body, undefined);
 });

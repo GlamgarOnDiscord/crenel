@@ -11,27 +11,48 @@ const attr = (tag: string, name: string): string | undefined => {
 /** A long opaque value: what a session or a page issues, not what a person types or a form presets. */
 const opaque = (v: string) => v.length >= 16 && v.length <= 512 && /^[A-Za-z0-9_\-+/=.:%~]+$/.test(v) && (/[0-9]/.test(v) ? /[A-Za-z]/.test(v) : /[a-z]/.test(v) && /[A-Z]/.test(v)) && !/^\/|:\/\//.test(v);
 
-export interface FormTokens { fields: Record<string, string>; meta?: string; /** Cookies the page set with its tokens (a token is often checked against one). */ cookie?: string }
+export interface FormTokens { fields: Record<string, string>; meta?: string; /** The request header a script sends the meta token in. */ header?: string; /** Cookies the page set with its tokens (a token is often checked against one). */ cookie?: string }
 
-/** The hidden fields of a page that hold a token, and the token it gives scripts in a meta tag. Pure. */
-export function formTokens(html: string): FormTokens {
+const hiddenTokens = (html: string): Record<string, string> => {
   const fields: Record<string, string> = {};
   for (const tag of html.match(/<input\b[^>]*>/gi) ?? []) {
     if ((attr(tag, "type") ?? "").toLowerCase() !== "hidden") continue;
     const name = attr(tag, "name"), value = attr(tag, "value");
     if (name && value && opaque(value) && !(name in fields)) fields[name] = value;
   }
-  let meta: string | undefined;
+  return fields;
+};
+const samePlace = (a: string, b: string): boolean => { try { const x = new URL(a), y = new URL(b); return x.origin === y.origin && x.pathname.replace(/\/$/, "") === y.pathname.replace(/\/$/, ""); } catch { return false; } };
+
+/** The hidden fields of a page that hold a token, and the token it gives scripts in a meta tag. With `at` (the page's
+ *  URL and the URL the write goes to), the fields are those of the forms that post to that URL when the page has one:
+ *  another form's fields do not go with this write. A page with no such form gives every token it carries. Pure. */
+export function formTokens(html: string, at?: { page: string; to: string }): FormTokens {
+  let fields = hiddenTokens(html);
+  if (at) {
+    const own: Record<string, string> = {};
+    for (const form of html.match(/<form\b[^>]*>[\s\S]*?<\/form>/gi) ?? []) {
+      const open = /^<form\b[^>]*>/i.exec(form)![0];
+      if ((attr(open, "method") ?? "get").toLowerCase() === "get") continue;
+      let action: string;
+      try { action = new URL(attr(open, "action") || at.page, at.page).toString(); } catch { continue; }
+      if (!samePlace(action, at.to)) continue;
+      for (const [k, v] of Object.entries(hiddenTokens(form))) if (!(k in own)) own[k] = v;
+    }
+    if (Object.keys(own).length) fields = own;
+  }
+  let meta: string | undefined, header: string | undefined;
   for (const tag of html.match(/<meta\b[^>]*>/gi) ?? []) {
     const name = attr(tag, "name") ?? "", content = attr(tag, "content");
-    if (/^(csrf|xsrf)[-_]?token$|^_csrf$/i.test(name) && content && opaque(content)) { meta = content; break; }
+    if (/^(csrf|xsrf)[-_]?token$|^_csrf$/i.test(name) && content && opaque(content)) { meta = content; header = /xsrf/i.test(name) ? "x-xsrf-token" : "x-csrf-token"; break; }
   }
-  return { fields, ...(meta ? { meta } : {}) };
+  return { fields, ...(meta ? { meta, header } : {}) };
 }
 
 /** The body with the token fields it does not already set. Form-encoded and multipart bodies only: null for another
- *  kind of body, or when there is nothing to add. Pure. */
-export function withFormTokens(body: string | undefined, contentType: string | undefined, fields: Record<string, string>): string | null {
+ *  kind of body, or when there is nothing to add. A request with no body and no declared type is an empty form only
+ *  as a POST, the one write a form sends: a bare DELETE or PATCH is left as it is. Pure. */
+export function withFormTokens(body: string | undefined, contentType: string | undefined, fields: Record<string, string>, method = "POST"): string | null {
   const ct = (contentType ?? "").toLowerCase();
   const names = Object.keys(fields);
   if (!names.length) return null;
@@ -44,7 +65,7 @@ export function withFormTokens(body: string | undefined, contentType: string | u
     if (!missing.length) return null;
     return body.slice(0, end) + missing.map((n) => `--${b}\r\nContent-Disposition: form-data; name="${n}"\r\n\r\n${fields[n]}\r\n`).join("") + body.slice(end);
   }
-  const formLike = ct.includes("application/x-www-form-urlencoded") || (!ct && (body === undefined || body === "" || /^[^=&{}[\]<>\s]+=/.test(body)));
+  const formLike = ct.includes("application/x-www-form-urlencoded") || (!ct && (body === undefined || body === "" ? method.toUpperCase() === "POST" : /^[^=&{}[\]<>\s]+=/.test(body)));
   if (!formLike) return null;
   const set = new Set([...new URLSearchParams(body ?? "").keys()]);
   const missing = names.filter((n) => !set.has(n));
@@ -53,7 +74,9 @@ export function withFormTokens(body: string | undefined, contentType: string | u
   return body ? `${body}&${add}` : add;
 }
 
-/** A refusal a server gives a write whose anti-forgery token is missing or stale. */
+/** A refusal a server may give a write whose anti-forgery token is missing or stale. The status alone does not say
+ *  why: what makes the second attempt a token attempt is that the route's own page carries a token this request did
+ *  not send. A refused write changed nothing, and it is sent once more, never in a loop. */
 export const forgeryRefusal = (status: number): boolean => status === 403 || status === 419 || status === 422;
 
 interface Answer { status: number; body: string }
@@ -62,26 +85,31 @@ interface Page extends Answer { /** The name=value pairs of the cookies the page
 // none, or they do not lift the refusal), whether they change at every read, and how often a refusal outlived them.
 interface Learned { tokens: FormTokens | null; rotating?: boolean; strikes: number }
 const learned = new WeakMap<object, Map<string, Learned>>();
-const sameTokens = (a: FormTokens, b: FormTokens) => JSON.stringify([a.fields, a.meta]) === JSON.stringify([b.fields, b.meta]);
+const sameTokens = (a: FormTokens, b: FormTokens) => JSON.stringify([a.fields, a.meta, a.header]) === JSON.stringify([b.fields, b.meta, b.header]);
 
 /** Send a write the way a browser would. `send` sends the request with the given body, extra headers and extra
  *  cookies; `page` reads a page with the same session. Once a route's tokens are known they go with every write to it.
  *  On a refusal they are read from the route's own page, then from the page the request names as its referer, and the
  *  write is sent once more. A route whose refusals outlive fresh tokens refuses for its own reasons: it is left alone. */
 export async function sendWithFormTokens<R extends Answer>(o: {
-  run: object; key: string; url: string; referer?: string; body: string | undefined; contentType: string | undefined;
+  run: object; key: string; url: string; method?: string; referer?: string; body: string | undefined; contentType: string | undefined;
   send: (body: string | undefined, headers: Record<string, string>, cookie: string | undefined) => Promise<R>;
   page: (url: string) => Promise<Page>;
 }): Promise<R> {
   let map = learned.get(o.run);
   if (!map) learned.set(o.run, (map = new Map()));
-  const dress = (t: FormTokens | null | undefined) => ({ body: t ? withFormTokens(o.body, o.contentType, t.fields) ?? o.body : o.body, headers: (t?.meta ? { "x-csrf-token": t.meta } : {}) as Record<string, string>, cookie: t?.cookie });
+  const dress = (t: FormTokens | null | undefined) => {
+    const body = t ? withFormTokens(o.body, o.contentType, t.fields, o.method) ?? o.body : o.body;
+    // A body this added to a request that declared no type is a form: say so, or the server does not read it.
+    const headers: Record<string, string> = { ...(t?.meta ? { [t.header ?? "x-csrf-token"]: t.meta } : {}), ...(body !== o.body && !o.contentType ? { "content-type": "application/x-www-form-urlencoded" } : {}) };
+    return { body, headers, cookie: t?.cookie };
+  };
   const read = async (): Promise<FormTokens | null> => {
     for (const from of [o.url, ...(o.referer && o.referer !== o.url ? [o.referer] : [])]) {
       try {
         const p = await o.page(from);
         if (p.status >= 400) continue;
-        const t = formTokens(p.body);
+        const t = formTokens(p.body, { page: from, to: o.url });
         if (!Object.keys(t.fields).length && !t.meta) continue;
         const cookie = (p.cookies ?? []).map((c) => c.split(";")[0]!.trim()).filter((c) => /^[^=\s]+=/.test(c)).join("; ");
         return { ...t, ...(cookie ? { cookie } : {}) };
@@ -124,11 +152,19 @@ export async function writeLikeBrowser<R extends Answer & { headers: Headers }>(
   const ref = header(o.headers, "referer");
   let referer: string | undefined;
   try { if (ref && new URL(ref, o.url).origin === u.origin) referer = new URL(ref, o.url).toString(); } catch { /* not a URL */ }
-  const cookieOf = (extra: string | undefined): Record<string, string> => { const own = header(o.headers, "cookie"); return extra ? { cookie: own ? `${own}; ${extra}` : extra } : {}; };
-  const reading = Object.fromEntries(Object.entries(o.headers).filter(([k]) => ["cookie", "authorization"].includes(k.toLowerCase())));
+  // A cookie the page set again replaces the session's own of that name: both sent, the server reads the stale one.
+  const cookieOf = (extra: string | undefined): Record<string, string> => {
+    if (!extra) return {};
+    const jar = new Map<string, string>();
+    for (const c of `${header(o.headers, "cookie") ?? ""}; ${extra}`.split(";")) { const i = c.indexOf("="); if (i > 0) jar.set(c.slice(0, i).trim(), c.slice(i + 1).trim()); }
+    return { cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; ") };
+  };
+  const sent = Object.fromEntries(Object.entries(o.headers).filter(([k]) => k.toLowerCase() !== "cookie"));
+  // The page is read as the same client (its key, its tenant, its session), without what describes the write's body.
+  const reading = { ...Object.fromEntries(Object.entries(o.headers).filter(([k]) => !["content-type", "content-length", "accept"].includes(k.toLowerCase()))), accept: "text/html,*/*" };
   return sendWithFormTokens<R>({
-    run: o.run, key: `${o.who}|${u.origin}${u.pathname}`, url: o.url, referer, body: o.body, contentType: header(o.headers, "content-type"),
-    send: (body, headers, cookie) => o.fetchIt(method, o.url, { ...o.headers, ...headers, ...cookieOf(cookie) }, body),
+    run: o.run, key: `${o.who}|${u.origin}${u.pathname}`, url: o.url, method, referer, body: o.body, contentType: header(o.headers, "content-type"),
+    send: (body, headers, cookie) => o.fetchIt(method, o.url, cookie ? { ...sent, ...headers, ...cookieOf(cookie) } : { ...o.headers, ...headers }, body),
     page: async (url) => { const r = await o.fetchIt("GET", url, reading, undefined); return { status: r.status, body: r.body, cookies: r.headers.getSetCookie?.() ?? [] }; },
   });
 }

@@ -44,32 +44,51 @@ export function withoutEcho(body: string, sent: string, by: string): { body: str
 }
 
 const DELIM = /([\s"'<>=&;,]+)/;
+/** A place where a page changes by itself: the text just before it, and which of that text's occurrences are such
+ *  places (counted from 0 among `of` in the page it was learned from; null when all of them are). */
+export interface Volatile { mark: string; at: number[] | null; of: number }
 /** Where a page changes by itself (a form token issued at every response, a clock, a request id): the same request
  *  asked twice gives two bodies, and the text just before each place they differ marks that place. Empty when the two
  *  are equal; null when they differ in shape or in too many places, which no mask steadies. Pure. */
-export function volatileMarks(a: string, b: string): string[] | null {
+export function volatileMarks(a: string, b: string): Volatile[] | null {
   if (a === b) return [];
   const ta = a.split(DELIM), tb = b.split(DELIM);
   if (ta.length !== tb.length) return null;
-  const marks = new Set<string>();
-  let off = 0;
+  const ends = new Map<string, Set<number>>();
+  let off = 0, lastEnd = 0;
   for (let i = 0; i < ta.length; i++) {
     if (ta[i] !== tb[i]) {
-      // A delimiter run that differs is a change of shape, and a mark needs enough text to name one place.
+      // A delimiter run that differs is a change of shape, and a mark needs enough text to name one place. The mark
+      // stops short of the value that changed just before it, which no other answer repeats.
       if (i % 2 === 1) return null;
-      const mark = a.slice(Math.max(0, off - 24), off);
+      const mark = a.slice(Math.max(0, off - 24, lastEnd), off);
       if (mark.length < 8) return null;
-      marks.add(mark);
-      if (marks.size > 12) return null;
+      if (!ends.has(mark)) ends.set(mark, new Set());
+      ends.get(mark)!.add(off);
+      if (ends.size > 12) return null;
+      lastEnd = off + ta[i]!.length;
     }
     off += ta[i]!.length;
   }
-  return [...marks];
+  const out: Volatile[] = [];
+  for (const [mark, at] of ends) {
+    // The mark may also stand before text that never changes (one row's markup, repeated): only its occurrences
+    // that changed are masked, as long as a page has as many of them as this one.
+    const seen: number[] = [];
+    for (let p = a.indexOf(mark), n = 0; p >= 0; p = a.indexOf(mark, p + mark.length), n++) { if (at.has(p + mark.length)) seen.push(n); }
+    const of = a.split(mark).length - 1;
+    out.push({ mark, at: seen.length === at.size && seen.length < of ? seen : null, of });
+  }
+  return out;
 }
-/** A body with the value that follows each mark blanked, up to the next delimiter. Pure. */
-export function steady(body: string, marks: string[]): string {
+/** A body with the value that follows each such place blanked, up to the next delimiter. Pure. */
+export function steady(body: string, marks: Volatile[]): string {
   let out = body;
-  for (const m of marks) out = out.split(m).map((part, i) => (i === 0 ? part : part.replace(/^[^\s"'<>=&;,]*/, ""))).join(m);
+  for (const m of marks) {
+    const parts = out.split(m.mark);
+    const all = m.at === null || parts.length - 1 !== m.of;
+    out = parts.map((part, i) => (i === 0 || (!all && !m.at!.includes(i - 1)) ? part : part.replace(/^[^\s"'<>=&;,]*/, ""))).join(m.mark);
+  }
   return out;
 }
 

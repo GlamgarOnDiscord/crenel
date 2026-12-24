@@ -19,7 +19,7 @@
 // Modes: off (nothing), assist (read tools, small budget), full (adds the
 // toolbox with free arguments and writes under the gate, larger budget).
 
-import { FOOTHOLD_CLASSES, INJECTION_KINDS, INJECTION_KIND_COST, type InjectionKind } from "./validators.js";
+import { FOOTHOLD_CLASSES, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_TIMING_COST, type InjectionKind } from "./validators.js";
 import { writeLikeBrowser } from "./formtoken.js";
 import { apiOperations, describeOperations, untested, type ApiOperation } from "./apidoc.js";
 import { createHash } from "node:crypto";
@@ -915,8 +915,12 @@ const TARGET_WAIT_MS = 180_000;
 
 /** Most requests a claim's validator can send, reserved before it runs so a proof is never cut halfway. */
 /** What a claim reserves of the request budget: an injection claim that names its family of probes reserves that family's share. */
-const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unknown>): number =>
-  cls === "injection" && typeof detail.kind === "string" && (INJECTION_KINDS as readonly string[]).includes(detail.kind) ? INJECTION_KIND_COST[detail.kind as InjectionKind] : (CLAIM_COST[cls] ?? 6);
+const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unknown>): number => {
+  if (cls !== "injection") return CLAIM_COST[cls] ?? 6;
+  const kind = typeof detail.kind === "string" && (INJECTION_KINDS as readonly string[]).includes(detail.kind) ? detail.kind as InjectionKind : null;
+  // The time-based probes are sent with the SQL family, when the claim asks for them.
+  return (kind ? INJECTION_KIND_COST[kind] : CLAIM_COST.injection!) + (detail.timing === true && (!kind || kind === "sql") ? INJECTION_TIMING_COST : 0);
+};
 const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 24, "weak-credential": 27, "error-disclosure": 2, "throttle-bypass": 60 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */

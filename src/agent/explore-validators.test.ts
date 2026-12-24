@@ -836,6 +836,7 @@ test("injection: a claim that names its family sends that family's probes only, 
   const srv = createServer((req, res) => {
     n++;
     const u = new URL(req.url!, "http://x"), v = u.searchParams.get("q") ?? "";
+    if (u.pathname === "/gone") { res.writeHead(404, { "content-type": "text/html" }); return res.end(`<p>no route ${req.url!.replace(/</g, "&lt;")}</p>`); }
     res.writeHead(200, { "content-type": "text/html" });
     // One page prints the value as markup, the other escapes it.
     res.end(u.pathname === "/hello" ? `<p>hello ${v}</p>` : `<p>hello ${v.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</p>`);
@@ -855,6 +856,7 @@ test("injection: a claim that names its family sends that family's probes only, 
     const wrong = await validateClaim(claim("explore.injection", { url: "/hello?q=1", param: "q", kind: "template" }), env);
     assert.equal(wrong.state, "unproven");
     assert.match(wrong.reason, /Only the template probes were sent/);
+    assert.match((await validateClaim(claim("explore.injection", { url: "/gone?q=1", param: "q", kind: "xss" }), env)).reason, /^every probe was answered HTTP 404 at \/gone/);
     for (const kind of INJECTION_KINDS) assert.equal((await validateClaim(claim("explore.injection", { url: "/safe?q=1", param: "q", kind }), env)).state, "unproven", kind);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -869,6 +871,8 @@ test("injection: a page that issues a new form token at every response is compar
     // WHERE id = '<v>', and the same value looked up as a value.
     if (u.pathname === "/search" && m) return page(rows.filter((r) => (m[2] === "OR" ? r.startsWith(`${m[1]} `) || m[3] === m[4] : r.startsWith(`${m[1]} `) && m[3] === m[4])));
     if (u.pathname === "/search" || u.pathname === "/lookup") return page(/'/.test(v) && u.pathname === "/search" ? [] : rows.filter((r) => r.startsWith(`${v} `)));
+    // The value lands in an expression of the server's language: id == '<v>'.
+    if (u.pathname === "/where") { try { return page(rows.filter((r) => runInNewContext(`id == '${v}'`, { id: r.split(" ")[0] }) === true)); } catch { return page([]); } }
     res.writeHead(404); res.end();
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -881,6 +885,10 @@ test("injection: a page that issues a new form token at every response is compar
     assert.match(v.reason, /^SQL injection in q/);
     const s = await validateClaim(claim("explore.injection", { url: "/lookup?q=1", param: "q" }), env);
     assert.equal(s.state, "unproven", s.reason);
+    // The mask is learned before whichever family compares answers, not by the SQL probes only.
+    const w = await validateClaim(claim("explore.injection", { url: "/where?q=1", param: "q", kind: "code" }), env);
+    assert.equal(w.state, "proven", w.reason);
+    assert.match(w.reason, /^Injection into a server-side expression in q/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

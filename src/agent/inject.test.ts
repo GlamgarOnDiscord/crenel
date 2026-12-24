@@ -264,4 +264,15 @@ test("volatileMarks: what a page changes by itself is found by asking twice, and
   assert.deepEqual(volatileMarks("same", "same"), []);
   assert.equal(volatileMarks("<ul><li>a</li><li>b</li></ul>", "<ul><li>b</li></ul>"), null, "another shape is not a page that changes by itself");
   assert.equal(volatileMarks("x1 rest", "x2 rest"), null, "no text before the place to name it");
+  // The same markup stands before a value that changes by itself and before one the request decides: only the
+  // occurrence that changed is masked, so the answer to the request is still read.
+  const rows = (stamp: string, answer: string) => `<table><tr></tr><tr><td class="cell">${stamp}</td></tr><tr><td class="cell">${answer}</td></tr></table>`;
+  const m2 = volatileMarks(rows("t1001", "found"), rows("t1002", "found"))!;
+  assert.deepEqual(m2.map((m) => [m.at, m.of]), [[[0], 2]]);
+  assert.equal(steady(rows("t1003", "found"), m2), steady(rows("t1004", "found"), m2));
+  assert.notEqual(steady(rows("t1003", "found"), m2), steady(rows("t1004", "nothing"), m2), "the second cell is not masked");
+  // Two values that change side by side: the second mark does not reach into the first value.
+  const two = (x: string, y: string) => `<input name="first" value="${x}"><i id="n" v="${y}">`;
+  const m3 = volatileMarks(two("aaaa1111", "bbbb2222"), two("cccc3333", "dddd4444"))!;
+  assert.equal(steady(two("eeee5555", "ffff6666"), m3), steady(two("gggg7777", "hhhh8888"), m3));
 });
