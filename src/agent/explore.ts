@@ -838,7 +838,16 @@ export class Explorer {
       regressionHint: proven ? one(`${a.title}: ne doit plus se reproduire`, 120) : undefined,
     };
     this.found.push({ f, v: verdict });
-    return { text: `${proven ? "PROUVÉ" : "NON PROUVÉ (gardé comme piste)"}: ${one(verdict.reason, 400)}`, summary: `${a.class} -> ${verdict.state}` };
+    // A claim that names no account is replayed without a session. When the model itself only reached that route as an
+    // account, say so: the same claim with "as" is another claim, and it may submit it.
+    let hint = "";
+    if (!proven && urls?.length && !NAMES_ACCOUNT.some((k) => a.detail[k] !== undefined) && (a.detail.request as ExploreRequest | undefined)?.as === undefined) {
+      const path = pathOf(urls[0]!).split("?")[0];
+      const seen = this.log.filter((l) => l.status !== undefined && pathOf(l.url).split("?")[0] === path);
+      const by = [...new Set(seen.filter((l) => l.as !== "anon").map((l) => l.as))];
+      if (by.length && !seen.some((l) => l.as === "anon" && l.status! < 300)) hint = ` Rejoué SANS session (le detail ne nomme aucun compte), alors que tu n'as atteint ${path} qu'en tant que ${by.join(", ")}: précise "as" si la route demande un compte.`;
+    }
+    return { text: `${proven ? "PROUVÉ" : "NON PROUVÉ (gardé comme piste)"}: ${one(verdict.reason, 400)}${hint}`, summary: `${a.class} -> ${verdict.state}` };
   }
 }
 
@@ -855,6 +864,8 @@ function readCacheKey(tool: ExploreTool, data: unknown): string | null {
     ? `${tool}:${JSON.stringify(canonical(data))}` : null;
 }
 
+/** Detail fields by which a claim says which account its proof runs as. */
+const NAMES_ACCOUNT = ["as", "attacker", "owner", "victim", "actor"] as const;
 const READ_KINDS = new Set(["replay", "cross-actor", "data-exposure"]);
 const kindOf = (id: string) => id.split(":")[1] ?? "";
 /** A location's target: its path and its query, parameters sorted. A parameter can name the object, so two queries are two targets. */

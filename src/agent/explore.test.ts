@@ -181,6 +181,26 @@ test("explore: a claim no validator proves is kept as a lead, with the reasoning
   } finally { t.close(); }
 });
 
+test("explore: a claim replayed without a session on a route the model only reached as an account says so", async () => {
+  const stm = "/rpc/billing.getStatement?statement=stm_a_1";
+  const t = await setup({
+    script: [
+      turn([{ tool: "http.request", args: { url: stm, as: "a" } }, { tool: "http.request", args: { url: "/rpc/billing.getPlan" } }]),
+      turn([
+        { tool: "claim.submit", args: { class: "replay", title: "Statement readable", severity: "medium", reasoning: "r", detail: { request: { url: stm }, expect: { status: 200, bodyIncludes: ["acct_a_marker"] } } } },
+        { tool: "claim.submit", args: { class: "injection", title: "Plan injectable", severity: "medium", reasoning: "r", detail: { url: "/rpc/billing.getPlan?q=1", param: "q" } } },
+      ]),
+      turn([], true),
+    ],
+  });
+  try {
+    await t.run.start();
+    const shown = t.llm.prompts[2]!;
+    assert.match(shown, /Rejoué SANS session[^\n]*\/rpc\/billing\.getStatement qu'en tant que a/);
+    assert.equal(shown.match(/Rejoué SANS session/g)!.length, 1, "a route reached without an account gets no such note");
+  } finally { t.close(); }
+});
+
 test("explore: the request budget stops exploration, not the run", async () => {
   const many = Array.from({ length: 8 }, (_, i) => ({ tool: "http.request", args: { url: `/rpc/billing.getPlan?i=${i}` } }));
   const t = await setup({ options: { explore: { maxRequests: 3 } }, script: [turn(many), turn(many)] });
