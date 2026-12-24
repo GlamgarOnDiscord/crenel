@@ -264,6 +264,8 @@ test("volatileMarks: what a page changes by itself is found by asking twice, and
   assert.deepEqual(volatileMarks("same", "same"), []);
   assert.equal(volatileMarks("<ul><li>a</li><li>b</li></ul>", "<ul><li>b</li></ul>"), null, "another shape is not a page that changes by itself");
   assert.equal(volatileMarks("x1 rest", "x2 rest"), null, "no text before the place to name it");
+  assert.equal(volatileMarks('<p class="note"><div>found one</div></p>', '<p class="note"><span>found one</span></p>'), null, "another tag is another shape, not a value");
+  assert.equal(volatileMarks('<input class="field" data-a="1">', '<input class="field" data-b="1">'), null, "another attribute name too");
   // The same markup stands before a value that changes by itself and before one the request decides: only the
   // occurrence that changed is masked, so the answer to the request is still read.
   const rows = (stamp: string, answer: string) => `<table><tr></tr><tr><td class="cell">${stamp}</td></tr><tr><td class="cell">${answer}</td></tr></table>`;

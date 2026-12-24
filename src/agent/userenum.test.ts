@@ -36,6 +36,10 @@ test("user-enum: a form token issued at every response does not make the endpoin
   const same = userEnumOracle({ existingName: "alice", absentName1: "zzx1", absentName2: "qqy2",
     existing: o(200, page("t9f3a1", "invalid credentials")), absent1: o(200, page("k2b7c4", "invalid credentials")), absent2: o(200, page("m5d8e6", "invalid credentials")) });
   assert.equal(same.verdict, "denied", same.reason);
+  // Two absent answers built with other markup are noise, whatever the existing one says.
+  const markup = userEnumOracle({ existingName: "alice", absentName1: "zzx1", absentName2: "qqy2",
+    existing: o(200, '<section class="result"><div>wrong password</div></section>'), absent1: o(200, '<section class="result"><div>no such user</div></section>'), absent2: o(200, '<section class="result"><span>no such user</span></section>') });
+  assert.equal(markup.verdict, "lead", markup.reason);
   // Two absent answers of another shape are still noise.
   const noisy = userEnumOracle({ existingName: "alice", absentName1: "zzx1", absentName2: "qqy2",
     existing: o(200, page("t9f3a1", "wrong password")), absent1: o(200, page("k2b7c4", "no such user")), absent2: o(200, page("m5d8e6", "no such user, try again later")) });

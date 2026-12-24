@@ -473,19 +473,27 @@ test("explore: \"done\" ends the exploration when nothing documented is left and
   } finally { t.close(); }
 });
 
-test("a file read or an outbound request through a parameter proven to run commands restates that flaw; another parameter or route does not", () => {
+test("a file read or an outbound request through a parameter proven to run commands restates that flaw; another parameter, place, method, route or host does not", () => {
   const base = "http://127.0.0.1:1", ex: Executed = new Map();
-  assert.equal(restatesExecution(ex, { url: "/ping", param: "host" }, base), null, "nothing proven yet");
+  assert.equal(restatesExecution(ex, { url: "/ping", param: "host", where: "body" }, base), null, "nothing proven yet");
   noteExecution(ex, { url: "/ping?verbose=1", param: "host", where: "body", method: "POST", body: "os=linux" }, base);
   assert.equal(restatesExecution(ex, { url: "/ping", param: "host", where: "body" }, base), "host");
   assert.equal(restatesExecution(ex, { request: { method: "POST", url: `${base}/ping`, body: "host=x%3B+cat+%2Fetc%2Fpasswd&os=linux" } }, base), "host", "a whole request that sets the proven parameter");
-  assert.equal(restatesExecution(ex, { request: { method: "POST", url: "/ping", body: '{"host":"x; curl http://c/"}' } }, base), "host", "in a JSON body too");
-  assert.equal(restatesExecution(ex, { url: "/ping", param: "template" }, base), null, "another parameter of the route is another flaw");
+  assert.equal(restatesExecution(ex, { url: "/ping", param: "template", where: "body" }, base), null, "another parameter of the route is another flaw");
   assert.equal(restatesExecution(ex, { request: { method: "POST", url: "/ping", body: "file=report.txt" } }, base), null, "a request that does not set the proven parameter");
-  assert.equal(restatesExecution(ex, { url: "/export", param: "host" }, base), null, "another route");
+  assert.equal(restatesExecution(ex, { url: "/ping", param: "host" }, base), null, "the same name in the query of a GET is another sink");
+  assert.equal(restatesExecution(ex, { request: { method: "POST", url: "/ping?host=x", body: "os=linux" } }, base), null, "set in the query, not in the body");
+  assert.equal(restatesExecution(ex, { request: { method: "PUT", url: "/ping", body: "host=x" } }, base), null, "another method");
+  assert.equal(restatesExecution(ex, { url: "/export", param: "host", where: "body" }, base), null, "another route");
+  assert.equal(restatesExecution(ex, { request: { method: "POST", url: "http://127.0.0.1:2/ping", body: "host=x" } }, base), null, "another host");
+  // A nested JSON field is named by its dotted path.
+  noteExecution(ex, { url: "/api/run", param: "job.cmd", where: "json", body: '{"job":{"id":1}}' }, base);
+  assert.equal(restatesExecution(ex, { request: { method: "POST", url: "/api/run", body: '{"job":{"cmd":"x; curl http://c/","id":1}}' } }, base), "job.cmd");
+  assert.equal(restatesExecution(ex, { request: { method: "POST", url: "/api/run", body: '{"cmd":"x"}' } }, base), null, "the same name at another depth");
   // A proof with no named parameter (a path segment, a GraphQL argument) records nothing to compare with.
+  const n = ex.size;
   noteExecution(ex, { url: "/run/__INJECT__" }, base);
-  assert.equal(ex.size, 1);
+  assert.equal(ex.size, n);
 });
 
 test("explore: a claim already proven is not replayed when only its sample values change", async () => {

@@ -1024,38 +1024,50 @@ const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "overrid
 /** The classes whose validator acts as account A when the claim names no account; the others act without credentials. */
 const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure"]);
 
-/** Where the server was proven to run a command or code of the request's choosing: route path -> the parameters. */
+/** Where the server was proven to run a command or code of the request's choosing: "METHOD origin/path" -> the
+ *  parameters, each with the part of the request it travels in ("q:name" in the query, "b:name" in the body). */
 export type Executed = Map<string, Set<string>>;
-const claimRequest = (detail: Record<string, unknown>, stagingUrl: string | undefined): { path: string; fields: Set<string> } | null => {
-  const r = (detail.request ?? {}) as { url?: unknown; body?: unknown };
+const jsonKeys = (v: unknown, prefix: string, out: Set<string>): void => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return;
+  // A nested field is named by its dotted path, as a claim's param names it.
+  for (const [k, x] of Object.entries(v)) { out.add(`b:${prefix}${k}`); jsonKeys(x, `${prefix}${k}.`, out); }
+};
+const claimRequest = (detail: Record<string, unknown>, stagingUrl: string | undefined): { key: string; fields: Set<string>; own: string | null } | null => {
+  const r = (detail.request ?? {}) as { url?: unknown; body?: unknown; method?: unknown };
   const url = typeof detail.url === "string" ? detail.url : typeof r.url === "string" ? r.url : null;
   if (!url) return null;
   let u: URL;
   try { u = new URL(url, stagingUrl); } catch { return null; }
-  const fields = new Set<string>(u.searchParams.keys());
+  const fields = new Set<string>([...u.searchParams.keys()].map((k) => `q:${k}`));
   const body = typeof detail.body === "string" ? detail.body : typeof r.body === "string" ? r.body : "";
   let json: unknown;
   try { json = JSON.parse(body); } catch { json = undefined; }
-  if (json && typeof json === "object" && !Array.isArray(json)) for (const k of Object.keys(json)) fields.add(k);
-  else for (const k of new URLSearchParams(body).keys()) fields.add(k);
-  return { path: u.pathname, fields };
+  if (json && typeof json === "object") jsonKeys(json, "", fields);
+  else for (const k of new URLSearchParams(body).keys()) fields.add(`b:${k}`);
+  const inBody = detail.where === "body" || detail.where === "json";
+  const method = typeof detail.method === "string" ? detail.method : typeof r.method === "string" ? r.method : detail.request === undefined && inBody ? "POST" : "GET";
+  return { key: `${method.toUpperCase()} ${u.origin}${u.pathname}`, fields, own: typeof detail.param === "string" && detail.param ? `${inBody ? "b" : "q"}:${detail.param}` : null };
 };
-/** Records a proof of execution by its route and parameter. Pure but for the map it fills. */
+/** Records a proof of execution by its method, route, parameter and where the parameter travels. A proof whose
+ *  injected place has no name (a path segment, a GraphQL argument) records nothing: there would be nothing sure to
+ *  compare a later claim with, and a consequence replayed costs a claim where one wrongly set aside loses a flaw.
+ *  Pure but for the map it fills. */
 export function noteExecution(executed: Executed, detail: Record<string, unknown>, stagingUrl: string | undefined): void {
   const at = claimRequest(detail, stagingUrl);
-  if (!at || typeof detail.param !== "string" || !detail.param) return;
-  if (!executed.has(at.path)) executed.set(at.path, new Set());
-  executed.get(at.path)!.add(detail.param);
+  if (!at?.own) return;
+  if (!executed.has(at.key)) executed.set(at.key, new Set());
+  executed.get(at.key)!.add(at.own);
 }
 /** The parameter through which this route is already proven to run commands, when a file-read or outbound-request
- *  claim goes through that same parameter: it restates the flaw by one of its consequences. A claim that names
- *  another parameter, or whose request does not set the proven one, is another claim. Pure. */
+ *  claim goes through that same parameter, by the same method and in the same part of the request: it restates the
+ *  flaw by one of its consequences. A claim that names another parameter, or whose request does not set the proven
+ *  one, is another claim. Pure. */
 export function restatesExecution(executed: Executed, detail: Record<string, unknown>, stagingUrl: string | undefined): string | null {
   const at = claimRequest(detail, stagingUrl);
-  const params = at && executed.get(at.path);
+  const params = at && executed.get(at.key);
   if (!at || !params) return null;
-  if (typeof detail.param === "string" && detail.param) return params.has(detail.param) ? detail.param : null;
-  return [...params].find((p) => at.fields.has(p)) ?? null;
+  const hit = at.own ? (params.has(at.own) ? at.own : undefined) : [...params].find((p) => at.fields.has(p));
+  return hit ? hit.slice(2) : null;
 }
 
 /** What a claim is about, apart from its sample values: its class and every other field of its detail, with the

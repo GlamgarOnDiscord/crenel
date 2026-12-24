@@ -232,9 +232,12 @@ and does not count towards the forty. Any other difference in the detail (route,
 parameter, account, a field this rule does not know) makes it another claim.
 
 A file read or an outbound request claimed through a parameter already proven to
-run a command or code on the same route restates that flaw by one of its
-consequences: it is not replayed and does not count either. A claim that names
-another parameter, or whose request does not set the proven one, is replayed.
+run a command or code restates that flaw by one of its consequences: it is not
+replayed and does not count either. The match is on the host, the method, the
+route, the parameter (a nested JSON field by its dotted path) and the part of the
+request it travels in. A claim that differs in any of them, or whose request does
+not set the proven parameter, is replayed; so is every claim after a proof whose
+injected place has no name (a path segment, a GraphQL argument).
 
 The injection validator stops probing a parameter the target no longer answers:
 when its first request times out, or after two timeouts in a row. A probe left
