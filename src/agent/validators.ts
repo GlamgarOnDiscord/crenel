@@ -23,7 +23,7 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 // Key shapes that are routinely PUBLIC in a browser context: proven only when liveness shows them usable.
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
-import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, withoutEcho, throttled as rateLimited, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, withoutEcho, volatileMarks, steady, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
@@ -1000,6 +1000,9 @@ const exploreInjectionValidator: Validator = {
       } catch (e) { leads.push(`nosql template probe failed: ${(e as Error).message}`); }
     }
 
+    let marks: string[] = [];
+    const still = <A extends { body: string }>(a: A): A => (marks.length ? { ...a, body: steady(a.body, marks) } : a);
+
     // Code evaluation: the whole value is handed to the language's own evaluator (eval of a "formula", a deserialised
     // expression). The value is an expression of that language that runs the same shell arithmetic as the command
     // probes and returns its output: nonce+"49" in the answer means the evaluator reached the operating system. An
@@ -1020,7 +1023,11 @@ const exploreInjectionValidator: Validator = {
     // Try standard breakout contexts (string with different closers, and numeric):
     // generic SQLi technique, not a signature for any target. First clean proof wins.
     try {
-      const baseline = await fetchWith(baseVal);
+      const baseline0 = await fetchWith(baseVal);
+      // A page that changes by itself (a form token issued at every response) never answers twice the same: the
+      // baseline is asked again, and what differs between the two without a cause is masked in every answer compared.
+      marks = volatileMarks(baseline0.body, (await fetchWith(baseVal)).body) ?? [];
+      const baseline = still(baseline0);
       const contexts: Array<{ t: string; f: string; cs?: boolean }> = [
         { t: `${baseVal}' OR '1'='1`, f: `${baseVal}' AND '1'='2` },           // string, single quote
         { t: `${baseVal}' OR 1=1-- `, f: `${baseVal}' AND 1=2-- ` },           // string, commented tail
@@ -1043,8 +1050,8 @@ const exploreInjectionValidator: Validator = {
       ];
       let decided = false;
       for (const c of contexts) {
-        const truthy = await fetchWith(c.t);
-        const falsy = await fetchWith(c.f);
+        const truthy = still(await fetchWith(c.t));
+        const falsy = still(await fetchWith(c.f));
         // A page that prints the value back (a search box that keeps what was typed) differs by that echo alone. It is
         // read as if it had printed the baseline's value, but only when every answer compared printed its own value
         // the same number of times: an echo that is cut or filtered for one of them leaves the answers as they came.
@@ -1056,7 +1063,7 @@ const exploreInjectionValidator: Validator = {
         if (r.verdict === "lead") {
           const t2 = c.t.replace("1=1", "2=2").replace("'1'='1", "'2'='2").replace('"1"="1', '"2"="2');
           if (t2 !== c.t) {
-            const second = await fetchWith(t2), e2 = withoutEcho(second.body, t2, baseVal);
+            const second = still(await fetchWith(t2)), e2 = withoutEcho(second.body, t2, baseVal);
             if (!echoed) r = sqliOracle({ baseline, truthy, falsy, truthy2: second });
             else if (e2.n === eT.n) r = sqliOracle({ baseline, truthy: T, falsy: F, truthy2: { ...second, body: e2.body } });
           }
@@ -1064,7 +1071,7 @@ const exploreInjectionValidator: Validator = {
         // A boolean proof must be stable: TRUE asked again, after FALSE, answers as it first did. A limiter or a
         // state change that sets in between two probes reads as a differential.
         // A bypass answers with a fresh session each time: there, TRUE asked again must still be accepted.
-        const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? await fetchWith(c.t) : null;
+        const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? still(await fetchWith(c.t)) : null;
         if (again && (r.kind === "sqli-boolean" ? !sameAnswer(truthy, again) : again.status !== truthy.status)) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
         // An error text of a database is no proof of this other language: only its boolean answer is.
         if (c.cs && r.verdict === "proven" && r.kind !== "sqli-boolean") continue;
@@ -1079,11 +1086,11 @@ const exploreInjectionValidator: Validator = {
     try {
       for (const q of ["'", '"', ""]) {
         const cond = (op: string, l: string, r: string) => `${baseVal}${q} ${op} ${q}${l}${q}==${q}${r}`;
-        const truthy = await fetchWith(cond("||", "1", "1"));
-        const falsy = await fetchWith(cond("&&", "1", "2"));
+        const truthy = still(await fetchWith(cond("||", "1", "1")));
+        const falsy = still(await fetchWith(cond("&&", "1", "2")));
         if (truthy.status === falsy.status && truthy.body === falsy.body) continue;
-        const r = expressionOracle({ truthy, truthy2: await fetchWith(cond("||", "2", "2")), falsy });
-        if (r.verdict === "proven" && !sameAnswer(truthy, await fetchWith(cond("||", "1", "1")))) { leads.push("expression: TRUE asked again answers differently: the route is not stable enough for a differential"); continue; }
+        const r = expressionOracle({ truthy, truthy2: still(await fetchWith(cond("||", "2", "2"))), falsy });
+        if (r.verdict === "proven" && !sameAnswer(truthy, still(await fetchWith(cond("||", "1", "1"))))) { leads.push("expression: TRUE asked again answers differently: the route is not stable enough for a differential"); continue; }
         // A value evaluated as an expression may be evaluated by the whole language: that is the graver finding.
         if (r.verdict === "proven") { const code = await codeEval(); if (code) return code; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: ${r.reason}: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev(r.reason), ceiling: "high" };

@@ -37,6 +37,36 @@ export function withoutEcho(body: string, sent: string, by: string): { body: str
   return { body: out, n };
 }
 
+const DELIM = /([\s"'<>=&;,]+)/;
+/** Where a page changes by itself (a form token issued at every response, a clock, a request id): the same request
+ *  asked twice gives two bodies, and the text just before each place they differ marks that place. Empty when the two
+ *  are equal; null when they differ in shape or in too many places, which no mask steadies. Pure. */
+export function volatileMarks(a: string, b: string): string[] | null {
+  if (a === b) return [];
+  const ta = a.split(DELIM), tb = b.split(DELIM);
+  if (ta.length !== tb.length) return null;
+  const marks = new Set<string>();
+  let off = 0;
+  for (let i = 0; i < ta.length; i++) {
+    if (ta[i] !== tb[i]) {
+      // A delimiter run that differs is a change of shape, and a mark needs enough text to name one place.
+      if (i % 2 === 1) return null;
+      const mark = a.slice(Math.max(0, off - 24), off);
+      if (mark.length < 8) return null;
+      marks.add(mark);
+      if (marks.size > 12) return null;
+    }
+    off += ta[i]!.length;
+  }
+  return [...marks];
+}
+/** A body with the value that follows each mark blanked, up to the next delimiter. Pure. */
+export function steady(body: string, marks: string[]): string {
+  let out = body;
+  for (const m of marks) out = out.split(m).map((part, i) => (i === 0 ? part : part.replace(/^[^\s"'<>=&;,]*/, ""))).join(m);
+  return out;
+}
+
 /** A 503 is one only when it says when to retry (throttle.ts): alone, it is a failure of the application. */
 export const throttled = (r: { status: number; retryAfter?: boolean }): boolean => r.status === 429 || (r.status === 503 && r.retryAfter === true);
 type Answer = { status: number; body: string; retryAfter?: boolean };

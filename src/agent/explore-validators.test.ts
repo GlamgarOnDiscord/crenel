@@ -831,6 +831,31 @@ test("injection: markup reflected in an attribute is proven only when the quote 
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("injection: a page that issues a new form token at every response is compared without it", async () => {
+  const rows = ["1 espresso", "2 mocha", "3 latte"];
+  let n = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("q") ?? "";
+    const page = (list: string[]) => { res.writeHead(200, { "content-type": "text/html" }); res.end(`<form><input type="hidden" name="_tok" value="t${(++n * 7919).toString(36)}k${n}"><input name="q"></form><ul>${list.map((r) => `<li>${r}</li>`).join("")}</ul>`); };
+    const m = /^([^']*)' (OR|AND) '(\w)'='(\w)$/.exec(v);
+    // WHERE id = '<v>', and the same value looked up as a value.
+    if (u.pathname === "/search" && m) return page(rows.filter((r) => (m[2] === "OR" ? r.startsWith(`${m[1]} `) || m[3] === m[4] : r.startsWith(`${m[1]} `) && m[3] === m[4])));
+    if (u.pathname === "/search" || u.pathname === "/lookup") return page(/'/.test(v) && u.pathname === "/search" ? [] : rows.filter((r) => r.startsWith(`${v} `)));
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-still-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/search?q=1", param: "q" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /^SQL injection in q/);
+    const s = await validateClaim(claim("explore.injection", { url: "/lookup?q=1", param: "q" }), env);
+    assert.equal(s.state, "unproven", s.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a write behind a form's anti-forgery token is replayed with the token its page carries", async () => {
   const TOK = "q7Lm2ZxP9sVbN4tR8wYk1AcE";
   let refused = 0;

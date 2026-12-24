@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, markupContext, cspForbidsInline, withoutEcho } from "./inject.js";
+import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, markupContext, cspForbidsInline, withoutEcho, volatileMarks, steady } from "./inject.js";
 
 test("nonce is unique and url-safe", () => {
   const a = nonce("x"), b = nonce("x");
@@ -251,4 +251,15 @@ test("withoutEcho: the value a page prints back is replaced in each form a page 
   assert.deepEqual(withoutEcho("<input value=\"1&#039; or &#039;1&#039;=&#039;1\"> q=1'%20or%20'1'%3D'1", sent, "1"), { body: '<input value="1"> q=1', n: 2 });
   assert.equal(withoutEcho("<p>nothing of it</p>", sent, "1").n, 0);
   assert.equal(withoutEcho("a 1 b 1", "1", "x").n, 0, "a short value is left alone: it stands in pages for other reasons");
+});
+
+test("volatileMarks: what a page changes by itself is found by asking twice, and masked wherever it stands", () => {
+  const page = (tok: string, rows: string) => `<form><input type="hidden" name="_tok" value="${tok}"><input name="q"></form><ul>${rows}</ul>`;
+  const marks = volatileMarks(page("aaa111", "<li>x</li>"), page("bbb222", "<li>x</li>"))!;
+  assert.equal(marks.length, 1);
+  assert.equal(steady(page("ccc333", "<li>x</li>"), marks), steady(page("ddd444", "<li>x</li>"), marks), "two answers that differ by the token alone compare equal");
+  assert.notEqual(steady(page("ccc333", "<li>x</li>"), marks), steady(page("ddd444", ""), marks), "what the request changed still differs");
+  assert.deepEqual(volatileMarks("same", "same"), []);
+  assert.equal(volatileMarks("<ul><li>a</li><li>b</li></ul>", "<ul><li>b</li></ul>"), null, "another shape is not a page that changes by itself");
+  assert.equal(volatileMarks("x1 rest", "x2 rest"), null, "no text before the place to name it");
 });
