@@ -24,12 +24,24 @@ export function traversalPayloads(): { payload: string; marker: RegExp; what: st
   return out;
 }
 
-/** Proven iff the response carries the target file's own content. Pure, testable. */
-export function lfiOracle(input: { body: string; marker: RegExp; baseline?: string }): { verdict: "proven" | "lead"; reason: string } {
-  if (!input.marker.test(input.body)) return { verdict: "lead", reason: "no system-file content in the response" };
+/** A body as a file reads in it: served inside a JSON string, a file has its line ends and its slashes escaped. Pure. */
+export function fileText(body: string): string {
+  return body.replace(/\\r\\n|\\n/g, "\n").replace(/\\\//g, "/");
+}
+/** How many times a file's own content stands in a body. Pure. */
+export function fileCopies(body: string, marker: RegExp): number {
+  return (fileText(body).match(new RegExp(marker.source, marker.flags.includes("g") ? marker.flags : `${marker.flags}g`)) ?? []).length;
+}
+
+/** Proven iff the response carries the target file's own content. Pure, testable. `stored`: the body is a record the
+ *  application keeps (a list read after the request), where an earlier copy may already stand: the request must add one. */
+export function lfiOracle(input: { body: string; marker: RegExp; baseline?: string; stored?: boolean }): { verdict: "proven" | "lead"; reason: string } {
+  const copies = fileCopies(input.body, input.marker);
+  if (!copies) return { verdict: "lead", reason: "no system-file content in the response" };
   // Negative control: the file content must be NEW, not already in the baseline page.
-  if (input.baseline && input.marker.test(input.baseline)) return { verdict: "lead", reason: "the marker is already in the baseline response: not caused by the traversal" };
-  return { verdict: "proven", reason: "the response returned a system file's own content (absent from the baseline)" };
+  const before = input.baseline === undefined ? 0 : fileCopies(input.baseline, input.marker);
+  if (before && !(input.stored && copies > before)) return { verdict: "lead", reason: "the marker is already in the baseline response: not caused by the traversal" };
+  return { verdict: "proven", reason: before ? "the record carries one more copy of a system file's own content than before the request" : "the response returned a system file's own content (absent from the baseline)" };
 }
 
 /**

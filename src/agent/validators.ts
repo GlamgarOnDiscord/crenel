@@ -27,7 +27,7 @@ import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, c
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
-import { traversalPayloads, pathTraversalPayloads, lfiOracle } from "./lfi.js";
+import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import { crossWriteOracle } from "./xwrite.js";
@@ -1407,12 +1407,15 @@ const exploreLfiValidator: Validator = {
       const files = [{ file: "/etc/passwd", marker: all[0]!.marker }, { file: "C:/Windows/win.ini", marker: all[all.length - 1]!.marker }];
       const shown = pathOnly(resolveExploreUrl(tpl.url.replace(/__FILE__/g, "…"), env.stagingUrl) ?? tpl.url);
       try {
+        // A record the application keeps may already carry a copy (an earlier test): it is read before the control,
+        // which must add none, and the request that names the file must add one.
+        const before = readUrl ? (await sendAs({ url: readUrl, method: "GET", as: actor }, actor, env, readUrl, undefined, false)).body : "";
         const ctl = await send(`/crenel-${nonce("lfi")}/none`);
-        if (files.some((f) => f.marker.test(ctl.body))) return no("a system file's content is already served when the request names a file that cannot exist: it is not this request that brings it");
+        if (files.some((f) => fileCopies(ctl.body, f.marker) > fileCopies(before, f.marker))) return no("a system file's content is already served when the request names a file that cannot exist: it is not this request that brings it");
         for (const f of files) {
           const res = await send(f.file);
-          if (lfiOracle({ body: res.body, marker: f.marker, baseline: ctl.body }).verdict !== "proven") continue;
-          const at = f.marker.exec(res.body)!;
+          if (lfiOracle({ body: res.body, marker: f.marker, baseline: ctl.body, stored: !!readUrl }).verdict !== "proven") continue;
+          const at = f.marker.exec(fileText(res.body))!;
           const left = readUrl ? `; what was read stays in the record ${pathOnly(readUrl)} shows: delete it` : "";
           return { claimId: claim.id, state: "proven", validator: this.name, reason: `Arbitrary file read through ${tpl.method} ${shown}: the request returns the content of ${f.file} when it names it${readUrl ? ` (served at ${pathOnly(readUrl)})` : ""}, and not when it names a file that cannot exist${left}`, evidence: { request: `${tpl.method} ${shown} with __FILE__ = ${f.file}${tpl.body === undefined ? "" : `\n${tpl.body.slice(0, 400)}`}`, response: `HTTP ${res.status}\n${res.body.slice(Math.max(0, at.index - 40), at.index + 160)}`, sha256: sha(res.body), control: `the same request naming a file that cannot exist -> HTTP ${ctl.status}, no file content` }, ceiling: "high" };
         }
@@ -1603,7 +1606,8 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   if (!url || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("create mode writes only to the declared stagingUrl's origin");
   const actor = parseActor(d.as);
   if (actor && actor !== "anon" && !actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
-  const base = d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {};
+  // A body that already sets the field would write it in the control too: it is taken out, the probe puts it back.
+  const base = withoutField(d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {}, d.field).base;
   const fresh = (u: string) => JSON.parse(JSON.stringify(base).replace(/__UNIQUE__/g, listing ? () => u : () => nonce("u"))) as Record<string, unknown>;
   const create = async (extra: Record<string, unknown> | null) => {
     const u = nonce("u");

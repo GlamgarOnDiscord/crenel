@@ -193,6 +193,9 @@ test("mass-assignment on create: a create that returns no id is read back from a
     assert.equal(v.state, "proven", v.reason);
     const safe = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup-safe" }), env);
     assert.equal(safe.state, "unproven");
+    // The body the model wrote already sets the field: the control is sent without it all the same.
+    const preset = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup", update: { handle: "__UNIQUE__", staff: true } }), env);
+    assert.equal(preset.state, "proven", preset.reason);
     const noUnique = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup", update: { handle: "fixed" } }), env);
     assert.equal(noUnique.state, "unproven");
     assert.match(noUnique.reason, /__UNIQUE__/);

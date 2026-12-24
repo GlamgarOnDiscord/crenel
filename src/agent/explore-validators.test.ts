@@ -423,17 +423,19 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
     // A page that prints the file whatever the parameter says: nothing is traversed.
     if (u.pathname === "/always") { res.writeHead(200, { "content-type": "text/html" }); res.end("<pre>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n</pre>"); return; }
     // An XML import that resolves external entities into the answer, one that stores them for /list to show, and one that does not resolve them.
-    if (/^\/(xml|xml-store|xml-safe)$/.test(u.pathname) && req.method === "POST") {
+    if (/^\/(xml|xml-store|xml-store-any|xml-safe)$/.test(u.pathname) && req.method === "POST") {
       let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => {
         const m = /<!ENTITY\s+\w+\s+SYSTEM\s+"file:\/\/([^"]+)"/.exec(raw);
         const got = u.pathname !== "/xml-safe" && m ? (m[1] === "/etc/passwd" ? "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n" : "") : "&x;";
         if (u.pathname === "/xml-store") { stored.push(got); res.writeHead(302, { location: "/list" }); return res.end(); }
+        if (u.pathname === "/xml-store-any") { stored.push("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"); res.writeHead(302, { location: "/list" }); return res.end(); }
         res.writeHead(200, { "content-type": "text/html" }); res.end(`<p>name: ${got}</p>`);
       });
       return;
     }
     // A redirect that follows the parameter to a page which happens to print the file: the request itself reads nothing.
     if (u.pathname === "/jump") { res.writeHead(302, { location: u.searchParams.get("to") === "/etc/passwd" ? "/always" : "/safe" }); res.end(); return; }
+    if (u.pathname === "/list.json") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(stored.map((body, id) => ({ id, body })))); return; }
     if (u.pathname === "/list") { res.writeHead(200, { "content-type": "text/html" }); res.end(`<ul>${stored.map((x) => `<li>${x}</li>`).join("")}</ul>`); return; }
     res.writeHead(200); res.end("static"); // /safe ignores file
   });
@@ -464,8 +466,14 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
     const viaList = await validateClaim(xml("/xml-store", { readUrl: "/list" }), active);
     assert.equal(viaList.state, "proven", viaList.reason);
     assert.match(viaList.reason, /served at \/list/);
-    // The file's content now sits in the list: a second claim cannot tell its own read from the old one.
-    assert.match((await validateClaim(xml("/xml-store", { readUrl: "/list" }), active)).reason, /already served/);
+    // The file's content now sits in the list: a second claim is proven by the copy its own request adds.
+    const again = await validateClaim(xml("/xml-store", { readUrl: "/list" }), active);
+    assert.equal(again.state, "proven", again.reason);
+    // The same record served as JSON: the file's line ends are escaped inside the string.
+    const viaJson = await validateClaim(xml("/xml-store", { readUrl: "/list.json" }), active);
+    assert.equal(viaJson.state, "proven", viaJson.reason);
+    // A record that shows the file whatever is asked: the control adds a copy too.
+    assert.match((await validateClaim(xml("/xml-store-any", { readUrl: "/list" }), active)).reason, /already served/);
     assert.match((await validateClaim({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "POST", url: "/xml", body: "<r/>" } } }, active)).reason, /__FILE__/);
     const jump = await validateClaim({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "GET", url: "/jump?to=__FILE__" } } }, env);
     assert.equal(jump.state, "unproven", "the page a redirect leads to is not the request's answer");
