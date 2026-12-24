@@ -1003,7 +1003,7 @@ const exploreInjectionValidator: Validator = {
     // generic SQLi technique, not a signature for any target. First clean proof wins.
     try {
       const baseline = await fetchWith(baseVal);
-      const contexts: Array<{ t: string; f: string }> = [
+      const contexts: Array<{ t: string; f: string; cs?: boolean }> = [
         { t: `${baseVal}' OR '1'='1`, f: `${baseVal}' AND '1'='2` },           // string, single quote
         { t: `${baseVal}' OR 1=1-- `, f: `${baseVal}' AND 1=2-- ` },           // string, commented tail
         { t: `${baseVal}') OR ('1'='1`, f: `${baseVal}') AND ('1'='2` },       // one paren
@@ -1018,6 +1018,10 @@ const exploreInjectionValidator: Validator = {
         { t: `${baseVal}%' AND '1'='1`, f: `${baseVal}%' AND '1'='2` },
         { t: `${baseVal}%') AND 1=1-- `, f: `${baseVal}%') AND 1=2-- ` },
         { t: `${baseVal}%')) AND 1=1-- `, f: `${baseVal}%')) AND 1=2-- ` },
+        // The same conditions with lowercase operators, last: SQL reads both cases and was decided above, so a
+        // differential that only shows here comes from a query language whose operators are case-sensitive (XPath).
+        { t: `${baseVal}' or '1'='1`, f: `${baseVal}' and '1'='2`, cs: true },
+        { t: `${baseVal}" or "1"="1`, f: `${baseVal}" and "1"="2`, cs: true },
       ];
       let decided = false;
       for (const c of contexts) {
@@ -1034,6 +1038,9 @@ const exploreInjectionValidator: Validator = {
         // A bypass answers with a fresh session each time: there, TRUE asked again must still be accepted.
         const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? await fetchWith(c.t) : null;
         if (again && (r.kind === "sqli-boolean" ? !sameAnswer(truthy, again) : again.status !== truthy.status)) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
+        // An error text of a database is no proof of this other language: only its boolean answer is.
+        if (c.cs && r.verdict === "proven" && r.kind !== "sqli-boolean") continue;
+        if (c.cs && r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a query in ${pname} at ${pathOnly(url0)}: ${r.reason.replace("(1=1, 2=2)", "('1'='1', '2'='2')").replace("(1=2)", "('1'='2')")}. The conditions are evaluated with lowercase operators only (or, and): a query language whose operators are case-sensitive, such as XPath, or SQL behind a filter on uppercase keywords`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SQL injection in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !decided) { leads.push(r.reason); decided = true; }
       }

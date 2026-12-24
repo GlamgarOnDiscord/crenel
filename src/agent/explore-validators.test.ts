@@ -831,6 +831,40 @@ test("injection: markup reflected in an attribute is proven only when the quote 
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("injection: a query language with case-sensitive operators is proven by its lowercase conditions, and not called SQL", async () => {
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), v = u.searchParams.get("id") ?? "";
+    const send = (code: number, b: string) => { res.writeHead(code, { "content-type": "application/xml" }); res.end(b); };
+    const all = "<release>1.0</release><release>1.1</release><store><code>S-1</code></store>";
+    // //release[@id='<v>']: an XPath engine reads "or" and "and", and fails on "OR" and "AND".
+    if (u.pathname === "/release") {
+      const m = /^([^']*)'(.*)$/s.exec(v);
+      if (!m) return send(200, v === "1.0" ? "<release>1.0</release>" : "");
+      if (/\b(OR|AND)\b|--/.test(m[2]!)) return send(500, "Error processing request");
+      const c = /^ (or|and) '(\w+)'='(\w+)$/.exec(m[2]!);
+      if (!c) return send(500, "Error processing request");
+      const hit = m[1] === "1.0", cond = c[2] === c[3];
+      return send(200, (c[1] === "or" ? hit || cond : hit && cond) ? (c[1] === "or" && cond ? all : "<release>1.0</release>") : "");
+    }
+    // The value is looked up as a value; and a page that echoes it back.
+    if (u.pathname === "/lookup") return send(200, v === "1.0" ? "<release>1.0</release>" : "");
+    if (u.pathname === "/echo") return send(200, `<p>no release ${v.replace(/</g, "&lt;")}</p>`);
+    send(404, "");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-xp-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/release?id=1", param: "id" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /Injection into a query in id.*lowercase operators only/);
+    assert.doesNotMatch(v.reason, /^SQL injection/);
+    assert.equal((await validateClaim(claim("explore.injection", { url: "/lookup?id=1", param: "id" }), env)).state, "unproven");
+    assert.equal((await validateClaim(claim("explore.injection", { url: "/echo?id=1", param: "id" }), env)).state, "unproven");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("injection: a value evaluated as a server-side expression is proven by TRUE written twice and FALSE, a literal comparison is not", async () => {
   const rows = [{ owner: "ana", stocks: 10 }, { owner: "bob", stocks: 40 }, { owner: "cy", stocks: 70 }];
   let turn = 0;

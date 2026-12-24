@@ -913,7 +913,7 @@ export function lossStage(v: ClaimVerdict): string {
 const TARGET_WAIT_MS = 180_000;
 
 /** Most requests a claim's validator can send, reserved before it runs so a proof is never cut halfway. */
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 24, "weak-credential": 27, "error-disclosure": 2, "throttle-bypass": 60 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 48, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 24, "weak-credential": 27, "error-disclosure": 2, "throttle-bypass": 60 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {
