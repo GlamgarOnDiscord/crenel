@@ -23,7 +23,7 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 // Key shapes that are routinely PUBLIC in a browser context: proven only when liveness shows them usable.
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
-import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
@@ -967,7 +967,7 @@ const exploreInjectionValidator: Validator = {
         : tplOnly ? { url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: template!.replace('"__INJECT__"', JSON.stringify(value)), as: actor }
         : injectParam(base, inPath ? "path-segment" : d.param as string, value, where);
       const res = await send(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
-      return { status: res.status, body: res.body, contentType: res.headers.get("content-type") ?? "" };
+      return { status: res.status, body: res.body, contentType: res.headers.get("content-type") ?? "", csp: res.headers.get("content-security-policy") };
     };
     const ev = (what: string): Evidence => ({ request: `${tplOnly ? (typeof d.method === "string" ? d.method : "POST") : (base.method ?? "GET")} ${pathOnly(url0)} (${tplOnly ? template : `${pname}=…`})`, response: what });
     const leads: string[] = [];
@@ -1031,7 +1031,7 @@ const exploreInjectionValidator: Validator = {
         if (truthy.status === falsy.status && truthy.body === falsy.body) continue;
         const r = expressionOracle({ truthy, truthy2: await fetchWith(cond("||", "2", "2")), falsy });
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: ${r.reason}: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev(r.reason), ceiling: "high" };
-        if (r.verdict === "lead") leads.push(`expression: ${r.reason}`);
+        if (r.verdict === "lead" && !leads.some((l) => l.startsWith("expression: "))) leads.push(`expression: ${r.reason}`);
       }
     } catch (e) { leads.push(`expression probe failed: ${(e as Error).message}`); }
 
@@ -1039,8 +1039,18 @@ const exploreInjectionValidator: Validator = {
     let reflected: ClaimVerdict | null = null;
     try {
       const t = nonce(pname);
-      const res = await fetchWith(`<svg/onload=1>${t}`);
-      const r = xssOracle({ token: t, body: res.body, status: res.status });
+      let res = await fetchWith(`<svg/onload=1>${t}`);
+      let r = xssOracle({ token: t, body: res.body, status: res.status });
+      // Reflected inside a quoted attribute: the same markup behind that quote and a closing bracket. If the quote
+      // gets through, the markup lands in the page; if it is escaped, the value stays a string.
+      if (r.kind === "xss-attribute" && r.quote) {
+        const t2 = nonce(pname + "q");
+        const res2 = await fetchWith(`${r.quote}><svg/onload=1>${t2}`);
+        const r2 = xssOracle({ token: t2, body: res2.body, status: res2.status });
+        if (r2.verdict === "proven") { res = res2; r = { ...r2, reason: `the value closes the ${r.quote === '"' ? "double" : "single"}-quoted attribute it is reflected in, and the injected markup lands in the page unescaped` }; }
+      }
+      // A policy that forbids inline script keeps this markup from running: what is left is an injection of markup.
+      if (r.verdict === "proven" && cspForbidsInline(res.csp)) r = { verdict: "lead", kind: "xss-csp", reason: "the markup is reflected unescaped, but the page's Content-Security-Policy forbids inline script: a browser would not run it, an exploit needs a script from a source the policy allows" };
       // Only an HTML/XML context executes markup: reflected markup inside a JSON or
       // plain-text response is not XSS. Unknown/empty content-type stays trusted.
       const htmlCtx = !res.contentType || /html|xhtml|\bxml\b|xml;/i.test(res.contentType);
@@ -1264,6 +1274,7 @@ const exploreStoredXssValidator: Validator = {
     try { await sendAs(sReq, actor, env, resolveExploreUrl(sReq.url, env.stagingUrl) ?? sUrl); } catch (e) { return no(`store request failed: ${(e as Error).message}`); }
     let body: string;
     let ctype = "";
+    let csp: string | null = null;
     try {
       const rReq: ExploreRequest = typeof d.retrieveGql === "string"
         ? { url: d.retrieveUrl, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: d.retrieveGql }), as: actor }
@@ -1271,8 +1282,11 @@ const exploreStoredXssValidator: Validator = {
       const res = await sendAs(rReq, actor, env, rUrl);
       body = res.body;
       ctype = res.headers.get("content-type") ?? "";
+      csp = res.headers.get("content-security-policy");
     } catch (e) { return no(`retrieve request failed: ${(e as Error).message}`); }
     let r = xssOracle({ token: t, body, status: 200 });
+    // As for reflected XSS: a policy that forbids inline script keeps the stored markup from running.
+    if (r.verdict === "proven" && cspForbidsInline(csp)) r = { verdict: "lead", kind: "xss-csp", reason: "the stored markup is served unescaped, but the page's Content-Security-Policy forbids inline script: a browser would not run it" };
     // As for reflected XSS: only an HTML context runs markup. Stored markup served inside JSON is what a page may
     // later render unescaped, which this validator cannot see: a lead.
     if (r.verdict === "proven" && ctype && !/html|xhtml|\bxml\b|xml;/i.test(ctype)) {

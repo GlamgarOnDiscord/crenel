@@ -21,7 +21,7 @@
 import { createHash } from "node:crypto";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-export type InjVerdict = { verdict: "proven" | "lead" | "denied"; kind: string; reason: string };
+export type InjVerdict = { verdict: "proven" | "lead" | "denied"; kind: string; reason: string; /** xss-attribute: the quote that encloses the reflected value. */ quote?: string };
 
 /** A short, unique, URL-safe token to tie a probe to its response. */
 export function nonce(seed = ""): string {
@@ -44,6 +44,39 @@ const SHELL_DIAGNOSTIC = /(?:\/[\w.\/-]*\/)?\b(?:ba|da|k|z|a)?sh: ?(?:-c: )?(?:l
 export const withoutShellDiagnostics = (body: string): string => body.replace(SHELL_DIAGNOSTIC, " ");
 
 /* ---------------- reflected XSS ---------------- */
+/**
+ * The quote that encloses position `at` when it falls inside a quoted attribute value of a tag, else null (text,
+ * an unquoted attribute, a script, a comment). There, markup is a string: it runs only if the quote itself gets
+ * through. One pass over the page before `at`; comments and the text of script and style elements are skipped. Pure.
+ */
+export function attributeQuote(body: string, at: number): string | null {
+  let q: string | null = null, inTag = false, name = "";
+  for (let i = 0; i < at; i++) {
+    const c = body[i]!;
+    if (!inTag) {
+      if (c !== "<") continue;
+      if (body.startsWith("<!--", i)) { const end = body.indexOf("-->", i + 4); if (end < 0 || end >= at) return null; i = end + 2; continue; }
+      const m = /^<\/?([a-zA-Z][\w:-]*)/.exec(body.slice(i, i + 40));
+      if (m) { inTag = true; name = body[i + 1] === "/" ? "" : m[1]!.toLowerCase(); i += m[0].length - 1; }
+    } else if (q) { if (c === q) q = null; }
+    else if (c === '"' || c === "'") q = c;
+    else if (c === ">") {
+      inTag = false;
+      if (name === "script" || name === "style") { const end = body.toLowerCase().indexOf(`</${name}`, i); if (end < 0 || end >= at) return null; i = end - 1; }
+    }
+  }
+  return inTag ? q : null;
+}
+
+/** True when a Content-Security-Policy keeps a browser from running inline script (an event handler, a script
+ *  element written in the page): it restricts scripts and does not allow 'unsafe-inline'. Pure. */
+export function cspForbidsInline(csp: string | null | undefined): boolean {
+  if (!csp) return false;
+  const dirs = new Map(csp.split(";").map((d) => d.trim().split(/\s+/)).filter((d) => d[0]).map((d) => [d[0]!.toLowerCase(), d.slice(1).map((x) => x.toLowerCase())] as const));
+  const src = dirs.get("script-src-attr") ?? dirs.get("script-src") ?? dirs.get("default-src");
+  return !!src && !src.includes("'unsafe-inline'");
+}
+
 // payload the validator should send: `<svg/onload=1>${token}` (angle brackets matter).
 export function xssOracle(input: { token: string; body: string; status: number }): InjVerdict {
   const { token, body } = input;
@@ -52,6 +85,11 @@ export function xssOracle(input: { token: string; body: string; status: number }
   // Only what the payload itself carries: a page's own inline SVG (`"><svg viewBox…`) is not our markup.
   const rawForms = [`<svg/onload=1>${token}`, `<svg/onload=1>`, `<script>${token}`];
   if (rawForms.some((f) => body.includes(f))) {
+    // Every copy of the markup sits inside a quoted attribute value: a string there, not an element.
+    const form = rawForms.find((f) => body.includes(f))!;
+    const quotes: Array<string | null> = [];
+    for (let i = body.indexOf(form); i >= 0; i = body.indexOf(form, i + 1)) quotes.push(attributeQuote(body, i));
+    if (quotes.every((x) => x)) return { verdict: "lead", kind: "xss-attribute", quote: quotes[0]!, reason: `the markup is reflected unescaped, but inside an attribute value in ${quotes[0] === '"' ? "double" : "single"} quotes: it is a string there unless the quote itself gets through` };
     return { verdict: "proven", kind: "xss", reason: "the injected markup is reflected unescaped (HTML context)" };
   }
   // Reflected but the angle brackets were encoded -> not exploitable as-is.
@@ -122,7 +160,7 @@ export function expressionOracle(input: { truthy: { status: number; body: string
   const same = (a: { status: number; body: string }, b: { status: number; body: string }) => a.status === b.status && (a.body === b.body || lines(a.body) === lines(b.body));
   if (same(truthy, falsy)) return { verdict: "denied", kind: "expression", reason: "no differential between TRUE and FALSE conditions" };
   if (truthy.status < 200 || truthy.status >= 300 || !truthy.body.trim()) return { verdict: "lead", kind: "expression", reason: `TRUE and FALSE differ but TRUE is not a served page (HTTP ${truthy.status}): review by hand` };
-  if (!same(truthy, truthy2)) return { verdict: "lead", kind: "expression", reason: "TRUE and FALSE differ, but TRUE written another way differs too: the value is echoed or compared as text" };
+  if (!same(truthy, truthy2)) return { verdict: "denied", kind: "expression", reason: "TRUE and FALSE differ, but TRUE written another way differs too: the value is echoed or compared as text" };
   return { verdict: "proven", kind: "expression-boolean", reason: "two differently written TRUE conditions joined with || give the same response while a FALSE one joined with && differs" };
 }
 

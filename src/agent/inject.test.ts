@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle } from "./inject.js";
+import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce, expressionOracle, attributeQuote, cspForbidsInline } from "./inject.js";
 
 test("nonce is unique and url-safe", () => {
   const a = nonce("x"), b = nonce("x");
@@ -170,10 +170,41 @@ test("expression: TRUE written twice the same and FALSE different is proven, wha
 
 test("expression: an echoed value, an error page as TRUE, or no differential never prove", () => {
   const echo = (v: string) => ({ status: 200, body: `no result for ${v}` });
-  assert.equal(expressionOracle({ truthy: echo("1' || '1'=='1"), truthy2: echo("1' || '2'=='2"), falsy: echo("1' && '1'=='2") }).verdict, "lead");
+  assert.equal(expressionOracle({ truthy: echo("1' || '1'=='1"), truthy2: echo("1' || '2'=='2"), falsy: echo("1' && '1'=='2") }).verdict, "denied");
   assert.equal(expressionOracle({ truthy: { status: 200, body: "same" }, truthy2: { status: 200, body: "same" }, falsy: { status: 200, body: "same" } }).verdict, "denied");
   assert.equal(expressionOracle({ truthy: { status: 500, body: "boom" }, truthy2: { status: 500, body: "boom" }, falsy: { status: 200, body: "ok" } }).verdict, "lead");
   assert.equal(expressionOracle({ truthy: { status: 200, body: " " }, truthy2: { status: 200, body: " " }, falsy: { status: 404, body: "x" } }).verdict, "lead");
   // Another set of lines is not another order.
-  assert.equal(expressionOracle({ truthy: { status: 200, body: "a\nb" }, truthy2: { status: 200, body: "a\nc" }, falsy: { status: 200, body: "" } }).verdict, "lead");
+  assert.equal(expressionOracle({ truthy: { status: 200, body: "a\nb" }, truthy2: { status: 200, body: "a\nc" }, falsy: { status: 200, body: "" } }).verdict, "denied");
+});
+
+test("attributeQuote: a value inside a quoted attribute, and nowhere else", () => {
+  const at = (b: string) => attributeQuote(b, b.indexOf("HERE"));
+  assert.equal(at(`<input name="q" value="HERE">`), '"');
+  assert.equal(at(`<a title='x' href='HERE'>`), "'");
+  assert.equal(at(`<p>it's "HERE"</p>`), null, "quotes in text are text");
+  assert.equal(at(`<input value="a"> HERE`), null);
+  assert.equal(at(`<input value=HERE>`), null, "an unquoted value ends at the first bracket");
+  assert.equal(at(`<script>var a = "<b"; var t = 'x';</script><p>HERE</p>`), null, "a script's text is not markup");
+  assert.equal(at(`<!-- don't --><p>HERE</p>`), null, "nor is a comment");
+  assert.equal(at(`<input value="&quot;>HERE">`), '"', "an escaped quote does not close the value, and a bracket inside it does not close the tag");
+  assert.equal(at(`<input value="">HERE">`), null, "a real quote does");
+});
+
+test("xss: markup reflected only inside a quoted attribute is a lead that names the quote", () => {
+  const t = "tok1", m = `<svg/onload=1>${t}`;
+  const r = xssOracle({ token: t, body: `<form><input name="q" value="${m}"></form>`, status: 200 });
+  assert.equal(r.verdict, "lead"); assert.equal(r.kind, "xss-attribute"); assert.equal(r.quote, '"');
+  // One copy in the page's text is enough.
+  assert.equal(xssOracle({ token: t, body: `<input value="${m}"><p>You searched ${m}</p>`, status: 200 }).verdict, "proven");
+});
+
+test("cspForbidsInline: a script policy without 'unsafe-inline', read from the directive that governs handlers", () => {
+  assert.equal(cspForbidsInline("script-src 'self' https://cdn.example.test"), true);
+  assert.equal(cspForbidsInline("default-src 'self'"), true);
+  assert.equal(cspForbidsInline("script-src 'self' 'unsafe-inline'"), false);
+  assert.equal(cspForbidsInline("default-src 'none'; script-src 'unsafe-inline'"), false);
+  assert.equal(cspForbidsInline("script-src 'unsafe-inline'; script-src-attr 'none'"), true);
+  assert.equal(cspForbidsInline("img-src 'self'; frame-ancestors 'none'"), false, "a policy that says nothing of scripts");
+  assert.equal(cspForbidsInline(null), false); assert.equal(cspForbidsInline(""), false);
 });

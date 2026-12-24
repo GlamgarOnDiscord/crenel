@@ -697,6 +697,38 @@ test("redirect: a route that redirects to the ?next= value is proven; one that i
   }
 });
 
+test("injection: markup reflected in an attribute is proven only when the quote gets through, and never under a policy that forbids inline script", async () => {
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), q = u.searchParams.get("q") ?? "";
+    const html = (b: string, h: Record<string, string> = {}) => { res.writeHead(200, { "content-type": "text/html", ...h }); res.end(b); };
+    // The value goes back into the field as it came.
+    if (u.pathname === "/field") return html(`<form><input name="q" value="${q}"></form>`);
+    // The quotes are escaped, the brackets are not: the value never leaves the attribute.
+    if (u.pathname === "/field-quoted") return html(`<form><input name="q" value="${q.replace(/"/g, "&quot;")}"></form>`);
+    // Reflected in the page's text, under a policy that runs no inline script; and under one that does.
+    if (u.pathname === "/policy") return html(`<p>${q}</p>`, { "content-security-policy": "script-src 'self'" });
+    if (u.pathname === "/policy-inline") return html(`<p>${q}</p>`, { "content-security-policy": "script-src 'self' 'unsafe-inline'" });
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-attr-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const at = (path: string) => validateClaim(claim("explore.injection", { url: `${path}?q=1`, param: "q" }), env);
+    const field = await at("/field");
+    assert.equal(field.state, "proven", field.reason);
+    assert.match(field.reason, /closes the double-quoted attribute/);
+    const quoted = await at("/field-quoted");
+    assert.equal(quoted.state, "unproven", quoted.reason);
+    assert.match(quoted.reason, /inside an attribute value/);
+    const policy = await at("/policy");
+    assert.equal(policy.state, "unproven", policy.reason);
+    assert.match(policy.reason, /Content-Security-Policy forbids inline script/);
+    assert.equal((await at("/policy-inline")).state, "proven");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("injection: a value evaluated as a server-side expression is proven by TRUE written twice and FALSE, a literal comparison is not", async () => {
   const rows = [{ owner: "ana", stocks: 10 }, { owner: "bob", stocks: 40 }, { owner: "cy", stocks: 70 }];
   let turn = 0;
