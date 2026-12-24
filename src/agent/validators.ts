@@ -26,6 +26,7 @@ import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
 import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, withoutEcho, volatileMarks, steady, type Volatile, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { crossSiteCookies, forgedText, forgedUrl, forgedFields, csrfOracle, FOREIGN_ORIGIN, type Read as CsrfRead } from "./csrf.js";
+import { cookieHeader, fixationOracle, heldCookies, readerOf, type Jar, type Page } from "./fixation.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, loginTells, answeredAsAccepted, answeredAsRefused, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
@@ -2661,6 +2662,72 @@ const exploreFlagValidator: Validator = {
   },
 };
 
+/* ---------------- explore.session-fixation ---------------- */
+// A session identifier that survives the login (fixation.ts). The validator takes the cookie a visitor is given
+// before signing in, has the account log in with it, and presents it again, alone and unchanged: proven when it
+// then reads a page only the account reads as the account does. Controls: that cookie before the login, and
+// another visitor's cookie after it, both read the page as visitors. Nothing comes from the model but the account
+// and the page. Sends a login: active mode, the staging origin only.
+const exploreFixationValidator: Validator = {
+  class: "explore.session-fixation",
+  name: "session fixation (a visitor's cookie followed through the account's login, with two visitor controls)",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; as?: unknown };
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    const actor = parseActor(d.as) ?? "a";
+    if (actor === "anon") return no('need detail.as: the declared account that logs in ("a", "b" or "c")');
+    if (typeof d.url !== "string") return no("need detail.url: a page only the signed-in account reads (its profile, its dashboard)");
+    if (!env.scope.allowActiveTesting) return no("this proof sends a login: needs allowActiveTesting");
+    const A = actor.toUpperCase();
+    const acct = ((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: LoginSpec; marker?: string } | undefined;
+    const spec = acct?.login;
+    if (!spec?.url) return no(`account ${A} declares no login flow (accounts.${actor}.login): there is no login to follow a cookie through`);
+    const username = spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username, pw = declaredPassword(env.options, actor);
+    if (!username || !pw) return no(`account ${A}'s username or password is not set`);
+    const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
+    const at = loginUrl(ctx, spec), url = resolveExploreUrl(d.url, env.stagingUrl);
+    if (!url || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin || new URL(at).origin !== new URL(url).origin) return no("the page and the login are read only on the declared stagingUrl's origin");
+    const header = cookieHeader;
+    // What a visitor holds before signing in: the cookies of the home page then of the login page, as a browser
+    // that walks to the form keeps them, and only those it would send to the login and to the page alike.
+    const visit = async (): Promise<Jar> => {
+      const jar: Jar = new Map();
+      for (const start of [env.stagingUrl!, at]) {
+        // One redirect is walked by hand, on the same origin: a cookie set by the answer that redirects is kept.
+        for (let u = start, hop = 0; hop < 2; hop++) {
+          const r = await safeFetch(u, env.scope, { method: "GET", headers: jar.size ? { cookie: header(jar) } : {}, followRedirects: false, maxBytes: 64 * 1024 });
+          heldCookies(r.headers.getSetCookie(), u, [at, url], jar);
+          const to = r.status >= 300 && r.status < 400 ? r.headers.get("location") : null, next = to ? new URL(to, u) : null;
+          if (!next || next.origin !== new URL(start).origin) break;
+          u = next.href;
+        }
+      }
+      return jar;
+    };
+    const page = async (cookie: string): Promise<Page> => { const r = await safeFetch(url, env.scope, { method: "GET", headers: { cookie }, followRedirects: false, maxBytes: 512 * 1024 }); return { status: r.status, location: r.headers.get("location") ?? undefined, body: r.body }; };
+    const mine = async (): Promise<Page> => { const r = await sendAs({ url, method: "GET" }, actor, env, url, undefined, false); return { status: r.status, location: r.headers.get("location") ?? undefined, body: r.body }; };
+    try {
+      const fixed = await visit(), stranger = await visit();
+      if (!header(fixed) || !header(stranger)) return no(`neither the home page nor ${pathOnly(at)} gives a visitor a cookie it would bring to the login and to ${pathOnly(url)}: there is no identifier to follow`);
+      const before = await page(header(fixed)), strangerBefore = await page(header(stranger));
+      const reader = readerOf([await mine(), await mine()], [before, strangerBefore], [username, ...(acct?.marker ? [acct.marker] : [])]);
+      if (!reader) return no(`${pathOnly(url)} is answered alike to account ${A} and to a visitor, or shows the account no name of its own that a visitor does not see: give a page only the signed-in account reads and that names it`);
+      // The account logs in with the visitor's cookie in its browser, which then holds whatever the login set over it.
+      const login = await loginAttempt(ctx, spec, username, pw, process.env, header(fixed));
+      // A session the client holds as a token is not an identifier a visitor's browser carries: nothing to fix.
+      if (login.session?.token && !login.session.cookie) return refute(no(`account ${A}'s session is a token its client holds, not a cookie: a visitor's cookie does not become it`), true);
+      const victim = await page(header(heldCookies(login.setCookie, at, [url], new Map(fixed))));
+      const attacker = await page(header(fixed));
+      const other = await page(header(stranger));
+      const r = fixationOracle({ before: reader(before), victim: reader(victim), attacker: reader(attacker), other: reader(other) });
+      const names = [...new Set([...fixed.values()].map((c) => c.name))].join(", "), renewed = [...heldCookies(login.setCookie, at, [url])].filter(([k, c]) => fixed.has(k) && fixed.get(k)!.value !== c.value).map(([, c]) => c.name);
+      const evidence: Evidence = { request: `POST ${pathOnly(at)} as account ${A} with a visitor's cookie (${names}), then GET ${pathOnly(url)} with that cookie alone`, response: `HTTP ${attacker.status}${attacker.location ? ` -> ${attacker.location}` : ""}: read as ${reader(attacker) === "account" ? `account ${A}` : reader(attacker) === "visitor" ? "a visitor" : "neither"}`, control: `before the login the same cookie got HTTP ${before.status}; another visitor's cookie gets HTTP ${other.status} after it` };
+      if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Session fixation at ${pathOnly(at)}: the login keeps the identifier a visitor already had (${names}); ${r.reason}. The session opened for the proof stays open until it expires`, evidence, ceiling: "medium" };
+      return refute(no(`${r.reason}${r.verdict === "refuted" && renewed.length ? ` (${renewed.join(", ")} changed)` : ""}`, evidence), r.verdict === "refuted");
+    } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+  },
+};
+
 /* ---------------- explore.csrf ---------------- */
 // A write a page of another site can make a signed-in browser send (csrf.ts). The validator logs the account in
 // to read the attributes of its session cookies, then sends the write twice as a foreign page would: with no
@@ -2897,7 +2964,7 @@ const exploreWeakCredentialValidator: Validator = {
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator, exploreFixationValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 

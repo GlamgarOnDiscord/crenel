@@ -67,6 +67,31 @@ function fixture() {
         if (u.pathname === "/policy-page-session" && given.length < 8) return res.end(`<form><p class="note">Eight characters or more</p>${field}</form>`);
         return res.end(`<form><p class="err">Invalid username or password</p>${field}</form>`);
       }
+      // A visitor is given a cookie before signing in. /kept-session signs the account in under that same cookie;
+      // /form-session (below) gives the session a new one. /greeting and /about answer 200 to everyone, the first
+      // with another page for a signed-in account.
+      const visitor = /(?:^|; )sid=([^;]+)/.exec(req.headers.cookie ?? "")?.[1];
+      // /split-session: the visitor's cookie comes from the home page, on the answer that redirects to the form, and
+      // the form's own page gives only a form token. The login keeps the cookie it is sent, as /kept-session does.
+      if (u.pathname === "/" && req.method === "GET") { res.writeHead(302, { location: "/split-session", ...(visitor ? {} : { "set-cookie": `sid=v${Math.random().toString(36).slice(2)}; Path=/` }) }); return res.end(); }
+      if (u.pathname === "/split-session" && req.method === "GET") { res.writeHead(200, { "set-cookie": `form=f${Math.random().toString(36).slice(2)}; Path=/split-session` }); return res.end("<form>sign in</form>"); }
+      if (u.pathname === "/split-session" && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = f.get("username") ?? "", ok = pw[user] !== undefined && f.get("password") === pw[user];
+        const sid = visitor ?? `s${Math.random().toString(36).slice(2)}`;
+        if (ok) issued.set(sid, ids[user]!);
+        res.writeHead(302, { location: ok ? "/home" : u.pathname, ...(visitor ? {} : { "set-cookie": `sid=${sid}; Path=/` }) });
+        return res.end();
+      }
+      if ((u.pathname === "/kept-session" || u.pathname === "/form-session") && req.method === "GET") { res.writeHead(200, visitor ? {} : { "set-cookie": `sid=v${Math.random().toString(36).slice(2)}; Path=/` }); return res.end("<form>sign in</form>"); }
+      if (u.pathname === "/kept-session" && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = f.get("username") ?? "";
+        const ok = pw[user] !== undefined && f.get("password") === pw[user], sid = visitor ?? `s${Math.random().toString(36).slice(2)}`;
+        if (ok) issued.set(sid, ids[user]!);
+        res.writeHead(302, { location: ok ? "/home" : u.pathname, ...(visitor ? {} : { "set-cookie": `sid=${sid}; Path=/` }) });
+        return res.end();
+      }
+      if (u.pathname === "/greeting") { res.writeHead(200, { "content-type": "text/html" }); return res.end(who ? `<nav>Signed in as ${Object.keys(ids).find((k) => ids[k] === who)} <a href="/logout">Log out</a></nav><i>${Math.random().toString(36).slice(2)}</i>` : `<form>Please sign up or come back</form><i>${Math.random().toString(36).slice(2)}</i>`); }
+      if (u.pathname === "/about") { res.writeHead(200, { "content-type": "text/html" }); return res.end("<h1>About</h1>"); }
       // Form logins whose session cookie says when a browser may send it from another site.
       const ss = /^\/(strict|lax|none)-session$/.exec(u.pathname);
       if (ss && req.method === "POST") {
@@ -101,6 +126,7 @@ function fixture() {
       // An account page and its form, as a server-rendered site has them: the account is named by an id in the body,
       // and every answer is a 200 page. /account-form takes any id, /safe-account-form only the sender's own, and
       // /all-account-form sets every account's password whatever the id.
+      if (u.pathname === "/me-named") { res.writeHead(who ? 200 : 401, { "content-type": "text/html" }); return res.end(who ? `<h1>Account of ${Object.keys(ids).find((k) => ids[k] === who)}</h1>` : "sign in"); }
       if (u.pathname === "/me-form") { res.writeHead(who ? 200 : 401, { "content-type": "text/html" }); return res.end(who ? `<form><input type="hidden" name="id" value="${who}"><input type="password" name="password"></form>` : "sign in"); }
       const af = /^\/(account-form|safe-account-form|all-account-form)$/.exec(u.pathname);
       if (af && req.method === "POST") {
@@ -463,6 +489,44 @@ test("csrf: a write the session cookie alone carries from another site is proven
     assert.match((await validateClaim(note("/notes", { as: "anon" }), form)).reason, /need detail\.as/);
   });
   await withFixture(async (env) => { assert.match((await validateClaim(claim("explore.csrf", { url: "/notes", body: { text: "__UNIQUE__" }, readUrl: "/notes", as: "b" }), formLoginAt(env, "/form-session"))).reason, /allowActiveTesting/); }, false);
+});
+
+test("session-fixation: a visitor's cookie that the login turns into the account's session is proven, with its controls", async () => {
+  await withFixture(async (env) => {
+    const kept = formLoginAt(env, "/kept-session"), renewed = formLoginAt(env, "/form-session");
+    const byStatus = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-named" }), kept);
+    assert.equal(byStatus.state, "proven", byStatus.reason);
+    assert.match(byStatus.reason, /keeps the identifier a visitor already had \(sid\)/);
+    // The same on a page that answers 200 to everyone: its words tell the account from a visitor.
+    const byWords = await validateClaim(claim("explore.session-fixation", { as: "a", url: "/greeting" }), kept);
+    assert.equal(byWords.state, "proven", byWords.reason);
+    // The cookie comes from the home page, set by the answer that redirects; the login page adds one that never
+    // leaves its own path. The proof follows the first and leaves the second at home.
+    const split = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-named" }), formLoginAt(env, "/split-session"));
+    assert.equal(split.state, "proven", split.reason);
+    assert.match(split.reason, /already had \(sid\)/);
+    // A login that gives the session a new identifier: a negative result.
+    const safe = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-named" }), renewed);
+    assert.equal(safe.state, "unproven", safe.reason);
+    assert.equal(safe.refuted, true);
+    assert.match(safe.reason, /another identifier \(sid changed\)/);
+    // A page the account alone reads but that names nobody: the session behind the cookie could be anyone's.
+    const unnamed = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-form" }), kept);
+    assert.equal(unnamed.state, "unproven");
+    assert.match(unnamed.reason, /no name of its own/);
+    assert.equal(unnamed.refuted, undefined);
+    // A page that says the same to everyone tells nothing.
+    const blind = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/about" }), kept);
+    assert.match(blind.reason, /answered alike/);
+    assert.equal(blind.refuted, undefined);
+    // The default login returns a token: the visitor's cookie is not what the session rides on.
+    const token = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-named" }), env);
+    assert.match(token.reason, /session is a token its client holds/);
+    assert.equal(token.refuted, true);
+    assert.match((await validateClaim(claim("explore.session-fixation", { as: "anon", url: "/me-named" }), kept)).reason, /need detail\.as/);
+    assert.match((await validateClaim(claim("explore.session-fixation", { as: "b" }), kept)).reason, /need detail\.url/);
+  });
+  await withFixture(async (env) => { assert.match((await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me-named" }), formLoginAt(env, "/kept-session"))).reason, /allowActiveTesting/); }, false);
 });
 
 test("csrf: SameSite and a bearer session decide what a browser sends from another site", async () => {
