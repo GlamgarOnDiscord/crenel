@@ -45,7 +45,7 @@ import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCred
 import { takeoverOracle } from "./takeover.js";
 import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
-import { redirectOracle, type RedirectResp } from "./redirect.js";
+import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
 
@@ -516,13 +516,15 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   if (actor && actor !== "anon") await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl);
   const token = actorToken(env.options, actor);
   if (actor && actor !== "anon" && !actorCred(env.options, actor)) throw new Error(`no session for account ${actor.toUpperCase()}`);
-  env.onActor?.(actor ?? "anon");
   // A login that set a cookie next to its bearer needs both: the same session carries them together.
   const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url, env.stagingUrl) : undefined;
   // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
   const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
-  return safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) });
+  const res = await safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) });
+  // Told once the request was answered: a replay that was refused or failed went out as nobody.
+  env.onActor?.(actor ?? "anon");
+  return res;
 }
 
 const isReadRequest = (r: ExploreRequest, url: string) => {
@@ -967,14 +969,18 @@ const exploreInjectionValidator: Validator = {
     const tplOnly = !gql && !hasParam && !!template;
     // Once a rate limiter has answered, the probes stop: more of them tell nothing and feed the limiter.
     let limited = 0;
-    const fetchWith = async (value: string) => {
+    const probe = async (req: ExploreRequest, url: string) => {
       if (limited) throw new Error("rate limited");
+      const res = await send(req, actor, env, url);
+      const retryAfter = res.headers.has("retry-after");
+      if (rateLimited({ status: res.status, retryAfter })) limited = res.status;
+      return { status: res.status, body: res.body, retryAfter, contentType: res.headers.get("content-type") ?? "", csp: res.headers.get("content-security-policy") };
+    };
+    const fetchWith = async (value: string) => {
       const req = gql ? { ...injectGraphql(d.url as string, gql, value), as: actor }
         : tplOnly ? { url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: template!.replace('"__INJECT__"', JSON.stringify(value)), as: actor }
         : injectParam(base, inPath ? "path-segment" : d.param as string, value, where);
-      const res = await send(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
-      if (rateLimited(res)) limited = res.status;
-      return { status: res.status, body: res.body, contentType: res.headers.get("content-type") ?? "", csp: res.headers.get("content-security-policy") };
+      return probe(req, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
     };
     const ev = (what: string): Evidence => ({ request: `${tplOnly ? (typeof d.method === "string" ? d.method : "POST") : (base.method ?? "GET")} ${pathOnly(url0)} (${tplOnly ? template : `${pname}=…`})`, response: what });
     const leads: string[] = [];
@@ -985,7 +991,7 @@ const exploreInjectionValidator: Validator = {
     if (template) {
       try {
         const sub = (v: unknown) => template.replace('"__INJECT__"', JSON.stringify(v));
-        const jtSend = async (v: unknown) => { const res = await send({ url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: sub(v), as: actor }, actor, env, url0); return { status: res.status, body: res.body }; };
+        const jtSend = (v: unknown) => probe({ url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: sub(v), as: actor }, url0);
         const r = nosqlOracle({ baseline: await jtSend(baseVal), truthy: await jtSend({ $ne: imp0 }), falsy: await jtSend({ $in: [] }) });
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (JSON body template, {$ne} vs {$in: []}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead") leads.push(`nosql template: ${r.reason}`);
@@ -1025,7 +1031,9 @@ const exploreInjectionValidator: Validator = {
         }
         // A boolean proof must be stable: TRUE asked again, after FALSE, answers as it first did. A limiter or a
         // state change that sets in between two probes reads as a differential.
-        if (r.verdict === "proven" && r.kind === "sqli-boolean" && !sameAnswer(truthy, await fetchWith(c.t))) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
+        // A bypass answers with a fresh session each time: there, TRUE asked again must still be accepted.
+        const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? await fetchWith(c.t) : null;
+        if (again && (r.kind === "sqli-boolean" ? !sameAnswer(truthy, again) : again.status !== truthy.status)) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SQL injection in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !decided) { leads.push(r.reason); decided = true; }
       }
@@ -1106,7 +1114,7 @@ const exploreInjectionValidator: Validator = {
     if (gql === null && hasParam && !inPath) {
       const imp = `crenel-${nonce(pname)}`;
       if (where !== "json") {
-        const opSend = async (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); const res = await send({ ...req, as: actor }, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); return { status: res.status, body: res.body }; };
+        const opSend = (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); return probe({ ...req, as: actor }, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); };
         try {
           const r = nosqlOracle({ baseline: await fetchWith(baseVal), truthy: await opSend("$ne"), falsy: await opSend("$eq") });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (${where} operators ${pname}[$ne] vs ${pname}[$eq]=<fresh nonce>): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
@@ -1116,7 +1124,7 @@ const exploreInjectionValidator: Validator = {
         // Keep the other fields of the model's body; only the parameter becomes an operator object.
         let obj: Record<string, unknown> = {};
         if (typeof d.body === "string") { try { const p = JSON.parse(d.body); if (p && typeof p === "object" && !Array.isArray(p)) obj = p as Record<string, unknown>; } catch { /* fresh */ } }
-        const jSend = async (v: unknown) => { const res = await send({ url: d.url as string, method: base.method, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...obj, [d.param as string]: v }), as: actor }, actor, env, url0); return { status: res.status, body: res.body }; };
+        const jSend = (v: unknown) => probe({ url: d.url as string, method: base.method, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...obj, [d.param as string]: v }), as: actor }, url0);
         try {
           const r = nosqlOracle({ baseline: await jSend(baseVal), truthy: await jSend({ $ne: imp }), falsy: await jSend({ $in: [] }) });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (JSON operators {$ne} vs {$in: []}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
@@ -1905,7 +1913,7 @@ const exploreUserEnumValidator: Validator = {
       const dot = field!.lastIndexOf(".");
       return { url: d.url as string, method, headers: { "content-type": "application/json" }, body: JSON.stringify(setPath(setPath({}, field!, user), dot > 0 ? `${field!.slice(0, dot)}.password` : "password", pass)) };
     };
-    const send = async (user: string) => { const r = await sendAs(build(user), "anon", env, resolveExploreUrl(build(user).url, env.stagingUrl) ?? url0); return { status: r.status, body: r.body }; };
+    const send = async (user: string) => { const r = await sendAs(build(user), "anon", env, resolveExploreUrl(build(user).url, env.stagingUrl) ?? url0); return { status: r.status, body: r.body, retryAfter: r.headers.has("retry-after") }; };
     let rE, rA1, rA2;
     try {
       rE = await send(existing); rA1 = await send(a1);
@@ -2273,7 +2281,7 @@ const exploreRedirectValidator: Validator = {
     let v = redirectOracle({ reqUrl: u1, s1, r1, s2, r2 });
     // A route that writes the scheme itself ("http://" + value) redirects to a bare host and mangles a full URL:
     // the same two sentinels, sent as hosts alone, with the same oracle.
-    if (v.verdict === "denied" && [r1, r2].every((r) => r.status >= 300 && r.status < 400)) {
+    if (v.verdict === "denied" && redirectHost(r1, u1) !== null && redirectHost(r2, u2) !== null) {
       const b1 = inject(s1, true), b2 = inject(s2, true);
       if (b1 && b2) {
         try { r1 = await probe(b1); r2 = await probe(b2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }

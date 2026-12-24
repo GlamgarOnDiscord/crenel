@@ -211,13 +211,15 @@ test("cspForbidsInline: a script policy without 'unsafe-inline', read from the d
 
 test("differentials: an answer from a rate limiter is never a FALSE condition", () => {
   const page = { status: 200, body: '{"rows":[1,2]}' }, none = { status: 200, body: '{"rows":[]}' };
-  for (const limited of [{ status: 429, body: "Too Many Requests" }, { status: 503, body: "" }]) {
+  for (const limited of [{ status: 429, body: "Too Many Requests" }, { status: 503, body: "", retryAfter: true }]) {
     assert.equal(sqliOracle({ baseline: page, truthy: page, falsy: limited }).verdict, "lead");
     assert.equal(sqliOracle({ baseline: none, truthy: page, falsy: limited, truthy2: page }).verdict, "lead");
     assert.equal(nosqlOracle({ baseline: page, truthy: page, falsy: limited }).verdict, "lead");
     assert.equal(expressionOracle({ truthy: page, truthy2: page, falsy: limited }).verdict, "lead");
   }
   assert.equal(sqliOracle({ baseline: page, truthy: page, falsy: none }).verdict, "proven");
+  // A 503 that does not say when to retry is the application failing: a FALSE condition may answer that way.
+  assert.equal(sqliOracle({ baseline: page, truthy: page, falsy: { status: 503, body: "" } }).verdict, "proven");
 });
 
 test("xss: markup inside a comment or the text of a script or style element is a string until that context is closed", () => {

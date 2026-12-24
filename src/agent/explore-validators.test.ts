@@ -725,6 +725,39 @@ test("redirect: a route that writes the scheme itself is proven with a bare host
   }
 });
 
+test("redirect: the bare-host form is also tried when the redirect is a meta-refresh", async () => {
+  const srv = createServer((req, res) => {
+    const to = new URL(req.url!, "http://x").searchParams.get("to") ?? "";
+    res.writeHead(200, { "content-type": "text/html" }); res.end(`<meta http-equiv="refresh" content="0; url=http://${to.replace(/[<>"]/g, "")}">`);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-redir-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.redirect", { url: "/leave", param: "to" }), env);
+    assert.equal(v.state, "proven", v.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a login that lets one request through is not an SQL bypass", async () => {
+  // The second request of the run is accepted, whatever it carries: a lockout that lifts, a one-time grace.
+  let n = 0;
+  const srv = createServer((_req, res) => {
+    n++;
+    if (n === 2) { res.writeHead(200, { "content-type": "application/json" }); res.end('{"session":"s-1","welcome":"back"}'); return; }
+    res.writeHead(401, { "content-type": "application/json" }); res.end('{"message":"wrong credentials"}');
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-bypass-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/login", param: "user", value: "x" }), env);
+    assert.equal(v.state, "unproven", v.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("injection: a rate limiter that sets in between two probes is not a boolean differential", async () => {
   // The route ignores its parameter. limit: from the Nth request on, HTTP 429. flip: the answer changes once, mid-run, with HTTP 200.
   for (const mode of ["limit", "flip"]) {

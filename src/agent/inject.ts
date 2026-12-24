@@ -22,8 +22,10 @@ import { createHash } from "node:crypto";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 /** A rate limiter answered instead of the application: that response says nothing about what the request asked. */
-export const throttled = (r: { status: number }): boolean => r.status === 429 || r.status === 503;
-const THROTTLED: InjVerdict = { verdict: "lead", kind: "throttled", reason: "a probe was answered by a rate limiter (HTTP 429 or 503), not by the application: a differential read through it proves nothing, replay it later" };
+/** A 503 is one only when it says when to retry (throttle.ts): alone, it is a failure of the application. */
+export const throttled = (r: { status: number; retryAfter?: boolean }): boolean => r.status === 429 || (r.status === 503 && r.retryAfter === true);
+type Answer = { status: number; body: string; retryAfter?: boolean };
+const THROTTLED: InjVerdict = { verdict: "lead", kind: "throttled", reason: "a probe was answered by a rate limiter (HTTP 429, or 503 with Retry-After), not by the application: a differential read through it proves nothing, replay it later" };
 /** Two answers are the same: status and body, or the same lines in another order (a store read without a sort). */
 export const sameAnswer = (a: { status: number; body: string }, b: { status: number; body: string }): boolean =>
   a.status === b.status && (a.body === b.body || a.body.split("\n").sort().join("\n") === b.body.split("\n").sort().join("\n"));
@@ -121,11 +123,11 @@ export function xssOracle(input: { token: string; body: string; status: number }
 /* ---------------- SQL injection ---------------- */
 // baseline: the param's normal value; truthy: value + "' OR '1'='1"; falsy: value + "' AND '1'='2".
 export function sqliOracle(input: {
-  baseline: { status: number; body: string };
-  truthy: { status: number; body: string };
-  falsy: { status: number; body: string };
+  baseline: Answer;
+  truthy: Answer;
+  falsy: Answer;
   /** Optional: a second, differently written TRUE condition (2=2 for 1=1). */
-  truthy2?: { status: number; body: string };
+  truthy2?: Answer;
 }): InjVerdict {
   const { baseline, truthy, falsy } = input;
   if ([baseline, truthy, falsy, input.truthy2].some((r) => r && throttled(r))) return THROTTLED;
@@ -174,7 +176,7 @@ export function sqliOracle(input: {
 // differently: a value compared or echoed as text cannot do both. No baseline and no error text are read.
 // Answers are compared by their lines whatever the order: a store read without a sort returns the same records in
 // another order from one request to the next.
-export function expressionOracle(input: { truthy: { status: number; body: string }; truthy2: { status: number; body: string }; falsy: { status: number; body: string } }): InjVerdict {
+export function expressionOracle(input: { truthy: Answer; truthy2: Answer; falsy: Answer }): InjVerdict {
   const { truthy, truthy2, falsy } = input;
   if ([truthy, truthy2, falsy].some(throttled)) return THROTTLED;
   const same = sameAnswer;
@@ -195,9 +197,9 @@ const NOSQL_ERRORS = [
   "failed to parse", "e11000", "unterminated object",
 ];
 export function nosqlOracle(input: {
-  baseline: { status: number; body: string };
-  truthy: { status: number; body: string };
-  falsy: { status: number; body: string };
+  baseline: Answer;
+  truthy: Answer;
+  falsy: Answer;
 }): InjVerdict {
   const { baseline, truthy, falsy } = input;
   if ([baseline, truthy, falsy].some(throttled)) return THROTTLED;

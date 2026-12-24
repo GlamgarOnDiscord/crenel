@@ -36,7 +36,7 @@ const DEBUG_PAGES: { what: string; signature: RegExp; fix: string }[] = [
 export function debugPage(body: string): { what: string; evidence: string; fix: string } | null {
   for (const d of DEBUG_PAGES) if (d.signature.test(body)) return { what: d.what, evidence: `${d.what} error page`, fix: d.fix };
   const t = stackTrace(body);
-  return t ? { what: `${t.runtime} stack trace on a missing page`, evidence: `${t.frames} frame(s), e.g. ${t.sample}`, fix: "Turn the framework's debug or development mode off in the deployed build, so an error answers with a plain page and the trace goes to the logs." } : null;
+  return t ? { what: t.diagnostic ? `${t.runtime} diagnostic naming its source file on a missing page` : `${t.runtime} stack trace on a missing page`, evidence: t.diagnostic ? t.sample : `${t.frames} frame(s), e.g. ${t.sample}`, fix: "Turn the framework's debug or development mode off in the deployed build, so an error answers with a plain page and the trace goes to the logs." } : null;
 }
 
 export const devServer: Check = {

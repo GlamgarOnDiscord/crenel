@@ -184,6 +184,8 @@ test("explore: a claim no validator proves is kept as a lead, with the reasoning
 test("explore: a claim replayed without a session on a route the model only reached as an account says so", async () => {
   const stm = "/rpc/billing.getStatement?statement=stm_a_1";
   const t = await setup({
+    // Three accounts: data-exposure needs two others than its reader before it sends anything.
+    options: { "authz-matrix": { accounts: { a: { token: "tok-a", marker: "acct_a_marker" }, b: { token: "tok-b", marker: "acct_b_marker" }, c: { token: "tok-c", marker: "acct_c_marker" } } } },
     script: [
       turn([{ tool: "http.request", args: { url: stm, as: "a" } }, { tool: "http.request", args: { url: "/rpc/billing.getPlan" } }]),
       turn([
@@ -200,6 +202,7 @@ test("explore: a claim replayed without a session on a route the model only reac
     const shown = t.llm.prompts[2]!;
     assert.match(shown, /Rejoué SANS session[^\n]*\/rpc\/billing\.getStatement qu'en tant que a/);
     assert.equal(shown.match(/Rejoué SANS session/g)!.length, 1, "a route reached without an account gets no such note");
+    assert.doesNotMatch(shown, /fewer than two other accounts/, "the data-exposure replay was sent, as account A");
   } finally { t.close(); }
 });
 

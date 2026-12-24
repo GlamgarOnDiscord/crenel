@@ -13,7 +13,7 @@
 // string. Pure, so it is tested without a network.
 
 const sha = (s: string) => s; // bodies are compared after normalization, below
-export interface Observed { status: number; body: string }
+export interface Observed { status: number; body: string; /** The answer carries Retry-After. */ retryAfter?: boolean }
 
 /** Remove the submitted identifier (and generic volatile noise) so two answers that
  * differ only by the echoed username compare equal. */
@@ -43,8 +43,8 @@ export function userEnumOracle(input: {
 }): { verdict: "enum" | "lead" | "denied"; reason: string; signal?: string } {
   const { existing, absent1, absent2 } = input;
   // A rate limiter that starts between two probes reads as "the existing name answers differently".
-  if ([existing, absent1, absent2].some((r) => r.status === 429 || r.status === 503)) {
-    return { verdict: "lead", reason: "a probe was answered by a rate limiter (HTTP 429 or 503), not by the endpoint: nothing can be concluded, replay it later" };
+  if ([existing, absent1, absent2].some((r) => r.status === 429 || (r.status === 503 && r.retryAfter === true))) {
+    return { verdict: "lead", reason: "a probe was answered by a rate limiter (HTTP 429, or 503 with Retry-After), not by the endpoint: nothing can be concluded, replay it later" };
   }
   const nE = normalize(existing.body, input.existingName);
   const nA1 = normalize(absent1.body, input.absentName1);
