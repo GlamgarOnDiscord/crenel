@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { nested, extraFields, login, extractSession, isJwt, jwtSub, listedIds, mentions, sessionHeaders, sessionReplayHeaders } from "./session.js";
+import { nested, extraFields, login, loginAttempt, cookiesAfter, extractSession, isJwt, jwtSub, listedIds, mentions, sessionHeaders, sessionReplayHeaders } from "./session.js";
 import { authzMatrix } from "./authz-matrix.js";
 import { Scope } from "../core/scope.js";
 import type { CheckContext } from "../core/types.js";
@@ -236,4 +236,96 @@ test("login: fixed extra fields are sent with the credentials, a secret one is r
     assert.equal(s2.token, "opaque-token-0123456789");
     assert.equal(seen?.get("username"), "ana"); assert.equal(seen?.get("password"), "pw-ana");
   } finally { await new Promise<void>((r) => server.close(() => r())); }
+});
+
+test("cookiesAfter: what was sent, replaced, deleted and added by the answer, as a browser holding it would", () => {
+  const at = "http://app.test/account/login", now = Date.parse("2026-06-01T00:00:00Z");
+  assert.equal(cookiesAfter("csrf=old; sess=s1", ["csrf=new; Path=/", "sid=abc; HttpOnly"], at, now), "csrf=new; sess=s1; sid=abc");
+  assert.equal(cookiesAfter("csrf=old; sess=s1", ["sess=; Max-Age=0", "csrf=gone; Expires=Thu, 01 Jan 1970 00:00:00 GMT"], at, now), undefined);
+  assert.equal(cookiesAfter("a=1", [], at, now), "a=1");
+  // Max-Age wins over a stale Expires, and any Expires in the past deletes, not only the epoch.
+  assert.equal(cookiesAfter("sess=s1", ["sess=s2; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT"], at, now), "sess=s2");
+  assert.equal(cookiesAfter("sess=s1", ["sess=x; Expires=Mon, 01 Jan 2024 00:00:00 GMT"], at, now), undefined);
+  // An empty value is a value: only an expiry deletes a cookie.
+  assert.equal(cookiesAfter("sess=s1; flag=on", ["flag=; Path=/"], at, now), "sess=s1; flag=");
+  // A namesake set for another path or another host is another cookie: the one the form carried stays.
+  assert.equal(cookiesAfter("sess=s1", ["sess=admin-area; Path=/admin", "sess=; Path=/admin; Max-Age=0"], at, now), "sess=s1");
+  assert.equal(cookiesAfter("sess=s1", ["sess=elsewhere; Domain=other.test"], at, now), "sess=s1");
+});
+
+// Three logins. /dj: a form whose page sets a cookie and carries the same value in a hidden field; the form is refused
+// without both, and a session cookie is set on success. /ex: the page opens the session and carries a token bound to
+// it; the login sets no cookie of its own. /api: a JSON login that answers 403 to a wrong password and has no page.
+function tokenLogins(): Promise<{ base: string; srv: Server; hits: string[] }> {
+  const users: Record<string, string> = { ana: "pw-ana", bob: "pw-bob" }, sessions = new Map<string, { token: string; user?: string }>(), hits: string[] = [];
+  let n = 0;
+  const srv = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (d) => { raw += d; });
+    req.on("end", () => {
+      const u = new URL(req.url!, "http://x"), f = Object.fromEntries(new URLSearchParams(raw)), ck = (name: string) => new RegExp(`(?:^|; )${name}=([^;]+)`).exec(req.headers.cookie ?? "")?.[1];
+      const page = (h: Record<string, string | string[]>, body: string, status = 200) => { res.writeHead(status, { "content-type": "text/html", ...h }); res.end(body); };
+      hits.push(`${req.method} ${u.pathname}`);
+      if (u.pathname === "/dj/login" && req.method === "GET") { const t = `tok${++n}x${"0".repeat(20)}`; return page({ "set-cookie": `csrftoken=${t}; Path=/` }, `<form method="post" action="/dj/login"><input type="hidden" name="csrfmiddlewaretoken" value="${t}"><input name="username"><input name="password" type="password"></form>`); }
+      if (u.pathname === "/dj/login" && req.method === "POST") {
+        if (!f.csrfmiddlewaretoken || f.csrfmiddlewaretoken !== ck("csrftoken")) return page({}, "CSRF verification failed", 403);
+        if (users[f.username ?? ""] !== f.password) return page({}, "<p>Login failed</p>");
+        return page({ location: "/dj/home", "set-cookie": ["sessionid=dj-ana; Path=/; HttpOnly", "csrftoken=rotated000000000000000000; Path=/"] }, "", 302);
+      }
+      if (u.pathname === "/ex/login" && req.method === "GET") { const sid = `ex${++n}`, token = `bound${n}y${"1".repeat(20)}`; sessions.set(sid, { token }); return page({ "set-cookie": `connect.sid=${sid}; Path=/; HttpOnly` }, `<form method="post" action="/ex/login"><input type="hidden" name="_csrf" value="${token}"><input name="username"><input name="password"></form>`); }
+      if (u.pathname === "/ex/login" && req.method === "POST") {
+        const s = sessions.get(ck("connect.sid") ?? "");
+        if (!s || f._csrf !== s.token) return page({}, "invalid csrf token", 403);
+        if (users[f.username ?? ""] !== f.password) return page({ location: "/ex/login?error=1" }, "", 302);
+        s.user = f.username;
+        return page({ location: "/ex/home" }, "", 302);
+      }
+      if (u.pathname === "/ex/me") { const s = sessions.get(ck("connect.sid") ?? ""); return s?.user ? page({}, `hello ${s.user}`) : page({}, "login required", 401); }
+      if (u.pathname === "/api/login" && req.method === "POST") { let j: { username?: string; password?: string } = {}; try { j = JSON.parse(raw); } catch { /* */ } return users[j.username ?? ""] === j.password ? (res.writeHead(200, { "content-type": "application/json" }), res.end(JSON.stringify({ token: jwt("ana") }))) : page({}, "forbidden", 403); }
+      page({}, "not found", 404);
+    });
+  });
+  return new Promise((r) => srv.listen(0, "127.0.0.1", () => r({ base: `http://127.0.0.1:${(srv.address() as AddressInfo).port}`, srv, hits })));
+}
+
+test("login: a form refused without the anti-forgery token of its page is sent again as a browser sends it", async () => {
+  const { base, srv, hits } = await tokenLogins();
+  const ctx = (): CheckContext => ({ scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: "/tmp", stagingUrl: base, options: {}, log: () => {} } as unknown as CheckContext);
+  const env = { T_PW: "pw-ana", T_PW_B: "pw-bob", T_BAD: "wrong" };
+  try {
+    // A hidden field that repeats a cookie: the session cookie of the answer and the cookies the form carried.
+    const dj = await login(ctx(), { url: "/dj/login", username: "ana", passwordEnv: "T_PW", format: "form" }, env);
+    assert.match(dj.cookie ?? "", /sessionid=dj-ana/);
+    assert.match(dj.cookie ?? "", /csrftoken=rotated/);
+    assert.deepEqual(hits.splice(0), ["POST /dj/login", "GET /dj/login", "POST /dj/login"], "one refusal, one read of the page, one more form");
+    // A wrong password is no session: the page answers 200 with nothing but the cookie the form carried, and a
+    // wrong password sent from another page is answered the same.
+    const c = ctx(), bad = await loginAttempt(c, { url: "/dj/login", username: "ana", passwordEnv: "T_BAD", format: "form" }, "ana", "wrong");
+    assert.equal(bad.status, 200);
+    assert.equal(bad.session, null);
+    assert.match(bad.pageCookie ?? "", /^csrftoken=tok/);
+    await assert.rejects(login(ctx(), { url: "/dj/login", username: "ana", passwordEnv: "T_BAD", format: "form" }, env), /answered 200 as it answers a wrong password/);
+    // Once the page's token is known to this run, the next form carries it at once.
+    hits.splice(0);
+    await loginAttempt(c, { url: "/dj/login", username: "ana", passwordEnv: "T_PW", format: "form" }, "ana", "pw-ana");
+    assert.deepEqual(hits.splice(0), ["POST /dj/login"]);
+    // A session the page opened and the login does not set again: the cookie the form carried is the session.
+    // It counts as one because a wrong password, sent from a page of its own, is answered differently.
+    const cx = ctx(), me = async (cookie: string | undefined) => (await fetch(`${base}/ex/me`, { headers: { cookie: cookie ?? "" } })).text();
+    const ex = await login(cx, { url: "/ex/login", username: "ana", passwordEnv: "T_PW", format: "form" }, env);
+    assert.equal(await me(ex.cookie), "hello ana");
+    // A second account of the same run reads the page for itself: its session is its own, and the first is untouched.
+    const exB = await login(cx, { url: "/ex/login", username: "bob", passwordEnv: "T_PW_B", format: "form" }, env);
+    assert.notEqual(exB.cookie, ex.cookie);
+    assert.equal(await me(exB.cookie), "hello bob");
+    assert.equal(await me(ex.cookie), "hello ana");
+    await assert.rejects(login(ctx(), { url: "/ex/login", username: "ana", passwordEnv: "T_BAD", format: "form" }, env), /as it answers a wrong password/);
+    // A login that answers 403 to a wrong password and has no page: the same answer, and its page is asked for once.
+    hits.splice(0);
+    const c2 = ctx(), spec = { url: "/api/login", username: "ana", passwordEnv: "T_BAD", format: "json" as const };
+    await assert.rejects(login(c2, spec, env), /answered 403 with no token or session cookie/);
+    await assert.rejects(login(c2, spec, env), /answered 403/);
+    assert.deepEqual(hits.splice(0), ["POST /api/login", "GET /api/login", "POST /api/login"]);
+    assert.ok((await login(c2, { ...spec, passwordEnv: "T_PW" }, env)).token);
+  } finally { srv.close(); }
 });
