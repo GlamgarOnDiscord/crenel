@@ -43,7 +43,7 @@ import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
-import { login, loginAttempt, loginUrl, type LoginSpec } from "../checks/session.js";
+import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, type RedirectResp } from "./redirect.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
@@ -1022,6 +1022,7 @@ const exploreInjectionValidator: Validator = {
     } catch (e) { leads.push(`sqli probe failed: ${(e as Error).message}`); }
 
     // 2. Reflected XSS — unescaped markup.
+    let reflected: ClaimVerdict | null = null;
     try {
       const t = nonce(pname);
       const res = await fetchWith(`<svg/onload=1>${t}`);
@@ -1029,8 +1030,10 @@ const exploreInjectionValidator: Validator = {
       // Only an HTML/XML context executes markup: reflected markup inside a JSON or
       // plain-text response is not XSS. Unknown/empty content-type stays trusted.
       const htmlCtx = !res.contentType || /html|xhtml|\bxml\b|xml;/i.test(res.contentType);
-      if (r.verdict === "proven" && htmlCtx) return { claimId: claim.id, state: "proven", validator: this.name, reason: `Reflected XSS in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "medium" };
-      if (r.verdict === "proven") leads.push(`markup reflected unescaped but served as ${res.contentType.split(";")[0]} (not an HTML context): review by hand`);
+      // Not returned yet: a value reflected unescaped may also be evaluated by a template engine or a shell, which is
+      // the graver finding. The computation probes below run first; the reflection is the answer if none proves.
+      if (r.verdict === "proven" && htmlCtx) reflected = { claimId: claim.id, state: "proven", validator: this.name, reason: `Reflected XSS in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "medium" };
+      else if (r.verdict === "proven") leads.push(`markup reflected unescaped but served as ${res.contentType.split(";")[0]} (not an HTML context): review by hand`);
       else if (r.verdict === "lead") leads.push(r.reason);
     } catch (e) { leads.push(`xss probe failed: ${(e as Error).message}`); }
 
@@ -1057,6 +1060,8 @@ const exploreInjectionValidator: Validator = {
         if (r.verdict === "lead") leads.push(`cmd ${form.trim()}: ${r.reason}`);
       } catch (e) { leads.push(`command probe failed: ${(e as Error).message}`); }
     }
+
+    if (reflected) return reflected;
 
     // 5. NoSQL injection — operator injection ($ne always-true vs an always-false
     // operator), in the same place the parameter lives: bracket keys in the query
@@ -1192,7 +1197,7 @@ const exploreStoredXssValidator: Validator = {
   class: "explore.stored-xss",
   name: "stored XSS (store then serve, unescaped markup)",
   async validate(claim, env) {
-    const d = claim.detail as { storeUrl?: unknown; storeParam?: unknown; storeWhere?: unknown; storeGql?: unknown; storeMethod?: unknown; retrieveUrl?: unknown; retrieveGql?: unknown; renderUrl?: unknown; as?: unknown };
+    const d = claim.detail as { storeUrl?: unknown; storeParam?: unknown; storeWhere?: unknown; storeBody?: unknown; storeGql?: unknown; storeMethod?: unknown; retrieveUrl?: unknown; retrieveGql?: unknown; renderUrl?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     const storeGql = typeof d.storeGql === "string" && d.storeGql.includes("__INJECT__") ? d.storeGql : null;
     if (typeof d.storeUrl !== "string") return no("need detail.storeUrl");
@@ -1202,10 +1207,13 @@ const exploreStoredXssValidator: Validator = {
     if (!sUrl || !rUrl) return no("not http(s) URLs");
     if (!env.scope.allowActiveTesting) return no("stored XSS writes a record: needs allowActiveTesting");
     const actor = parseActor(d.as);
-    const where: "query" | "body" = d.storeWhere === "query" ? "query" : "body";
+    const where: "query" | "body" | "json" = d.storeWhere === "query" ? "query" : d.storeWhere === "json" ? "json" : "body";
+    // The other fields of the form or of the JSON object the store request needs (a form rarely stores one field alone).
+    const storeBody = where === "query" ? undefined : typeof d.storeBody === "string" ? d.storeBody : d.storeBody && typeof d.storeBody === "object" && !Array.isArray(d.storeBody)
+      ? (where === "json" ? JSON.stringify(d.storeBody) : new URLSearchParams(Object.entries(d.storeBody as Record<string, unknown>).map(([k, v]) => [k, String(v)] as [string, string])).toString()) : undefined;
     const t = nonce(String(d.storeParam ?? "stored"));
     const payload = `<svg/onload=1>${t}`;
-    const sBase: ExploreRequest = { url: d.storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : (storeGql ? "POST" : "POST"), as: actor };
+    const sBase: ExploreRequest = { url: d.storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : (storeGql ? "POST" : "POST"), as: actor, body: storeBody };
     const sReq = storeGql ? { ...injectGraphql(d.storeUrl, storeGql, payload), as: actor } : injectParam(sBase, d.storeParam as string, payload, where);
     try { await sendAs(sReq, actor, env, resolveExploreUrl(sReq.url, env.stagingUrl) ?? sUrl); } catch (e) { return no(`store request failed: ${(e as Error).message}`); }
     let body: string;
@@ -1544,7 +1552,16 @@ const exploreTakeoverValidator: Validator = {
     const body = (pw: string) => bodyTpl.replace(/__PASSWORD__/g, () => JSON.stringify(pw).slice(1, -1));
     // A login that answers below 500 without a session REFUSED the password. A 5xx, a network or a scope
     // failure says nothing about the password: it is an error of the proof, never a refusal.
+    // A login that sets a cookie whatever the password: a session is then the answer the victim's own password gets
+    // (status and redirect target), when a random password gets another one.
+    const lctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
+    let accepted: string | null = null;
+    try {
+      const w = await loginAttempt(lctx, spec, name, `Cr-${randomBytes(12).toString("base64url")}`);
+      if (w.status < 500 && !w.session?.token && w.session?.cookie) { const r = await loginAttempt(lctx, spec, name, old); if (!r.session?.token && r.session?.cookie && loginShape(r) !== loginShape(w)) accepted = loginShape(r); }
+    } catch { /* the plain login below reports it */ }
     const tryLogin = async (pw: string) => {
+      if (accepted !== null) { const a = await loginAttempt(lctx, spec, name, pw); if (a.status >= 500) throw new Error(`the login answered ${a.status}`); return a.session && loginShape(a) === accepted ? a.session : null; }
       try { return await login({ stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, spec, { ...process.env, [spec.passwordEnv]: pw }); }
       catch (e) { const m = /answered (\d+) with no token/.exec((e as Error).message); if (m && Number(m[1]) < 500) return null; throw e; }
     };
@@ -1950,32 +1967,42 @@ const exploreErrorDisclosureValidator: Validator = {
   class: "explore.error-disclosure",
   name: "stack trace in an error response",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; control?: unknown; as?: unknown };
+    const d = claim.detail as { url?: unknown; control?: unknown; as?: unknown; method?: unknown; body?: unknown; contentType?: unknown; controlBody?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
-    if (typeof d.url !== "string") return no("need detail.url (the read that fails)");
+    if (typeof d.url !== "string") return no("need detail.url (the request that fails)");
+    // A form or an API call that fails on its body: the same request is sent with the body that fails and with a
+    // well-formed one (detail.controlBody). A write, so only in active mode.
+    const method = typeof d.method === "string" ? d.method.toUpperCase() : "GET";
+    const withBody = method !== "GET" && method !== "HEAD";
+    if (withBody && !env.scope.allowActiveTesting) return no(`a ${method} request needs allowActiveTesting`);
+    if (withBody && typeof d.body !== "string") return no("need detail.body (a string: the body that makes the request fail)");
     const url = resolveExploreUrl(d.url, env.stagingUrl);
     const control = resolveExploreUrl(typeof d.control === "string" ? d.control : "/", env.stagingUrl);
     if (!url || !control) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url) || !env.scope.isHostAllowed(control)) return no("off-scope host");
-    if (url === control) return no("detail.control must be another request: one that does not fail");
+    const sameBodyRoute = withBody && typeof d.controlBody === "string" && d.controlBody !== d.body;
+    if (!withBody && url === control) return no("detail.control must be another request: one that does not fail");
     const actor = (typeof d.as === "string" ? d.as : "anon") as Actor;
     const read = async (u: string) => { const r = await sendAs({ method: "GET", url: u }, actor, env, u); return { status: r.status, body: r.body }; };
+    const ctype = typeof d.contentType === "string" ? d.contentType : /^\s*[{[]/.test(String(d.body ?? "")) ? "application/json" : "application/x-www-form-urlencoded";
+    const write = async (body: string) => { const r = await sendAs({ method, url, headers: { "content-type": ctype }, body }, actor, env, url); return { status: r.status, body: r.body }; };
     let probe, ctl = null;
-    try { probe = await read(url); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-    try { ctl = await read(control); } catch { /* the oracle refuses without a control */ }
+    try { probe = withBody ? await write(d.body as string) : await read(url); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    try { ctl = sameBodyRoute ? await write(d.controlBody as string) : await read(control); } catch { /* the oracle refuses without a control */ }
     // A trace served with a success status must come from the input. Same path and another query: it does. A sibling
     // path (/items/A1 and /items/zz) could be two pages, one of which prints a trace as its content: there the route
     // must also fail on an identifier of the validator's own choosing, which no page written in advance answers.
     const U = new URL(url), Cn = new URL(control);
     const parent = (x: URL) => x.origin + x.pathname.replace(/\/+$/, "").replace(/\/[^/]*$/, "/");
-    let sameRoute = typeof d.control === "string" && U.origin === Cn.origin && U.pathname === Cn.pathname && U.search !== Cn.search;
-    if (!sameRoute && probe.status < 400 && typeof d.control === "string" && parent(U) === parent(Cn) && parent(U) !== U.origin + "/") {
+    // The same request with another body is the same route by construction.
+    let sameRoute = sameBodyRoute || (!withBody && typeof d.control === "string" && U.origin === Cn.origin && U.pathname === Cn.pathname && U.search !== Cn.search);
+    if (!sameRoute && !withBody && probe.status < 400 && typeof d.control === "string" && parent(U) === parent(Cn) && parent(U) !== U.origin + "/") {
       const own = parent(U) + `crenel-${nonce("t")}` + (U.pathname.endsWith("/") ? "/" : "") + U.search;
       try { sameRoute = !!stackTrace((await read(own)).body); } catch { /* stays unproven */ }
     }
-    const v = traceOracle({ probe, control: ctl, sent: `GET ${url}\n${(() => { try { return decodeURIComponent(url); } catch { return ""; } })()}`, sameRoute });
+    const v = traceOracle({ probe, control: ctl, sent: `${method} ${url}\n${(() => { try { return decodeURIComponent(url); } catch { return ""; } })()}${withBody ? `\n${d.body as string}` : ""}`, sameRoute });
     if (v.verdict !== "proven") return no(v.reason);
-    return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stack trace disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(url)}`, response: `HTTP ${probe.status}\n${excerpt(probe.body)}`, sha256: sha(probe.body), control: `GET ${pathOnly(control)} -> HTTP ${ctl!.status}, no trace; frame: ${v.hit!.sample}` }, ceiling: "low" };
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stack trace disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)}${withBody ? ` (${excerpt(d.body as string, 120)})` : ""}`, response: `HTTP ${probe.status}\n${excerpt(probe.body)}`, sha256: sha(probe.body), control: `${sameBodyRoute ? `${method} ${pathOnly(url)} with a well-formed body` : `GET ${pathOnly(control)}`} -> HTTP ${ctl!.status}, no trace; frame: ${v.hit!.sample}` }, ceiling: "low" };
   },
 };
 
@@ -2264,8 +2291,10 @@ const exploreRateLimitValidator: Validator = {
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
     // A session is a token. A cookie counts only on a login that sets none on a wrong password (many set one on every answer).
-    let cookieOnFailure = false;
-    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean }> => { const a = await loginAttempt(ctx, spec, username, pw); return { status: a.status, opened: !!a.session?.token || (!!a.session?.cookie && !cookieOnFailure), cookieOnly: !a.session?.token && !!a.session?.cookie, retryAfter: a.retryAfter, ms: a.ms }; };
+    // On a login that does, a session is the answer the real password gets (status and redirect target), when a random
+    // password gets another one.
+    let cookieOnFailure = false, accepted: string | null = null;
+    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean; shape: string }> => { const a = await loginAttempt(ctx, spec, username, pw); const cookieOnly = !a.session?.token && !!a.session?.cookie; return { status: a.status, opened: !!a.session?.token || (cookieOnly && (!cookieOnFailure || loginShape(a) === accepted)), cookieOnly, shape: loginShape(a), retryAfter: a.retryAfter, ms: a.ms }; };
     const wrong: Attempt[] = [];
     let realBefore: Attempt | null = null, realAfter: Attempt | null = null, failure = "";
     const t0 = Date.now();
@@ -2273,7 +2302,10 @@ const exploreRateLimitValidator: Validator = {
       const probe = await one(`crenel-wrong-${nonce("rl")}`);
       cookieOnFailure = probe.cookieOnly;
       const before = await one(real);
-      if (cookieOnFailure && before.cookieOnly) return no("this login sets a cookie on a wrong password and returns no token: a success cannot be told from a failure here");
+      if (cookieOnFailure && before.cookieOnly) {
+        if (before.shape === probe.shape) return no("this login sets a cookie on a wrong password, returns no token and answers the real password the same way: a success cannot be told from a failure here");
+        accepted = before.shape; before.opened = true;
+      }
       realBefore = before;
       if (realBefore.opened) {
         for (let i = 0; i < BURST; i++) {
@@ -2318,13 +2350,19 @@ const exploreWeakCredentialValidator: Validator = {
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
     // As above: a cookie the login also sets for a random password is not a session.
-    let cookieOnFailure = false;
-    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean }> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); return { status: a.status, opened: !!a.session?.token || (!!a.session?.cookie && !cookieOnFailure), cookieOnly: !a.session?.token && !!a.session?.cookie, retryAfter: a.retryAfter, ms: a.ms }; };
+    // On such a login a guess opens a session only when it is answered as the declared account's own password is
+    // (status and redirect target), an answer a random password does not get.
+    let cookieOnFailure = false, accepted: string | null = null;
+    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean; shape: string }> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); const cookieOnly = !a.session?.token && !!a.session?.cookie; return { status: a.status, opened: !!a.session?.token || (cookieOnly && (!cookieOnFailure || loginShape(a) === accepted)), cookieOnly, shape: loginShape(a), retryAfter: a.retryAfter, ms: a.ms }; };
     let control: Attempt | null = null, hit: { index: number; attempt: Attempt } | null = null, tried = 0, found = "", failure = "";
     try {
       const c1 = await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`);
       // Two random passwords both "opening" a cookie session: the cookie is set on every answer.
       if (c1.cookieOnly) { cookieOnFailure = (await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`)).cookieOnly; }
+      if (cookieOnFailure) {
+        const own = declared[0], pw = process.env[spec.passwordEnv ?? ""];
+        if (own && pw) { const real = await loginAttempt(ctx, spec, own, pw); if (!real.session?.token && real.session?.cookie && loginShape(real) !== c1.shape) accepted = loginShape(real); }
+      }
       control = cookieOnFailure ? { ...c1, opened: false } : c1;
       // The guesses start only after a plain refusal: not on a login that accepts anything, throttles or fails.
       if (!control.opened && control.status !== 429 && !control.retryAfter && control.status < 500) {

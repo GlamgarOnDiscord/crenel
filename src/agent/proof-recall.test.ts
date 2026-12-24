@@ -24,7 +24,7 @@ function fixture() {
     let raw = "";
     req.on("data", (c) => { raw += c; });
     req.on("end", () => {
-      const who = issued.get((req.headers.authorization ?? "").replace(/^Bearer /, ""));
+      const who = issued.get((req.headers.authorization ?? "").replace(/^Bearer /, "")) ?? issued.get(/(?:^|; )sid=([^;]+)/.exec(req.headers.cookie ?? "")?.[1] ?? "");
       const json = (s: number, b: unknown) => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
       const body = (() => { try { return JSON.parse(raw || "{}") as Record<string, unknown>; } catch { return {}; } })();
       // The same login behind a throttle (429 after five failures in a row) and behind a lockout (the
@@ -39,6 +39,16 @@ function fixture() {
         failed[u.pathname + user] = 0;
         const t = jwt(id); issued.set(t, id);
         return json(200, { token: t });
+      }
+      // A form login as server-rendered sites do it: a cookie whatever the password, and a redirect. The real password
+      // is sent to /home and a wrong one back to the form; /same-form-session sends both to the same page.
+      if ((u.pathname === "/form-session" || u.pathname === "/same-form-session") && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = f.get("username") ?? "";
+        const ok = pw[user] !== undefined && f.get("password") === pw[user];
+        const sid = `s${Math.random().toString(36).slice(2)}`;
+        if (ok) issued.set(sid, ids[user]!);
+        res.writeHead(302, { location: ok && u.pathname === "/form-session" ? "/home" : u.pathname, "set-cookie": `sid=${sid}; Path=/; HttpOnly` });
+        return res.end();
       }
       if (u.pathname === "/session" && req.method === "POST") {
         logins++;
@@ -255,6 +265,31 @@ test("no-rate-limit: a throttle, a lockout, a missing account and passive mode a
     assert.equal((await validateClaim(claim("explore.no-rate-limit", { as: "c" }), env)).state, "unproven");
   });
   await withFixture(async (env) => { assert.match((await validateClaim(claim("explore.no-rate-limit", { as: "b" }), env)).reason, /allowActiveTesting/); }, false);
+});
+
+const formLoginAt = (env: ValidatorEnv, url: string): ValidatorEnv => ({ ...env, options: { "authz-matrix": { accounts: {
+  a: { login: { url, username: "ana", passwordEnv: "CRENEL_TEST_PW_A", format: "form" } },
+  b: { login: { url, username: "ben", passwordEnv: "CRENEL_TEST_PW_B", format: "form" } },
+} } } });
+
+test("form login that sets a cookie whatever the password: a session is told by where the login redirects", async () => {
+  await withFixture(async (env) => {
+    const form = formLoginAt(env, "/form-session"), same = formLoginAt(env, "/same-form-session");
+    const rl = await validateClaim(claim("explore.no-rate-limit", { as: "b" }), form);
+    assert.equal(rl.state, "proven", rl.reason);
+    assert.match(rl.reason, /20 wrong passwords/);
+    assert.match((await validateClaim(claim("explore.no-rate-limit", { as: "b" }), same)).reason, /cannot be told from a failure/);
+    const weak = await validateClaim(claim("explore.weak-credential", { username: "ops" }), form);
+    assert.equal(weak.state, "proven", weak.reason);
+    assert.equal((await validateClaim(claim("explore.weak-credential", { username: "vault" }), form)).state, "unproven", "a strong password stays refused");
+    assert.equal((await validateClaim(claim("explore.weak-credential", { username: "ops" }), same)).state, "unproven", "no way to tell: nothing is proven");
+    const d = { method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b" };
+    const to = await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), form);
+    assert.equal(to.state, "proven", to.reason);
+    assert.match(to.reason, /restored/);
+    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), form)).state, "unproven");
+    assert.match((await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), same)).reason, /accepts anything/);
+  });
 });
 
 test("weak-credential: an account seen in a response that logs in with a common password is proven, masked", async () => {

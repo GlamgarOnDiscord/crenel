@@ -167,14 +167,21 @@ export function extraFields(spec: Pick<LoginSpec, "extra" | "extraEnv">, env: No
   return out;
 }
 
-export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number }> {
+export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username: string, password: string, env: NodeJS.ProcessEnv = process.env): Promise<{ status: number; session: Session | null; retryAfter: boolean; ms: number; location?: string }> {
   const fields = { ...extraFields(spec, env), [spec.usernameField ?? "username"]: username, [spec.passwordField ?? "password"]: password };
   const form = spec.format === "form";
   const body = form ? new URLSearchParams(fields).toString() : JSON.stringify(nested(fields));
   const t0 = Date.now();
   const res = await safeFetch(loginUrl(ctx, spec), ctx.scope, { method: "POST", body, followRedirects: false, headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*" } });
-  return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0 };
+  // Where the login sends the browser (path only): on a form login, often all that tells a session from a refusal.
+  let location: string | undefined;
+  try { const l = res.headers.get("location"); if (l) location = new URL(l, loginUrl(ctx, spec)).pathname; } catch { /* not a URL */ }
+  return { status: res.status, session: extractSession(res, spec.tokenPath), retryAfter: res.headers.has("retry-after"), ms: Date.now() - t0, location };
 }
+
+/** How a login answered: its status and where it redirects. Many form logins set a cookie whatever the password;
+ *  the answer to the real password and to a random one then differ only by this. */
+export const loginShape = (a: { status: number; location?: string }): string => `${a.status} ${a.location ?? ""}`;
 
 /**
  * Accounts with a `login` get a fresh session (a declared token or cookie wins).

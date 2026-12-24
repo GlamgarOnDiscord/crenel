@@ -8,7 +8,9 @@
 export function traversalPayloads(): { payload: string; marker: RegExp; what: string }[] {
   // A COMPLETE /etc/passwd root entry (7 colon fields ending in a shell path),
   // not just the "root:...:0:0:" fragment which can appear in unrelated text.
-  const unix = /(^|\n)root:[^:\n]*:0:0:[^:\n]*:[^:\n]*:\/[^\n]*/;
+  // A file included inside a page starts mid-line, after markup: there the root entry must be followed by a second
+  // entry of the same shape on the next line, which no prose that mentions "root:x:0:0" carries.
+  const unix = /(?:(^|\n)root:[^:\n]*:0:0:[^:\n]*:[^:\n]*:\/[^\n]*|(?<![\w.-])root:[^:\n<]*:0:0:[^:\n<]*:\/[^:\n<]*:\/[^\n<]*\r?\n[a-z_][\w.-]*:[^:\n<]*:\d+:\d+:[^:\n<]*:\/)/;
   // win.ini: the 16-bit comment, or two distinct sections together (one marker alone is too generic).
   const win = /(; for 16-bit app support|\[fonts\][\s\S]{0,600}\[extensions\]|\[extensions\][\s\S]{0,600}\[fonts\])/i;
   const depths = ["../".repeat(8), "..%2f".repeat(8), "....//".repeat(8), "..%252f".repeat(8)];

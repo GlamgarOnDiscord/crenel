@@ -38,6 +38,11 @@ const SQL_ERRORS = [
   "operationalerror", "programmingerror", // Python DB-API 2.0 (PEP 249) SQL execution/syntax errors, any driver
 ];
 
+/** A shell's own diagnostic ("/bin/sh: 1: Syntax error: Unterminated quoted string", "bash: -c: line 1: unexpected EOF"):
+ *  the value reached a command line, not a database. Its words must not be read as a database error. */
+const SHELL_DIAGNOSTIC = /(?:\/[\w.\/-]*\/)?\b(?:ba|da|k|z|a)?sh: ?(?:-c: )?(?:line )?\d+: [^\n<]{0,240}/gi;
+export const withoutShellDiagnostics = (body: string): string => body.replace(SHELL_DIAGNOSTIC, " ");
+
 /* ---------------- reflected XSS ---------------- */
 // payload the validator should send: `<svg/onload=1>${token}` (angle brackets matter).
 export function xssOracle(input: { token: string; body: string; status: number }): InjVerdict {
@@ -69,7 +74,9 @@ export function sqliOracle(input: {
   const base = baseline.body.toLowerCase();
   // An error only counts when the injection CAUSED it: the marker must be new,
   // not already present in the baseline page (e.g. "postgresql" in ordinary text).
-  const errored = [truthy, falsy].find((r) => SQL_ERRORS.some((e) => r.body.toLowerCase().includes(e) && !base.includes(e)));
+  // A shell that could not close the quote says so in words a database also uses: that line is set aside,
+  // and the command probes decide.
+  const errored = [truthy, falsy].find((r) => { const b = withoutShellDiagnostics(r.body).toLowerCase(); return SQL_ERRORS.some((e) => b.includes(e) && !base.includes(e)); });
   if (errored) return { verdict: "proven", kind: "sqli-error", reason: "a NEW database error surfaced when the quote was injected (absent from the baseline)" };
   const same = (a: { status: number; body: string }, b: { status: number; body: string }) =>
     a.status === b.status && (a.body === b.body || sha(a.body) === sha(b.body));

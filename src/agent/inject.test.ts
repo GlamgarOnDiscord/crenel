@@ -37,6 +37,13 @@ test("sqli: error-based is proven", () => {
 
 test("sqli: the engine's own tokenizer error is error-based proof; a JSON parser's complaint is not", () => {
   const base = { status: 200, body: "[]" };
+  // A shell that could not close the quote: its diagnostic uses a database's words, and is not one.
+  const sh = { status: 200, body: "<pre>/bin/sh: 1: Syntax error: Unterminated quoted string</pre>" };
+  assert.notEqual(sqliOracle({ baseline: base, truthy: sh, falsy: sh }).verdict, "proven");
+  assert.notEqual(sqliOracle({ baseline: base, truthy: { status: 200, body: "bash: -c: line 1: unexpected EOF while looking for matching `''\nbash: -c: line 2: syntax error: unterminated quoted string" }, falsy: sh }).verdict, "proven");
+  // PostgreSQL's own wording of the same thing still counts.
+  const pg = { status: 500, body: 'ERROR: unterminated quoted string at or near "\'" LINE 1: SELECT * FROM t WHERE a = \'x\'\'' };
+  assert.equal(sqliOracle({ baseline: base, truthy: pg, falsy: pg }).verdict, "proven");
   const sqlite = sqliOracle({ baseline: base, truthy: { status: 500, body: '{"error":"unrecognized token: \\"\' desc\\""}' }, falsy: { status: 500, body: '{"error":"unrecognized token: \\"\' desc\\""}' } });
   assert.equal(sqlite.verdict, "proven");
   assert.equal(sqlite.kind, "sqli-error");

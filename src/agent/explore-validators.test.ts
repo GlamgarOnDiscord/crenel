@@ -271,6 +271,54 @@ test("explore.injection proves OS command injection via a shell-evaluated arithm
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+// A shell that cannot close a quote says "Unterminated quoted string", words a database also uses: the claim must be
+// proven as what it is (a command line), by the computation, not as an SQL injection by that error line.
+test("explore.injection: a shell error on a quote is not an SQL injection; the command probe names it", async () => {
+  const srv = createServer((req, res) => {
+    let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => {
+      const address = new URLSearchParams(b).get("address") ?? "";
+      let out = "PING 127.0.0.1: 2 packets transmitted, 2 received";
+      const m = address.match(/echo (cr[0-9a-f]+)\$\(\(7\*7\)\)/);
+      if (m) out = `${m[1]}49`;
+      else if ((address.match(/'/g) ?? []).length % 2 === 1) out = "/bin/sh: 1: Syntax error: Unterminated quoted string";
+      res.writeHead(200, { "content-type": "text/html" }); res.end(`<pre>${out}</pre>`);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-sh-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim({ id: "sh", class: "explore.injection", source: "llm", detail: { url: "/ping", param: "address", where: "body", value: "127.0.0.1" } }, env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /OS command injection/);
+    assert.doesNotMatch(v.reason, /SQL/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// A value reflected unescaped by a page that also hands it to a template engine: the evaluation is the finding.
+test("explore.injection: a reflection does not hide a template evaluation; a page that only reflects stays an XSS", async () => {
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    const name = u.searchParams.get("name") ?? "";
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(`<p>Hello ${u.pathname === "/greet" ? name.replace(/\{\{7\*7\}\}/g, "49") : name}</p>`);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-tpl-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const mk = (url: string): Claim => ({ id: "t", class: "explore.injection", source: "llm", detail: { url, param: "name", value: "ana" } });
+    const tpl = await validateClaim(mk("/greet"), env);
+    assert.equal(tpl.state, "proven", tpl.reason);
+    assert.match(tpl.reason, /Template\/expression injection/);
+    const xss = await validateClaim(mk("/echo"), env);
+    assert.equal(xss.state, "proven", xss.reason);
+    assert.match(xss.reason, /Reflected XSS/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 // --- explore.ssrf: out-of-band proof via a server that fetches the injected URL ---
 test("explore.ssrf proves SSRF out-of-band and denies a param the server does not fetch", async () => {
   const srv = createServer((req, res) => {
@@ -304,6 +352,7 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
   let stored = "";
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
+    if (req.method === "POST" && u.pathname === "/product") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); if (p.get("id") && p.get("name")) stored=p.get("description")??""; res.writeHead(200); res.end("ok"); }); return; }
     if (req.method === "POST" && u.pathname === "/comment") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); stored=p.get("text")??""; res.writeHead(200); res.end("saved"); }); return; }
     if (u.pathname === "/wall") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored}</div>`); return; }       // unescaped
     if (u.pathname === "/wall-safe") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored.replace(/</g,"&lt;")}</div>`); return; } // escaped
@@ -320,6 +369,11 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
     assert.match(proven.reason, /Stored XSS/);
     const safe = await validateClaim(mk("/wall-safe"), env);
     assert.equal(safe.state, "unproven", "escaped sink must not be proven");
+    // A form that stores nothing unless its other fields come with it.
+    const form = (extra: Record<string, unknown>): Claim => ({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/product", storeParam: "description", storeWhere: "body", retrieveUrl: "/wall", ...extra } });
+    assert.equal((await validateClaim(form({}), env)).state, "unproven", "without its other fields the form stores nothing");
+    const full = await validateClaim(form({ storeBody: { id: "3", name: "probe" } }), env);
+    assert.equal(full.state, "proven", full.reason);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -334,6 +388,9 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
       if (/etc\/passwd/.test(f.replace(/%2f/gi,"/").replace(/\.\.\//g,"../"))) { res.writeHead(200); res.end("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:"); return; }
       res.writeHead(200); res.end("not found"); return;
     }
+    // A page that includes the file in the middle of its markup, and one that only talks about the entry.
+    if (u.pathname === "/page") { res.writeHead(200, { "content-type": "text/html" }); res.end(/etc\/passwd/.test(f) ? `<a href="?file=readme.txt">Readme</a><br><br>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n</div>` : "<div>readme</div>"); return; }
+    if (u.pathname === "/howto") { res.writeHead(200, { "content-type": "text/html" }); res.end(/etc\/passwd/.test(f) ? "<p>The first line of that file looks like <code>root:x:0:0:root:/root:/bin/bash</code>.</p>" : "<p>help</p>"); return; }
     res.writeHead(200); res.end("static"); // /safe ignores file
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -347,6 +404,9 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
     assert.match(vuln.reason, /traversal/i);
     const safe = await validateClaim(mk("/safe"), env);
     assert.equal(safe.state, "unproven", "a param the server ignores must not be proven");
+    const page = await validateClaim(mk("/page"), env);
+    assert.equal(page.state, "proven", `a file included in the middle of a page: ${page.reason}`);
+    assert.equal((await validateClaim(mk("/howto"), env)).state, "unproven", "a page that quotes the root entry is not the file");
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -488,6 +548,8 @@ test("error-disclosure: a read that answers with its stack trace is proven; an e
     if (u.pathname === "/kb/intro") return send(200, "an article");                                              // its sibling does not
     if (u.pathname === "/search") return u.searchParams.get("q") === "ok" ? send(200, "[]") : send(200, trace);  // the query decides
     if (u.pathname === "/crash") return send(500, trace);
+    // A form that fails on its body: the trace with one body, a normal answer with another.
+    if (u.pathname === "/calc" && req.method === "POST") { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => (/eqn=\d/.test(b) ? send(200, "4") : send(200, trace))); return; }
     send(404, "{}");
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -499,6 +561,13 @@ test("error-disclosure: a read that answers with its stack trace is proven; an e
     const ok = await run({ url: "/items/zz/", control: "/items/A1/" });
     assert.equal(ok.state, "proven", ok.reason); assert.equal(ok.ceiling, "low");
     assert.equal((await run({ url: "/crash" })).state, "proven", "an error status needs no control on the same route");
+    // A request with a body is a write: refused outside active mode, proven in it against a well-formed body.
+    assert.match((await run({ url: "/calc", method: "POST", body: "eqn=(", controlBody: "eqn=2%2B2" })).reason, /allowActiveTesting/);
+    const active: ValidatorEnv = { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }) };
+    const post = await validateClaim(claim("explore.error-disclosure", { url: "/calc", method: "POST", body: "eqn=(", controlBody: "eqn=2%2B2" }), active);
+    assert.equal(post.state, "proven", post.reason);
+    assert.match(post.evidence?.control ?? "", /well-formed body/);
+    assert.match((await validateClaim(claim("explore.error-disclosure", { url: "/calc", method: "POST", body: "eqn=(" }), active)).reason, /SAME route/, "HTTP 200 with a trace needs the same request with a body that works");
     assert.match((await run({ url: "/items/zz/" })).reason, /SAME route/, "HTTP 200 without a same-route control");
     assert.match((await run({ url: "/items/zz/", control: "/" })).reason, /SAME route/);
     assert.match((await run({ url: "/orders/zz/", control: "/orders/1/" })).reason, /no stack trace/);
