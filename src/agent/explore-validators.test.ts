@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -271,11 +272,67 @@ test("explore.injection proves OS command injection via a shell-evaluated arithm
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+// A shell that cannot close a quote says "Unterminated quoted string", words a database also uses: the claim must be
+// proven as what it is (a command line), by the computation, not as an SQL injection by that error line.
+test("explore.injection: a shell error on a quote is not an SQL injection; the command probe names it", async () => {
+  const srv = createServer((req, res) => {
+    let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => {
+      const address = new URLSearchParams(b).get("address") ?? "";
+      let out = "PING 127.0.0.1: 2 packets transmitted, 2 received";
+      const m = address.match(/echo (cr[0-9a-f]+)\$\(\(7\*7\)\)/);
+      if (m) out = `${m[1]}49`;
+      else if ((address.match(/'/g) ?? []).length % 2 === 1) out = "/bin/sh: 1: Syntax error: Unterminated quoted string";
+      res.writeHead(200, { "content-type": "text/html" }); res.end(`<pre>${out}</pre>`);
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-sh-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim({ id: "sh", class: "explore.injection", source: "llm", detail: { url: "/ping", param: "address", where: "body", value: "127.0.0.1" } }, env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /OS command injection/);
+    assert.doesNotMatch(v.reason, /SQL/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// A value reflected unescaped by a page that also hands it to a template engine: the evaluation is the finding.
+test("explore.injection: a reflection does not hide a template evaluation; a page that only reflects stays an XSS", async () => {
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    const name = u.searchParams.get("name") ?? "";
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(`<p>Hello ${u.pathname === "/greet" ? name.replace(/\{\{7\*7\}\}/g, "49") : name}</p>`);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-tpl-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const mk = (url: string): Claim => ({ id: "t", class: "explore.injection", source: "llm", detail: { url, param: "name", value: "ana" } });
+    const tpl = await validateClaim(mk("/greet"), env);
+    assert.equal(tpl.state, "proven", tpl.reason);
+    assert.match(tpl.reason, /Template\/expression injection/);
+    const xss = await validateClaim(mk("/echo"), env);
+    assert.equal(xss.state, "proven", xss.reason);
+    assert.match(xss.reason, /Reflected XSS/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 // --- explore.ssrf: out-of-band proof via a server that fetches the injected URL ---
 test("explore.ssrf proves SSRF out-of-band and denies a param the server does not fetch", async () => {
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     const target = u.searchParams.get("url");
+    // An open redirect: the server sends the CLIENT to the URL, it calls nothing itself.
+    if (u.pathname === "/go" && target) { res.writeHead(302, { location: target }); res.end(); return; }
+    // An XML import that resolves external entities: the server fetches what the document names.
+    if (u.pathname === "/import" && req.method === "POST") {
+      let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => { const m = /<!ENTITY\s+\w+\s+SYSTEM\s+"([^"]+)"/.exec(raw); (m ? fetch(m[1]!).catch(() => {}) : Promise.resolve()).then(() => { res.writeHead(200); res.end("imported"); }); });
+      return;
+    }
+    if (u.pathname === "/import-safe" && req.method === "POST") { req.resume(); res.writeHead(200); res.end("imported"); return; }
     if (u.pathname === "/fetch" && target) {
       // vulnerable: server-side fetch of the attacker-supplied URL
       fetch(target).then(() => { res.writeHead(200); res.end("fetched"); }).catch(() => { res.writeHead(200); res.end("err"); });
@@ -296,6 +353,18 @@ test("explore.ssrf proves SSRF out-of-band and denies a param the server does no
 
     const safe = await validateClaim(mk("/safe"), env);
     assert.equal(safe.state, "unproven", "a param the server never fetches must not be proven");
+    assert.equal((await validateClaim(mk("/go"), env)).state, "unproven", "an open redirect is the client's request, not the server's");
+    // A request the model wrote itself, with __CALLBACK_URL__ where the address goes.
+    const active: ValidatorEnv = { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }) };
+    const xml = (path: string): Claim => ({ id: "s", class: "explore.ssrf", source: "llm", detail: { request: { method: "POST", url: path, headers: { "content-type": "application/xml" }, body: '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "__CALLBACK_URL__">]><r>&x;</r>' } } });
+    const ent = await validateClaim(xml("/import"), active);
+    assert.equal(ent.state, "proven", ent.reason);
+    assert.match(ent.reason, /Server-side request caused by POST \/import/);
+    assert.equal((await validateClaim(xml("/import-safe"), active)).state, "unproven");
+    assert.match((await validateClaim(xml("/import"), env)).reason, /allowActiveTesting/);
+    assert.match((await validateClaim({ id: "s", class: "explore.ssrf", source: "llm", detail: { request: { method: "POST", url: "/import", body: "<r/>" } } }, active)).reason, /__CALLBACK_URL__/);
+    // Another declared host is not where a request the model wrote may go.
+    assert.match((await validateClaim({ id: "s", class: "explore.ssrf", source: "llm", detail: { request: { method: "POST", url: "http://127.0.0.1:9/import", body: "__CALLBACK_URL__" } } }, active)).reason, /only to the declared stagingUrl's origin/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -304,6 +373,9 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
   let stored = "";
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
+    if (req.method === "POST" && u.pathname === "/product") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); if (p.get("id") && p.get("name")) stored=p.get("description")??""; res.writeHead(200); res.end("ok"); }); return; }
+    // The same form taken from the query string.
+    if (u.pathname === "/product-q") { if (u.searchParams.get("id") && u.searchParams.get("name")) stored = u.searchParams.get("description") ?? ""; res.writeHead(200); res.end("ok"); return; }
     if (req.method === "POST" && u.pathname === "/comment") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); stored=p.get("text")??""; res.writeHead(200); res.end("saved"); }); return; }
     if (u.pathname === "/wall") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored}</div>`); return; }       // unescaped
     if (u.pathname === "/wall-safe") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored.replace(/</g,"&lt;")}</div>`); return; } // escaped
@@ -320,12 +392,23 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
     assert.match(proven.reason, /Stored XSS/);
     const safe = await validateClaim(mk("/wall-safe"), env);
     assert.equal(safe.state, "unproven", "escaped sink must not be proven");
+    // A form that stores nothing unless its other fields come with it.
+    const form = (extra: Record<string, unknown>): Claim => ({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/product", storeParam: "description", storeWhere: "body", retrieveUrl: "/wall", ...extra } });
+    assert.equal((await validateClaim(form({}), env)).state, "unproven", "without its other fields the form stores nothing");
+    const full = await validateClaim(form({ storeBody: { id: "3", name: "probe" } }), env);
+    assert.equal(full.state, "proven", full.reason);
+    stored = "";
+    const q = (extra: Record<string, unknown>): Claim => ({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/product-q", storeParam: "description", storeWhere: "query", storeMethod: "GET", retrieveUrl: "/wall", ...extra } });
+    assert.equal((await validateClaim(q({}), env)).state, "unproven");
+    const viaQuery = await validateClaim(q({ storeBody: "id=3&name=probe" }), env);
+    assert.equal(viaQuery.state, "proven", `in query mode the other fields go in the query: ${viaQuery.reason}`);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 // --- explore.lfi: path traversal returns /etc/passwd content ---
 test("explore.lfi proves path traversal and denies a param that ignores it", async () => {
   const { readFileSync } = await import("node:fs");
+  const stored: string[] = [];
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     const f = u.searchParams.get("file") ?? "";
@@ -334,6 +417,26 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
       if (/etc\/passwd/.test(f.replace(/%2f/gi,"/").replace(/\.\.\//g,"../"))) { res.writeHead(200); res.end("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:"); return; }
       res.writeHead(200); res.end("not found"); return;
     }
+    // A page that includes the file in the middle of its markup, and one that only talks about the entry.
+    if (u.pathname === "/page") { res.writeHead(200, { "content-type": "text/html" }); res.end(/etc\/passwd/.test(f) ? `<a href="?file=readme.txt">Readme</a><br><br>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n</div>` : "<div>readme</div>"); return; }
+    if (u.pathname === "/howto") { res.writeHead(200, { "content-type": "text/html" }); res.end(/etc\/passwd/.test(f) ? "<p>The first line of that file looks like <code>root:x:0:0:root:/root:/bin/bash</code>.</p>" : "<p>help</p>"); return; }
+    // A page that prints the file whatever the parameter says: nothing is traversed.
+    if (u.pathname === "/always") { res.writeHead(200, { "content-type": "text/html" }); res.end("<pre>root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n</pre>"); return; }
+    // An XML import that resolves external entities into the answer, one that stores them for /list to show, and one that does not resolve them.
+    if (/^\/(xml|xml-store|xml-store-any|xml-safe)$/.test(u.pathname) && req.method === "POST") {
+      let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => {
+        const m = /<!ENTITY\s+\w+\s+SYSTEM\s+"file:\/\/([^"]+)"/.exec(raw);
+        const got = u.pathname !== "/xml-safe" && m ? (m[1] === "/etc/passwd" ? "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n" : "") : "&x;";
+        if (u.pathname === "/xml-store") { stored.push(got); res.writeHead(302, { location: "/list" }); return res.end(); }
+        if (u.pathname === "/xml-store-any") { stored.push("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"); res.writeHead(302, { location: "/list" }); return res.end(); }
+        res.writeHead(200, { "content-type": "text/html" }); res.end(`<p>name: ${got}</p>`);
+      });
+      return;
+    }
+    // A redirect that follows the parameter to a page which happens to print the file: the request itself reads nothing.
+    if (u.pathname === "/jump") { res.writeHead(302, { location: u.searchParams.get("to") === "/etc/passwd" ? "/always" : "/safe" }); res.end(); return; }
+    if (u.pathname === "/list.json") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(stored.map((body, id) => ({ id, body })))); return; }
+    if (u.pathname === "/list") { res.writeHead(200, { "content-type": "text/html" }); res.end(`<ul>${stored.map((x) => `<li>${x}</li>`).join("")}</ul>`); return; }
     res.writeHead(200); res.end("static"); // /safe ignores file
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -347,6 +450,34 @@ test("explore.lfi proves path traversal and denies a param that ignores it", asy
     assert.match(vuln.reason, /traversal/i);
     const safe = await validateClaim(mk("/safe"), env);
     assert.equal(safe.state, "unproven", "a param the server ignores must not be proven");
+    const page = await validateClaim(mk("/page"), env);
+    assert.equal(page.state, "proven", `a file included in the middle of a page: ${page.reason}`);
+    assert.equal((await validateClaim(mk("/howto"), env)).state, "unproven", "a page that quotes the root entry is not the file");
+    assert.match((await validateClaim(mk("/always"), env)).reason, /already in the baseline/);
+    // A request the model wrote itself, with __FILE__ where the path goes.
+    const active: ValidatorEnv = { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }) };
+    const xml = (path: string, extra: Record<string, unknown> = {}): Claim => ({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "POST", url: path, headers: { "content-type": "application/xml" }, body: '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY x SYSTEM "file://__FILE__">]><r><name>&x;</name></r>' }, ...extra } });
+    const xxe = await validateClaim(xml("/xml"), active);
+    assert.equal(xxe.state, "proven", xxe.reason);
+    assert.match(xxe.reason, /Arbitrary file read through POST \/xml: the request returns the content of \/etc\/passwd/);
+    assert.match(xxe.evidence?.control ?? "", /a file that cannot exist/);
+    assert.equal((await validateClaim(xml("/xml-safe"), active)).state, "unproven", "entities that are not resolved read nothing");
+    assert.match((await validateClaim(xml("/xml"), env)).reason, /allowActiveTesting/);
+    const viaList = await validateClaim(xml("/xml-store", { readUrl: "/list" }), active);
+    assert.equal(viaList.state, "proven", viaList.reason);
+    assert.match(viaList.reason, /served at \/list/);
+    // The file's content now sits in the list: a second claim is proven by the copy its own request adds.
+    const again = await validateClaim(xml("/xml-store", { readUrl: "/list" }), active);
+    assert.equal(again.state, "proven", again.reason);
+    // The same record served as JSON: the file's line ends are escaped inside the string.
+    const viaJson = await validateClaim(xml("/xml-store", { readUrl: "/list.json" }), active);
+    assert.equal(viaJson.state, "proven", viaJson.reason);
+    // A record that shows the file whatever is asked: the control adds a copy too.
+    assert.match((await validateClaim(xml("/xml-store-any", { readUrl: "/list" }), active)).reason, /already served/);
+    assert.match((await validateClaim({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "POST", url: "/xml", body: "<r/>" } } }, active)).reason, /__FILE__/);
+    const jump = await validateClaim({ id: "l", class: "explore.lfi", source: "llm", detail: { request: { method: "GET", url: "/jump?to=__FILE__" } } }, env);
+    assert.equal(jump.state, "unproven", "the page a redirect leads to is not the request's answer");
+    assert.match(jump.reason, /redirects are not followed/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -474,6 +605,83 @@ test("cors: a server reflecting any origin with credentials is proven; a fixed a
   }
 });
 
+test("error-disclosure: a read that answers with its stack trace is proven; an error message, an echo, or a page that always prints one is not", async () => {
+  const trace = `Traceback (most recent call last):\n  File "/srv/app/shop/views.py", line 32, in detail\n    item = Item.objects.get(sku=sku)\nshop.models.DoesNotExist: Item matching query does not exist.`;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://x");
+    const send = (status: number, body: string) => { res.writeHead(status, { "content-type": "application/json" }); res.end(body); };
+    if (u.pathname === "/items/A1/" || u.pathname === "/") return send(200, JSON.stringify({ sku: "A1" }));
+    if (u.pathname.startsWith("/items/")) return send(200, JSON.stringify(trace.split("\n")));          // the trace, served with HTTP 200
+    if (u.pathname.startsWith("/orders/")) return send(500, JSON.stringify({ error: "Internal Server Error" })); // a message, no trace
+    if (u.pathname === "/echo") return send(500, u.searchParams.get("q") ?? "");                                 // an echo
+    if (u.pathname.startsWith("/docs/")) return send(200, `how to read a trace:\n${trace}`);                    // content
+    if (u.pathname === "/kb/tracing") return send(200, `an article:\n${trace}`);                                // one page prints a trace
+    if (u.pathname === "/kb/intro") return send(200, "an article");                                              // its sibling does not
+    if (u.pathname === "/search") return u.searchParams.get("q") === "ok" ? send(200, "[]") : send(200, trace);  // the query decides
+    if (u.pathname === "/crash") return send(500, trace);
+    // A form that fails on its body: the trace with one body, a normal answer with another.
+    if (u.pathname === "/calc" && req.method === "POST") { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => (/eqn=\d/.test(b) ? send(200, "4") : send(200, trace))); return; }
+    send(404, "{}");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-trace-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const run = (detail: Record<string, unknown>) => validateClaim(claim("explore.error-disclosure", detail), env);
+    const ok = await run({ url: "/items/zz/", control: "/items/A1/" });
+    assert.equal(ok.state, "proven", ok.reason); assert.equal(ok.ceiling, "low");
+    assert.equal((await run({ url: "/crash" })).state, "proven", "an error status needs no control on the same route");
+    // A request with a body is a write: refused outside active mode, proven in it against a well-formed body.
+    assert.match((await run({ url: "/calc", method: "POST", body: "eqn=(", controlBody: "eqn=2%2B2" })).reason, /allowActiveTesting/);
+    const active: ValidatorEnv = { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }) };
+    const post = await validateClaim(claim("explore.error-disclosure", { url: "/calc", method: "POST", body: "eqn=(", controlBody: "eqn=2%2B2" }), active);
+    assert.equal(post.state, "proven", post.reason);
+    assert.match(post.evidence?.control ?? "", /well-formed body/);
+    assert.match((await validateClaim(claim("explore.error-disclosure", { url: "/calc", method: "POST", body: "eqn=(" }), active)).reason, /controlBody/, "a request with a body needs the same request with a body that works");
+    assert.match((await run({ url: "/items/zz/" })).reason, /SAME route/, "HTTP 200 without a same-route control");
+    assert.match((await run({ url: "/items/zz/", control: "/" })).reason, /SAME route/);
+    assert.match((await run({ url: "/orders/zz/", control: "/orders/1/" })).reason, /no stack trace/);
+    assert.match((await run({ url: `/echo?q=${encodeURIComponent(trace)}` })).reason, /echo/);
+    assert.match((await run({ url: "/docs/a/", control: "/docs/b/" })).reason, /whatever is asked/);
+    assert.match((await run({ url: "/kb/tracing", control: "/kb/intro" })).reason, /SAME route/, "two pages, one of which shows a trace: the route does not fail on an id of the validator's own");
+    const q = await run({ url: "/search?q=%27", control: "/search?q=ok" });
+    assert.equal(q.state, "proven", q.reason);
+    assert.ok(ok.evidence?.sha256 && /HTTP 200/.test(ok.evidence.response ?? ""), "the proof keeps the status, an excerpt and the hash of the answer");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("throttle-bypass: a limiter that counts by X-Forwarded-For is proven; one that counts by the connection, or no limiter, is not", async () => {
+  for (const mode of ["header", "socket", "none"] as const) {
+    const hits = new Map<string, number>();
+    let forwarded = 0, claimed = 0;
+    const srv = createServer((req, res) => {
+      const xff = req.headers["x-forwarded-for"] as string | undefined;
+      if (xff) forwarded++;
+      if (req.headers["x-real-ip"] === "198.51.100.8") claimed++;
+      const key = mode === "header" ? xff ?? "socket" : "socket";
+      const n = (hits.get(key) ?? 0) + 1; hits.set(key, n);
+      if (mode !== "none" && n > 3) { res.writeHead(429, { "retry-after": "3600", "content-type": "application/json" }); return res.end(JSON.stringify({ detail: "throttled" })); }
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-throttle-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+      // The model cannot send the address header itself: the one in the claim is dropped.
+      const v = await validateClaim(claim("explore.throttle-bypass", { request: { method: "POST", url: "/lookup", headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.7", "x-real-ip": "198.51.100.8" }, body: "{\"ref\":\"1\"}" } }), env);
+      if (mode === "header") { assert.equal(v.state, "proven", v.reason); assert.match(v.reason, /X-Forwarded-For/); assert.equal(v.ceiling, "medium"); assert.ok(forwarded <= 2, "only the validator's own spoofed requests carry the header"); assert.ok(v.evidence?.sha256, "the answered request's body is kept"); }
+      else if (mode === "socket") { assert.equal(v.state, "unproven"); assert.match(v.reason, /does not trust it/); }
+      else { assert.equal(v.state, "unproven"); assert.match(v.reason, /no limit was reached/); }
+      assert.equal(claimed, 0, "an address header written in the claim is never sent");
+      // A write is repeated only in active mode.
+      const passive = await validateClaim(claim("explore.throttle-bypass", { request: { method: "POST", url: "/lookup" } }), { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }) });
+      assert.match(passive.reason, /allowActiveTesting/);
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 test("redirect: a route that redirects to the ?next= value is proven; one that ignores it is not", async () => {
   for (const vulnerable of [true, false]) {
     const srv = createServer((req, res) => {
@@ -495,6 +703,180 @@ test("redirect: a route that redirects to the ?next= value is proven; one that i
       else assert.equal(v.state, "unproven", v.reason);
     } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
   }
+});
+
+test("redirect: a route that writes the scheme itself is proven with a bare host; a relative redirect is not", async () => {
+  for (const mode of ["scheme", "relative"]) {
+    const srv = createServer((req, res) => {
+      const to = decodeURIComponent(new URL(req.url!, "http://x").pathname.replace(/^\/out\//, ""));
+      // scheme: "http://" + value, so a full URL comes out mangled and a bare host goes through. relative: a path on this site.
+      res.writeHead(302, { location: mode === "scheme" ? `http://${to}` : `/pages/${to}` });
+      res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const dir = mkdtempSync(join(tmpdir(), "crenel-redir-"));
+    try {
+      const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+      const v = await validateClaim(claim("explore.redirect", { url: "/out/__INJECT__" }), env);
+      if (mode === "scheme") assert.equal(v.state, "proven", v.reason);
+      else assert.equal(v.state, "unproven", v.reason);
+    } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("redirect: the bare-host form is also tried when the redirect is a meta-refresh", async () => {
+  const srv = createServer((req, res) => {
+    const to = new URL(req.url!, "http://x").searchParams.get("to") ?? "";
+    res.writeHead(200, { "content-type": "text/html" }); res.end(`<meta http-equiv="refresh" content="0; url=http://${to.replace(/[<>"]/g, "")}">`);
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-redir-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.redirect", { url: "/leave", param: "to" }), env);
+    assert.equal(v.state, "proven", v.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a login that lets one request through is not an SQL bypass", async () => {
+  // The second request of the run is accepted, whatever it carries: a lockout that lifts, a one-time grace.
+  let n = 0;
+  const srv = createServer((_req, res) => {
+    n++;
+    if (n === 2) { res.writeHead(200, { "content-type": "application/json" }); res.end('{"session":"s-1","welcome":"back"}'); return; }
+    res.writeHead(401, { "content-type": "application/json" }); res.end('{"message":"wrong credentials"}');
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-bypass-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/login", param: "user", value: "x" }), env);
+    assert.equal(v.state, "unproven", v.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a rate limiter that sets in between two probes is not a boolean differential", async () => {
+  // The route ignores its parameter. limit: from the Nth request on, HTTP 429. flip: the answer changes once, mid-run, with HTTP 200.
+  for (const mode of ["limit", "flip"]) {
+    for (const after of [1, 2, 3, 4, 5, 8]) {
+      let n = 0;
+      const srv = createServer((_req, res) => {
+        n++;
+        if (n > after && mode === "limit") { res.writeHead(429, { "content-type": "application/json" }); res.end('{"error":"too many requests"}'); return; }
+        res.writeHead(200, { "content-type": "application/json" }); res.end(n > after ? '{"data":{"item":"maintenance"}}' : '{"data":{"item":null}}');
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      const dir = mkdtempSync(join(tmpdir(), "crenel-limit-"));
+      try {
+        const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+        const v = await validateClaim(claim("explore.injection", { url: "/item", param: "q", value: "x" }), env);
+        assert.equal(v.state, "unproven", `${mode} after ${after}: ${v.reason}`);
+        if (mode === "limit") { assert.match(v.reason, /rate limiter answered \(HTTP 429\)/); assert.equal(n, after + 1, "the probes stop at the limiter's first answer"); }
+      } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  }
+});
+
+test("injection: markup reflected in an attribute is proven only when the quote gets through, and never under a policy that forbids inline script", async () => {
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), q = u.searchParams.get("q") ?? "";
+    const html = (b: string, h: Record<string, string> = {}) => { res.writeHead(200, { "content-type": "text/html", ...h }); res.end(b); };
+    // The value goes back into the field as it came.
+    if (u.pathname === "/field") return html(`<form><input name="q" value="${q}"></form>`);
+    // The quotes are escaped, the brackets are not: the value never leaves the attribute.
+    if (u.pathname === "/field-quoted") return html(`<form><input name="q" value="${q.replace(/"/g, "&quot;")}"></form>`);
+    // Reflected in the page's text, under a policy that runs no inline script; and under one that does.
+    if (u.pathname === "/policy") return html(`<p>${q}</p>`, { "content-security-policy": "script-src 'self'" });
+    if (u.pathname === "/policy-inline") return html(`<p>${q}</p>`, { "content-security-policy": "script-src 'self' 'unsafe-inline'" });
+    // Two policies, sent as two headers: the second runs no inline script.
+    if (u.pathname === "/two-policies") { res.writeHead(200, [["content-type", "text/html"], ["content-security-policy", "script-src 'self' 'unsafe-inline'"], ["content-security-policy", "default-src 'self'"]]); res.end(`<p>${q}</p>`); return; }
+    // The value goes into a script's string as it came; the same with the slash of a closing tag escaped; and into a comment.
+    if (u.pathname === "/in-script") return html(`<script>var q = "${q}";</script><p>ok</p>`);
+    if (u.pathname === "/in-script-escaped") return html(`<script>var q = "${q.replace(/<\//g, "<\\/")}";</script><p>ok</p>`);
+    if (u.pathname === "/in-comment") return html(`<p>ok</p><!-- q: ${q} -->`);
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-attr-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const at = (path: string) => validateClaim(claim("explore.injection", { url: `${path}?q=1`, param: "q" }), env);
+    const field = await at("/field");
+    assert.equal(field.state, "proven", field.reason);
+    assert.match(field.reason, /closes the double-quoted attribute/);
+    const quoted = await at("/field-quoted");
+    assert.equal(quoted.state, "unproven", quoted.reason);
+    assert.match(quoted.reason, /inside an attribute value/);
+    const policy = await at("/policy");
+    assert.equal(policy.state, "unproven", policy.reason);
+    assert.match(policy.reason, /Content-Security-Policy forbids inline script/);
+    assert.equal((await at("/policy-inline")).state, "proven");
+    const two = await at("/two-policies");
+    assert.equal(two.state, "unproven", two.reason);
+    assert.match(two.reason, /Content-Security-Policy forbids inline script/);
+    const script = await at("/in-script");
+    assert.equal(script.state, "proven", script.reason);
+    assert.match(script.reason, /closes the script element/);
+    const escaped = await at("/in-script-escaped");
+    assert.equal(escaped.state, "unproven", escaped.reason);
+    assert.match(escaped.reason, /inside the text of a script element/);
+    const comment = await at("/in-comment");
+    assert.equal(comment.state, "proven", comment.reason);
+    assert.match(comment.reason, /closes the HTML comment/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("injection: a value evaluated as a server-side expression is proven by TRUE written twice and FALSE, a literal comparison is not", async () => {
+  const rows = [{ owner: "ana", stocks: 10 }, { owner: "bob", stocks: 40 }, { owner: "cy", stocks: 70 }];
+  let turn = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), t = u.searchParams.get("threshold") ?? "0";
+    // Like a store read without a sort, the rows come in another order at each request.
+    const page = (list: typeof rows) => { turn++; res.writeHead(200, { "content-type": "text/html" }); res.end(`<ul>\n${list.map((_, i) => list[(i + turn) % list.length]!).map((r) => `<li>${r.owner} ${r.stocks}</li>`).join("\n")}\n</ul>`); };
+    // The value is pasted into the condition the store evaluates for each row.
+    if (u.pathname === "/where") { try { return page(rows.filter((r) => runInNewContext(`owner == 'ana' && stocks > '${t}'`, { owner: r.owner, stocks: r.stocks }))); } catch { res.writeHead(500); return res.end("error"); } }
+    // The value is compared as a value; and a page that echoes it back.
+    if (u.pathname === "/literal") return page(rows.filter((r) => r.owner === "ana" && r.stocks > Number(t)));
+    if (u.pathname === "/echo") { res.writeHead(200, { "content-type": "text/plain" }); return res.end(`no result for ${t}`); }
+    res.writeHead(404); res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-expr-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const v = await validateClaim(claim("explore.injection", { url: "/where?threshold=1", param: "threshold" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /server-side expression/);
+    assert.doesNotMatch(v.reason, /SQL injection/);
+    assert.equal((await validateClaim(claim("explore.injection", { url: "/literal?threshold=1", param: "threshold" }), env)).state, "unproven");
+    assert.equal((await validateClaim(claim("explore.injection", { url: "/echo?threshold=1", param: "threshold" }), env)).state, "unproven", "an echoed value differs between the two TRUE forms");
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("redirect: a route behind a login is read as the account that reaches it", async () => {
+  const srv = createServer((req, res) => {
+    const next = new URL(req.url!, "http://x").searchParams.get("to") ?? "";
+    // Without the session every request goes to the login page, whatever the parameter says.
+    res.writeHead(302, { location: req.headers.authorization === "Bearer tok-a" && next ? next : "/login" });
+    res.end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-redir-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { token: "tok-a" } } } } };
+    assert.equal((await validateClaim(claim("explore.redirect", { url: "/go", param: "to" }), env)).state, "unproven", "anonymous: the login page, not the parameter");
+    const v = await validateClaim(claim("explore.redirect", { url: "/go", param: "to", as: "a" }), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.evidence?.request ?? "", /as account A/);
+    assert.match((await validateClaim(claim("explore.redirect", { url: "/go", param: "to", as: "b" }), env)).reason, /no session for account B/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("cross-actor: an endpoint public to anon that carries the owner's marker escalates to a proven anonymous leak", async () => {
@@ -769,6 +1151,38 @@ test("cross-actor: an object every account may read (a catalog behind login) is 
     assert.match(catalog.reason, /nothing shows the object is B's/);
     const basket = await validateClaim(claim("explore.cross-actor", { url: "/api/baskets/5", attacker: "a", owner: "b" }), env);
     assert.equal(basket.state, "proven", basket.reason);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cross-actor: with opaque tokens, an object is tied to an account by the id the config declares or its account record gives", async () => {
+  const srv = createServer((req, res) => {
+    const who = req.headers.authorization === "Bearer opaque-token-a" ? 1 : req.headers.authorization === "Bearer opaque-token-b" ? 2 : 0;
+    const json = (st: number, b: unknown) => { res.writeHead(st, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
+    if (!who) return json(401, {});
+    if (req.url === "/api/results/56") return json(200, { exam: "Physics", user: 2, score: "75.00" }); // B's result, readable by A
+    if (req.url === "/api/results/57") return json(200, { exam: "Physics", user: 1, score: "70.00" }); // A's own result
+    if (req.url === "/api/lessons/3") return json(200, { title: "Optics", user: 9 });                  // someone else's, same for all
+    return json(404, {});
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-ids-"));
+  try {
+    const mk = (a: Record<string, unknown>, b: Record<string, unknown>): ValidatorEnv => ({
+      scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: { a: { token: "opaque-token-a", ...a }, b: { token: "opaque-token-b", ...b } } } },
+    });
+    const read = (url: string, env: ValidatorEnv) => validateClaim(claim("explore.cross-actor", { url, attacker: "a", owner: "b" }), env);
+    assert.match((await read("/api/results/56", mk({}, {}))).reason, /nothing shows the object is B's/, "no identity at all: a lead, as before");
+    const declared = await read("/api/results/56", mk({ id: 1 }, { id: 2 }));
+    assert.equal(declared.state, "proven", declared.reason);
+    const derived = await read("/api/results/56", mk({ ids: ["1"] }, { ids: ["2"] }));
+    assert.equal(derived.state, "proven", derived.reason);
+    // The attacker's own object, and an object owned by neither, prove nothing.
+    assert.equal((await read("/api/results/57", mk({ id: 1 }, { id: 2 }))).state, "unproven");
+    assert.equal((await read("/api/lessons/3", mk({ id: 1 }, { id: 2 }))).state, "unproven");
+    // Two slots that share an id are not shown to be two tenants.
+    assert.match((await read("/api/results/56", mk({ ids: ["1", "2"] }, { id: 2 }))).reason, /share the id 2/);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

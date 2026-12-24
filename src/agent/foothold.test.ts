@@ -69,6 +69,14 @@ function app() {
         return json(200, { sub: me.sub, role: roles[me.sub] });
       }
       if (path === "/locked-me" && req.method === "PUT") return json(403, { error: "roles are set by an administrator" });
+      // The same object as a server-rendered site shows and takes it: a form page, a urlencoded POST, then a redirect.
+      if (path === "/profile-form" || path === "/guarded-profile-form") {
+        if (!me) { res.writeHead(302, { location: "/signin" }); return res.end(); }
+        if (req.method === "GET") { res.writeHead(200, { "content-type": "text/html" }); return res.end(`<form method="post"><input type="hidden" name="username" value="${me.sub}"><input name="phone" value="${phones[me.sub]}"><input type="password" name="password"></form>`); }
+        const f = new URLSearchParams(Buffer.concat(chunks).toString()), target = f.get("username") ?? "";
+        if (target in phones && !(path === "/guarded-profile-form" && target !== me.sub) && f.get("phone")) phones[target] = f.get("phone")!;
+        res.writeHead(302, { location: path }); return res.end();
+      }
       if (path === "/profile" || path === "/guarded-profile") {
         if (!me) return json(401, { error: "no" });
         if (req.method === "GET") return json(200, { username: me.sub, phone: phones[me.sub] });
@@ -176,6 +184,21 @@ test("cross-actor-write on an existing object: A changing B's profile is proven 
     const guarded = await validateClaim(claim("explore.cross-actor-write", { ...d, readUrl: "/guarded-profile", objectUrl: "/guarded-profile" }), env);
     assert.equal(guarded.state, "unproven");
     assert.equal(a.phones.ben, "phone-of-ben");
+  });
+});
+
+test("cross-actor-write on an existing object shown as a form: the owner's page is read by its form control", async () => {
+  await withApp(async (env, a) => {
+    const d = { readUrl: "/profile-form", objectUrl: "/profile-form", method: "POST", bodyType: "form", body: { username: "ben" }, field: "phone", owner: "b", attacker: "a" };
+    const v = await validateClaim(claim("explore.cross-actor-write", d), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /Account A changes B's existing object/);
+    assert.match(v.reason, /the owner put "phone" back/);
+    assert.equal(a.phones.ben, "phone-of-ben");
+    const guarded = await validateClaim(claim("explore.cross-actor-write", { ...d, readUrl: "/guarded-profile-form", objectUrl: "/guarded-profile-form" }), env);
+    assert.equal(guarded.state, "unproven");
+    assert.equal(a.phones.ben, "phone-of-ben");
+    assert.match((await validateClaim(claim("explore.cross-actor-write", { ...d, field: "password" }), env)).reason, /"password" is not in the owner's read/);
   });
 });
 

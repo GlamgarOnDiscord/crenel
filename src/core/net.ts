@@ -256,7 +256,8 @@ export async function safeFetch(
   const cap = Math.min(init.maxBytes ?? MAX_BYTES, 16 * 1024 * 1024);
   let current = url;
   let carried = withScheme(init.headers, scope.authScheme, scope.authHeader);
-  const method = (init.method ?? "GET").toUpperCase();
+  let method = (init.method ?? "GET").toUpperCase();
+  let payload = init.body;
   if (READ_METHODS.has(method) && init.body !== undefined) {
     const why = `Refused: ${method} ${url} cannot carry a request body`;
     scope.onRequest?.({ method, url, refused: why });
@@ -299,8 +300,8 @@ export async function safeFetch(
     try {
       // A body only goes out when it passed readOnlyPost above, or under allowActiveTesting.
       res = testTransport?.fetch
-        ? await testTransport.fetch(current, { method, headers, body: init.body, redirect: "manual", signal })
-        : await fetchPinned(current, targets, { method, headers, body: init.body, signal });
+        ? await testTransport.fetch(current, { method, headers, body: payload, redirect: "manual", signal })
+        : await fetchPinned(current, targets, { method, headers, body: payload, signal });
     } catch (err) {
       scope.onRequest?.({ method, url: current, error: (err as Error).message });
       throw err;
@@ -320,6 +321,12 @@ export async function safeFetch(
       const next = new URL(res.headers.get("location")!, current).toString();
       await res.body?.cancel().catch(() => {});
       carried = redirectHeaders(carried, current, next, scope.authHeader);
+      // As a browser follows it (Fetch, HTTP-redirect fetch): a 303, or a 301/302 answering a POST, is followed by a GET
+      // without the body. Sending the write again to where it points would repeat it, and loops on Post/Redirect/Get.
+      if ((res.status === 303 && method !== "GET" && method !== "HEAD") || ((res.status === 301 || res.status === 302) && method === "POST")) {
+        method = "GET"; payload = undefined;
+        if (carried) carried = Object.fromEntries(Object.entries(carried).filter(([k]) => !/^content-(type|length|encoding|language|location)$/i.test(k)));
+      }
       current = next; // re-validated at the top of the next iteration
       continue;
     }

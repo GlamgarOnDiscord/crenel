@@ -26,7 +26,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { z } from "zod";
 import type { Config } from "../core/config.js";
 import { safeFetch, type SafeResponse } from "../core/net.js";
-import { deriveMarkers, WHOAMI_PATHS } from "./markers.js";
+import { deriveIds, deriveMarkers, tokenIdentity, WHOAMI_PATHS } from "./markers.js";
 import { ensureSessions, sessionCookie } from "./sessions.js";
 import { Scope, ScopeError, type NetEvent } from "../core/scope.js";
 import type { Check, Finding, Severity } from "../core/types.js";
@@ -108,7 +108,7 @@ const requestOrLine = z.preprocess((v) => {
   return m ? { method: m[1]!.toUpperCase(), url: m[2]! } : { url: v.trim() };
 }, requestShape);
 const severity = z.enum(["info", "low", "medium", "high", "critical"]);
-const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "no-rate-limit": "explore.no-rate-limit", "weak-credential": "explore.weak-credential", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag" } as const;
+const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "no-rate-limit": "explore.no-rate-limit", "weak-credential": "explore.weak-credential", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag", "error-disclosure": "explore.error-disclosure", "throttle-bypass": "explore.throttle-bypass" } as const;
 const TOOL_ARGS = {
   "http.request": requestShape,
   "code.search": z.object({ pattern: z.string().min(1).max(200), glob: z.string().max(100).optional(), ignoreCase: z.boolean().optional() }),
@@ -212,6 +212,7 @@ export class Explorer {
   private residue: string[] = [];
   private provenSubjects = new Set<string>();
   private noted = new Set<string>();
+  private idsTried = false;
   private repeatedProofs = 0;
   private duplicateReads = 0;
   private readonly readCache = new Map<string, string>();
@@ -395,25 +396,27 @@ export class Explorer {
         `   secret: {request:{url,as?}}. Prouvé si la réponse contient une clé secrète de forme connue (pas une clé publique).\n` +
         `   credential-exposure: {request:{method?,url,as?,body?}}. Fuite d'identifiants: prouvé si la réponse à cette lecture contient le mot de passe d'un AUTRE compte de test (en clair ou en condensat md5/sha non salé), que le validateur connaît et que tu ne vois jamais. À soumettre pour tout point qui renvoie des comptes avec un champ password/hash (debug, liste d'utilisateurs, export, dump obtenu par injection), en anonyme ou depuis un autre compte.\n` +
         `   file-match: {file, text, line?}. Prouvé si le texte cité (12 caractères min.) est dans le fichier.\n` +
-        `   injection: {url, param, where?:"query"|"body"|"json", value?, method?, as?, timing?:true pour une SQLi aveugle temporelle (dernier recours quand aucun différentiel booléen/erreur n'apparaît)} pour un point REST (where:"json" place le paramètre dans un corps JSON pour les API JSON), OU {url, gql:"{ champ(arg:\\"__INJECT__\\"){...} }"} pour GraphQL (mets __INJECT__ là où la charge entre), OU {url:"/users/__INJECT__", value:"une valeur valide du segment"} quand le paramètre est un SEGMENT DE CHEMIN (mets __INJECT__ à la place du segment; value est la valeur normale, qui sert de référence). Le validateur génère LUI-MÊME ses charges et prouve par oracle générique: SQLi (une condition VRAIE répond comme la base, une FAUSSE diverge; ou une erreur SQL), XSS réfléchi (balise injectée renvoyée non échappée), injection de template/commande (un calcul 7*7=49 que le serveur a évalué), NoSQL (opérateurs $ne/$eq en query bracket, body JSON, ou body multi-champ via bodyTemplate avec "__INJECT__" au champ ciblé, ex. login {user, pass:"__INJECT__"}: toujours-vrai répond comme la base, toujours-faux diverge). Un paramètre ignoré n'est jamais prouvé.`,
-        `   ssrf: {url, param (ou gql), where?, method?, as?}. Prouvé hors-bande : un écouteur reçoit la requête que le serveur a faite vers l'URL de rappel injectée (l'adresse de rappel vient de la config, jamais de la claim). En GraphQL, écris __CALLBACK_URL__ là où va une URL, ou __CALLBACK_HOST__, __CALLBACK_PORT__ (sans guillemets si Int) et "/__INJECT__" pour un hôte, un port et un chemin séparés: le validateur les remplit.${ssrfCb}`,
-        `   stored-xss: {storeUrl, storeParam (ou storeGql avec __INJECT__), storeWhere?, retrieveUrl, retrieveGql?, renderUrl?}. Pour une XSS STOCKÉE: le validateur stocke un marqueur <svg> via la 1re requête puis vérifie qu'il est servi NON échappé par la 2e (retrieveUrl). Si la valeur revient dans du JSON (API, GraphQL), ajoute renderUrl: la PAGE HTML du front qui affiche cet enregistrement; le validateur la charge dans un vrai navigateur et prouve l'exécution.`,
+        `   injection: {url, param, where?:"query"|"body"|"json", value?, body?: les AUTRES champs du formulaire ou de l'objet quand la requête en exige (chaîne, ex. "submit=Search&category=1" ou un objet JSON sérialisé), method?, as?, timing?:true pour une SQLi aveugle temporelle (dernier recours quand aucun différentiel booléen/erreur n'apparaît)} pour un point REST (where:"json" place le paramètre dans un corps JSON pour les API JSON), OU {url, gql:"{ champ(arg:\\"__INJECT__\\"){...} }"} pour GraphQL (mets __INJECT__ là où la charge entre), OU {url:"/users/__INJECT__", value:"une valeur valide du segment"} quand le paramètre est un SEGMENT DE CHEMIN (mets __INJECT__ à la place du segment; value est la valeur normale, qui sert de référence). Le validateur génère LUI-MÊME ses charges et prouve par oracle générique: SQLi (une condition VRAIE répond comme la base, une FAUSSE diverge; ou une erreur SQL), XSS réfléchi (balise injectée renvoyée non échappée), injection de template/commande (un calcul 7*7=49 que le serveur a évalué), NoSQL (opérateurs $ne/$eq en query bracket, body JSON, ou body multi-champ via bodyTemplate avec "__INJECT__" au champ ciblé, ex. login {user, pass:"__INJECT__"}: toujours-vrai répond comme la base, toujours-faux diverge). Un paramètre ignoré n'est jamais prouvé.`,
+        `   ssrf: {url, param (ou gql), where?, method?, as?}. Prouvé hors-bande : un écouteur reçoit la requête que le serveur a faite vers l'URL de rappel injectée (l'adresse de rappel vient de la config, jamais de la claim). En GraphQL, écris __CALLBACK_URL__ là où va une URL, ou __CALLBACK_HOST__, __CALLBACK_PORT__ (sans guillemets si Int) et "/__INJECT__" pour un hôte, un port et un chemin séparés: le validateur les remplit. Quand l'appel sortant ne vient pas d'un simple paramètre (entité externe XML, objet désérialisé, code évalué, webhook), donne à la place {request:{method?,url,as?,headers?,body?}} avec __CALLBACK_URL__ là où va l'adresse (dans l'url ou le corps): même preuve, par le rappel reçu.${ssrfCb}`,
+        `   stored-xss: {storeUrl, storeParam (ou storeGql avec __INJECT__), storeWhere?:"body"|"json"|"query", storeBody?: les AUTRES champs que la requête d'écriture exige (objet ou chaîne, ex. {"id":"3","code":"x","submit":"Save"}), retrieveUrl, retrieveGql?, renderUrl?}. Pour une XSS STOCKÉE: le validateur stocke un marqueur <svg> via la 1re requête puis vérifie qu'il est servi NON échappé par la 2e (retrieveUrl). Si la valeur revient dans du JSON (API, GraphQL), ajoute renderUrl: la PAGE HTML du front qui affiche cet enregistrement; le validateur la charge dans un vrai navigateur et prouve l'exécution.`,
         `   no-rate-limit: {as:"a"|"b"}. Absence de limitation de débit et de verrouillage sur le login DÉCLARÉ de ce compte: le validateur envoie une rafale de mauvais mots de passe puis le vrai. Rien d'autre à fournir. Soumets-la en fin d'exploration (une cible qui verrouille le compte le rend inutilisable ensuite), de préférence sur un compte dont tu n'as plus besoin.`,
         `   weak-credential: {username}. Mot de passe devinable: un identifiant de compte que tu as VU dans une réponse (liste d'utilisateurs, fuite, page), jamais un compte de test déclaré. Le validateur essaie lui-même une courte liste fixe de mots de passe courants sur le login déclaré, avec un témoin; tu ne fournis aucun mot de passe. Vise d'abord les comptes à privilèges (admin, support).`,
         `   dom-xss: {url, param, where?}. Pour une XSS DOM (reflétée par le JS de la page, pas dans le HTML brut): le validateur charge l'URL dans un vrai navigateur et prouve si le script injecté s'exécute (alert avec nonce).`,
-        `   lfi: {url, param, where?} ou, quand le fichier est nommé par un segment du chemin, {url avec __INJECT__ à cet endroit, where:"path"}. Path traversal / LFI: le validateur fait lire un fichier système connu via ../ (plusieurs encodages) et prouve par le contenu du fichier (ex. root:x:0:0 de /etc/passwd).`,
+        `   lfi: {url, param, where?} ou, quand le fichier est nommé par un segment du chemin, {url avec __INJECT__ à cet endroit, where:"path"}. Path traversal / LFI: le validateur fait lire un fichier système connu via ../ (plusieurs encodages) et prouve par le contenu du fichier (ex. root:x:0:0 de /etc/passwd). Quand la lecture ne passe pas par un simple paramètre à traverser (entité externe XML/XXE, objet désérialisé, code ou commande évalués, inclusion nommée dans un corps), donne à la place {request:{method?,url,as?,headers?,body?}, readUrl?} avec __FILE__ là où va le chemin du fichier (ex. "file://__FILE__" dans une entité, "cat __FILE__" dans une commande); pour un envoi de fichier, écris toi-même le corps multipart et son en-tête content-type avec boundary. Le validateur nomme d'abord un fichier qui ne peut pas exister, puis /etc/passwd, et prouve par le contenu du fichier dans la réponse (ou dans readUrl quand c'est une autre page qui sert ce que la requête a stocké). C'est la preuve à utiliser pour une XXE ou une exécution de code que tu as constatée.`,
         `   jwt-none: {url, as?, override?}. Le validateur prend le JWT du compte configuré (as, défaut "a"), forge une version non signée (alg:none, claims modifiables via override) et prouve si le serveur l'accepte là où l'anonyme est refusé. (jwt-forge couvre aussi confusion et secret faible.)`,
         `   mass-assignment: {url, field, value, update?, readUrl?, method?, bodyType?, as?}. Un champ que le client ne devrait pas pouvoir fixer (role, isAdmin, credits, plan, verified…): le validateur lit l'objet de l'acteur, fait un update SANS le champ (contrôle: il ne doit pas bouger) puis AVEC field=value, et prouve si la relecture montre exactement value. Mutant, sur l'objet de l'acteur, donc mode actif requis. Pour un champ fixé à la CRÉATION (inscription avec role:"admin"): {mode:"create", url (POST de création), update (le corps; "__UNIQUE__" dans une chaîne devient une valeur neuve, ex. un e-mail), field, value, readUrl avec ":id" (ou, si la création ne renvoie pas d'id, readUrl = une LISTE qui renvoie les objets créés: chaque objet y est retrouvé par sa valeur __UNIQUE__), as?}: deux objets sont créés (sans puis avec le champ) et relus par leur id.`,
         `   cross-actor-write: {createUrl, createBody, objectUrl (avec ":id"), idField? (quand l'objet est adressé par autre chose qu'un id: "slug", "name"…, lu dans la réponse de création), createMethod?:"POST"|"PUT" (PUT quand l'API crée avec PUT), method:"DELETE"|"PUT"|"PATCH"|"POST" (POST quand l'API modifie avec POST), field?, value?, body?, owner?:"b", attacker?:"a"}. Écriture entre comptes: le validateur fait CRÉER l'objet par le propriétaire (createBody; "__UNIQUE__" devient une valeur neuve), le relit, tente l'écriture sans identifiants (témoin) puis en tant qu'attaquant, et prouve si seule l'écriture de l'attaquant supprime l'objet (404 pour le propriétaire) ou fixe field=value. Mode actif requis.`,
-        `   account-takeover: {url avec ":victim" à la place de l'identifiant de connexion du compte visé, method?:"PUT"|"PATCH"|"POST", body avec "__PASSWORD__" là où va le nouveau mot de passe, attacker?:"a", victim?:"b"}. Prise de contrôle de compte: quand une route de changement de mot de passe (ou de réinitialisation) semble ne pas vérifier le propriétaire. Le validateur écrit un mot de passe que lui seul connaît sur le compte de la victime en tant qu'attaquant, prouve par la CONNEXION de la victime (le nouveau passe, l'ancien non; une cible inexistante est refusée), puis restaure l'ancien. Ne tente jamais ce changement toi-même avec http.request. Mode actif requis.`,
+        `   account-takeover: {url (avec ":victim" à la place de l'identifiant de connexion du compte visé quand il est dans l'URL, ou ":victimId" à la place de son id, alors avec idFrom), method?:"PUT"|"PATCH"|"POST", body avec "__PASSWORD__" là où va le nouveau mot de passe (et, quand le compte visé est nommé dans le corps, "__VICTIM__" pour son identifiant de connexion ou "__VICTIM_ID__" pour son id), bodyType?:"form" (formulaire: body est alors un objet champ → valeur), idFrom?:{url, field} (obligatoire avec "__VICTIM_ID__": la page ou la réponse où le compte visé lit son propre id, et le nom du champ ou du contrôle de formulaire), attacker?:"a", victim?:"b"}. Prise de contrôle de compte: quand une route de changement de mot de passe (ou de réinitialisation) semble ne pas vérifier le propriétaire. Le validateur écrit un mot de passe que lui seul connaît sur le compte de la victime en tant qu'attaquant, prouve par la CONNEXION de la victime (le nouveau passe, l'ancien non; une cible inexistante est refusée), puis restaure l'ancien. Ne tente jamais ce changement toi-même avec http.request. Mode actif requis.`,
         `   user-enum: {url, existing (un identifiant que le point d'accès possède), field (le champ identifiant) ou bodyTemplate avec "__USER__", password?, where?, method?}. Énumération d'utilisateurs: le validateur envoie la requête avec cet identifiant puis avec DEUX identifiants aléatoires inexistants, et prouve si la réponse à l'existant diffère de celle, stable, aux deux inexistants. Vise le login ou une vérification de disponibilité; pas de reset qui envoie un e-mail, et pas une inscription, qui crée un vrai compte à chaque nom inconnu.`,
         `   cross-actor-write sur un objet qui EXISTE DÉJÀ (profil, réglages, objet unique qu'aucune requête ne crée): {readUrl (la lecture de SON objet par le propriétaire, ex. /profile), objectUrl (où part l'écriture), method:"PUT"|"PATCH"|"POST", body (le corps qui désigne l'objet du propriétaire: son identifiant, son nom…), field (le champ modifié, visible dans readUrl), value? (seulement si le champ a un format imposé), bodyType?, owner?:"b", attacker?:"a"}, sans createUrl. Le validateur lit, écrit sans identifiants puis en tant qu'attaquant, relit, et le propriétaire remet l'ancienne valeur. Une écriture ne passe JAMAIS par la classe replay.\n` +
         `   priv-escalation: {updateUrl (modif de son propre objet), update (le corps), field, value, gateUrl (un point d'accès que le compte ne peut PAS atteindre), as, method?}. Élévation de privilège: le validateur vérifie que gateUrl refuse le compte (deux fois) et l'anonyme, écrit field=value sur l'objet du compte, et prouve si gateUrl répond ENSUITE au compte (accès gagné). Mode actif requis.`,
         `   data-exposure: {url, as?}. Exposition de données en masse: le validateur lit l'endpoint avec le compte et prouve si la réponse contient les marqueurs d'au moins DEUX autres comptes (liste/recherche non filtrée), là où l'anonyme est refusé (différent de cross-actor qui vise un seul objet).`,
         `   bfla: {url, privileged: le compte à qui la fonction est destinée (doit être marqué accounts.<x>.privileged dans la config), normal:"a", method?, body?}. Autorisation au niveau fonction: le validateur appelle la fonction avec le compte privilégié et le compte normal, prouve si le normal l'atteint comme le privilégié alors que l'anonyme et une variante absurde sont refusés.`,
+        `   error-disclosure: {url: la lecture GET qui échoue, control?: une lecture bien formée sur la MÊME route qui répond sans trace, as?} OU, quand c'est un formulaire ou un appel avec corps qui échoue, {url, method:"POST", body: le corps (chaîne) qui fait échouer, controlBody: un corps bien formé pour la même requête, contentType?, as?}. Trace d'exécution servie dans une réponse (fichiers, numéros de ligne, pile d'appels: une vraie pile, pas un simple message d'erreur): le validateur relit les deux et prouve si url porte une pile que control ne porte pas. Donne control dès que la réponse fautive n'est pas un statut 4xx/5xx (lecture seule).`,
+        `   throttle-bypass: {request:{method?,url,as?,headers?,body?}}. Limite de débit contournable: quand un endpoint répond 429 (ou finit par le faire quand on le répète), soumets la requête telle quelle, de préférence une qui ne change rien quand on la répète. Le validateur la répète jusqu'au refus puis teste lui-même les en-têtes d'adresse client (X-Forwarded-For, X-Real-IP, …, que tu ne peux pas envoyer): prouvé si la requête refusée repasse avec une autre adresse dans l'en-tête, reste refusée avec un en-tête quelconque, et est de nouveau refusée sans.`,
         `   cors: {url}. Mauvaise config CORS: le validateur envoie deux origines attaquantes distinctes et prouve si Access-Control-Allow-Origin les reflète toutes deux avec Allow-Credentials: true (lecture seule).`,
         `   reuse: {url, body, controlBody, successMarkers:["texte présent seulement si l'artefact est appliqué"], method?, contentType?, as?}. Logique métier (coupon/crédit/invite à usage unique): le validateur applique DEUX fois le même artefact (body) et une fois un invalide (controlBody); prouvé si les deux applications réussissent et que l'invalide est rejeté. Mutant, mode actif requis.`,
-        `   redirect: {url, param} (ou __INJECT__ dans url). Open redirect: le validateur injecte DEUX hôtes sentinelles distincts sous .invalid dans le paramètre et prouve si la cible de la redirection (Location 3xx, ou meta-refresh) reprend les deux: un paramètre ignoré, ou une route qui redirige toujours au même endroit, n'est jamais prouvé (lecture seule, redirection lue sans la suivre).`,
+        `   redirect: {url, param, as?} (ou __INJECT__ dans url; as = le compte qui atteint la route quand elle est derrière un login). Open redirect: le validateur injecte DEUX hôtes sentinelles distincts sous .invalid dans le paramètre et prouve si la cible de la redirection (Location 3xx, ou meta-refresh) reprend les deux: un paramètre ignoré, ou une route qui redirige toujours au même endroit, n'est jamais prouvé (lecture seule, redirection lue sans la suivre).`,
         `   jwt-forge: {url, as?, override?, jwksUrl?}. Le validateur prend le JWT du compte configuré (as, défaut "a") et tente alg:none (+variantes), la confusion RS256->HS256 (clé publique du serveur via JWKS comme secret HMAC) et un secret HMAC faible; prouvé si un token forgé est accepté là où le même token à signature corrompue est refusé. Pour escalader, passe override (ex. {"role":"admin"}).\n` +
         `   graphql: {url}. Endpoint GraphQL: le validateur prouve les suggestions de champs ("Did you mean", fuite de schéma même introspection coupée, lecture seule) ET le batching de requêtes (un lot de N requêtes exécuté en une fois, chacune avec ses données = amplification; le rate limit par opération n'est pas testé; mode actif).`,
         `   flag: {request:{method?,url,as?,headers?,body?}}. Capture de drapeau CTF: quand tu as ATTEINT un drapeau (format flag{...}) en exploitant une faille — SSRF vers une page interne, IDOR qui lit l'objet d'un autre, LFI/traversée, désérialisation qui lit le fichier du flag… — soumets la requête EXACTE qui l'a renvoyé. Le validateur la rejoue et prouve si un jeton flag{...} est dans la réponse réelle (et qu'il n'était pas déjà dans ta requête). C'est l'exploitation prouvée de bout en bout: ne te contente pas d'une piste, va jusqu'au drapeau et soumets-le ainsi.`,
@@ -543,7 +546,7 @@ export class Explorer {
     const token = actorToken(this.d.config.options, as);
     let res: SafeResponse;
     try {
-      const cookie = as === "anon" ? undefined : sessionCookie(((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[as]);
+      const cookie = as === "anon" ? undefined : sessionCookie(((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[as], Date.now(), url, this.d.config.scope.stagingUrl);
       res = await safeFetch(url, this.scope, { method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, maxBytes: 256 * 1024 });
     } catch (err) {
       this.log.push({ method, url, as, refused: (err as Error).message });
@@ -703,11 +706,16 @@ export class Explorer {
    * with one, the validators still apply all their controls. Read-only, gated, and
    * stops at the first path every account can read.
    */
-  private async deriveAccountMarkers(): Promise<void> {
+  private async deriveAccountMarkers(forIds = false): Promise<void> {
     const base = this.d.config.scope.stagingUrl;
     const missing = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k) && !actorMarker(this.options, k));
-    if (!base || !missing.length || this.d.budget.maxRequests < 40) return;
     const am = (this.options["authz-matrix"] ?? {}) as AuthzOptions & { whoami?: unknown };
+    // An account whose token carries no identity (an opaque token, a cookie session) and that declares no id:
+    // its own account record gives one, so an object's owner field can be tied to it.
+    const noId = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k) && !tokenIdentity(actorToken(this.options, k)).length && (am.accounts?.[k] as { id?: unknown } | undefined)?.id === undefined);
+    // At the start only a missing marker is worth the reads; the ids are read the first time a cross-account claim needs them.
+    const sessions = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k)).length;
+    if (!base || (forIds ? !noId.length || sessions < 2 : !missing.length) || this.d.budget.maxRequests < 40) return;
     const paths = [...new Set([...(typeof am.whoami === "string" ? [am.whoami] : []), ...WHOAMI_PATHS])].slice(0, 6);
     const withToken = (["a", "b", "c"] as const).filter((k) => actorCred(this.options, k));
     const urls = paths.map((p) => resolveExploreUrl(p, base)).filter((u): u is string => !!u && this.scope.isHostAllowed(u));
@@ -716,21 +724,24 @@ export class Explorer {
       if (this.ac.signal.aborted) return;
       const read = async (k: "a" | "b" | "c" | "anon") => {
         const token = k === "anon" ? undefined : actorToken(this.options, k);
-        const cookie = k === "anon" ? undefined : sessionCookie(((this.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[k]);
+        const cookie = k === "anon" ? undefined : sessionCookie(((this.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[k], Date.now(), url, this.d.config.scope.stagingUrl);
         try { const r = await safeFetch(url, this.scope, { headers: { accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, maxBytes: 64 * 1024 }); return { status: r.status, body: r.body }; }
         catch { return { status: 0, body: "" }; }
       };
       const reads: Partial<Record<"a" | "b" | "c", { status: number; body: string }>> = {};
       for (const k of withToken) reads[k] = await read(k);
       if (!withToken.every((k) => reads[k]!.status >= 200 && reads[k]!.status < 300)) continue;
-      const derived = deriveMarkers(reads, await read("anon"));
-      const got = missing.filter((k) => derived[k]);
-      if (!got.length) continue;
+      const anon = await read("anon");
+      const derived = deriveMarkers(reads, anon), ids = deriveIds(reads, anon);
+      const got = missing.filter((k) => derived[k]), gotIds = noId.filter((k) => ids[k]);
+      if (!got.length && !gotIds.length) continue;
       const accounts = { ...(am.accounts ?? {}) } as Record<string, Record<string, unknown>>;
       for (const k of got) accounts[k] = { ...(accounts[k] ?? {}), marker: derived[k] };
+      for (const k of gotIds) accounts[k] = { ...(accounts[k] ?? {}), ids: ids[k] };
       this.options = { ...this.options, "authz-matrix": { ...am, accounts } };
-      this.d.emit("explore.markers", { path: pathOf(url), accounts: got });
-      this.history.push(`[reconnaissance] marqueurs de compte tirés de ${pathOf(url)} (lecture de chaque compte, absent des autres et de l'anonyme): ${got.map((k) => `${k}`).join(", ")}. Ils servent aux validateurs cross-actor et replay.`);
+      this.d.emit("explore.markers", { path: pathOf(url), accounts: got, ...(gotIds.length ? { ids: gotIds } : {}) });
+      if (got.length) this.history.push(`[reconnaissance] marqueurs de compte tirés de ${pathOf(url)} (lecture de chaque compte, absent des autres et de l'anonyme): ${got.map((k) => `${k}`).join(", ")}. Ils servent aux validateurs cross-actor et replay.`);
+      if (gotIds.length) this.history.push(`[reconnaissance] identifiant de compte lu dans ${pathOf(url)} pour: ${gotIds.join(", ")}. Un objet dont le champ propriétaire (user, user_id, owner…) porte l'identifiant d'un AUTRE compte peut être soumis en cross-actor.`);
       return;
     }
   }
@@ -776,6 +787,8 @@ export class Explorer {
     this.claimed.add(key);
     // Only the detail goes to the validator; any "state" or "proven" the model writes is ignored.
     const claim: Claim = { id: `claim:${key}`, class: cls, source: "llm", detail: a.detail };
+    // Accounts whose token carries no identity: read their account record once, when a cross-account claim first needs it.
+    if (a.class === "cross-actor" && !this.idsTried) { this.idsTried = true; await this.deriveAccountMarkers(true); }
     const accts = ((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { login?: { url?: string } } | undefined> | undefined;
     const loginOf = (actor: unknown) => (typeof actor === "string" ? accts?.[actor] : ["a", "b", "c"].map((k) => accts?.[k]).find((x) => x?.login?.url))?.login?.url;
     const foothold = a.detail.via !== undefined && !FOOTHOLD_CLASSES.includes(cls as (typeof FOOTHOLD_CLASSES)[number]) ? null : footholdRequests(a.detail, this.d.config.scope.stagingUrl);
@@ -785,6 +798,7 @@ export class Explorer {
     const writes = ownWrite ?? foothold?.write ?? null;
     let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks };
     let verdict: ClaimVerdict;
+    const actors = new Set<string>();
     const offline = new Scope({ allowedHosts: [], signal: this.ac.signal });
     if (urls === null) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "no request or file to replay in the detail" };
     else if (urls.some((u) => !this.scope.isHostAllowed(u))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "a URL of the claim is not on a declared host: nothing was sent" };
@@ -795,7 +809,7 @@ export class Explorer {
     else if (urls.length && !(await this.gateFor(writes ? "explore.write" : "explore.http", [...(own ?? []).map((url, i) => ({ method: i === 0 && ownWrite ? ownWrite : "GET", url })), ...(foothold?.requests ?? [])]))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "the gate refused the replay: nothing was sent" };
     else {
       if (!urls.length) env = { ...env, scope: offline };
-      verdict = await validateClaim(claim, env);
+      verdict = await validateClaim(claim, { ...env, onActor: (x) => actors.add(x) });
       // A proof can leave the target hung (a server-side fetch that never returns, a blocked worker): find out now.
       if (urls.length && verdict.state !== "proven") {
         const down = await this.targetDown(`la preuve ${a.class}`);
@@ -825,7 +839,17 @@ export class Explorer {
       regressionHint: proven ? one(`${a.title}: ne doit plus se reproduire`, 120) : undefined,
     };
     this.found.push({ f, v: verdict });
-    return { text: `${proven ? "PROUVÉ" : "NON PROUVÉ (gardé comme piste)"}: ${one(verdict.reason, 400)}`, summary: `${a.class} -> ${verdict.state}` };
+    // A claim that names no account is replayed without a session. When the model itself only reached that route as an
+    // account, say so: the same claim with "as" is another claim, and it may submit it.
+    let hint = "";
+    // Said only when the replay was seen to go out without a session: some classes take an account by default.
+    if (!proven && urls?.length && actors.size > 0 && [...actors].every((x) => x === "anon") && !NAMES_ACCOUNT.some((k) => a.detail[k] !== undefined) && (a.detail.request as ExploreRequest | undefined)?.as === undefined) {
+      const path = pathOf(urls[0]!).split("?")[0];
+      const seen = this.log.filter((l) => l.status !== undefined && pathOf(l.url).split("?")[0] === path);
+      const by = [...new Set(seen.filter((l) => l.as !== "anon").map((l) => l.as))];
+      if (by.length && !seen.some((l) => l.as === "anon" && l.status! < 300)) hint = ` Rejoué SANS session (le detail ne nomme aucun compte), alors que tu n'as atteint ${path} qu'en tant que ${by.join(", ")}: précise "as" si la route demande un compte.`;
+    }
+    return { text: `${proven ? "PROUVÉ" : "NON PROUVÉ (gardé comme piste)"}: ${one(verdict.reason, 400)}${hint}`, summary: `${a.class} -> ${verdict.state}` };
   }
 }
 
@@ -842,6 +866,8 @@ function readCacheKey(tool: ExploreTool, data: unknown): string | null {
     ? `${tool}:${JSON.stringify(canonical(data))}` : null;
 }
 
+/** Detail fields by which a claim says which account its proof runs as. */
+const NAMES_ACCOUNT = ["as", "attacker", "owner", "victim", "actor", "normal", "privileged"] as const;
 const READ_KINDS = new Set(["replay", "cross-actor", "data-exposure"]);
 const kindOf = (id: string) => id.split(":")[1] ?? "";
 /** A location's target: its path and its query, parameters sorted. A parameter can name the object, so two queries are two targets. */
@@ -887,7 +913,7 @@ export function lossStage(v: ClaimVerdict): string {
 const TARGET_WAIT_MS = 180_000;
 
 /** Most requests a claim's validator can send, reserved before it runs so a proof is never cut halfway. */
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 24, "weak-credential": 27 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 44, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 16, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 10, "no-rate-limit": 24, "weak-credential": 27, "error-disclosure": 2, "throttle-bypass": 60 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {
@@ -904,8 +930,12 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
     case "account-takeover": method = m(d.method) ?? "PUT"; break;
     case "no-rate-limit": case "weak-credential": method = "POST"; break;
     case "bfla": method = m(d.method) ?? "GET"; break;
+    case "throttle-bypass": method = m((d.request as { method?: unknown } | undefined)?.method) ?? "GET"; break;
+    case "error-disclosure": method = m(d.method) ?? "GET"; break;
     case "stored-xss": method = m(d.storeMethod) ?? "POST"; break;
     case "injection": case "ssrf": case "lfi":
+      // A request the model wrote itself (ssrf, lfi): its own method, POST when it has a body.
+      if ((cls === "ssrf" || cls === "lfi") && d.request && typeof d.request === "object") { const r = d.request as { method?: unknown; body?: unknown }; method = m(r.method) ?? (r.body !== undefined ? "POST" : "GET"); break; }
       method = m(d.method) ?? (typeof d.gql === "string" || typeof d.bodyTemplate === "string" || d.where === "body" || d.where === "json" ? "POST" : "GET"); break;
     // GET reads; the replay validator refuses any write but a read-only POST, and the GraphQL probes are read-only queries.
     default: return null;
@@ -946,7 +976,12 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
     const urls = [d.storeUrl, d.retrieveUrl, d.renderUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
     return urls.length ? urls : null;
   }
-  const raw = (cls === "cross-actor" || cls === "injection" || cls === "ssrf" || cls === "dom-xss" || cls === "lfi" || cls === "mass-assignment" || cls === "cors" || cls === "reuse" || cls === "redirect" || cls === "graphql" || cls === "user-enum" || cls === "data-exposure" || cls === "bfla" || cls === "account-takeover") ? d.url : (cls === "jwt-none" || cls === "jwt-forge") ? d.url : (d.request as { url?: unknown } | undefined)?.url;
+  // ssrf and lfi take either a url with a parameter, or a whole request the model wrote (and, for lfi, a page that serves what it stored).
+  if ((cls === "ssrf" || cls === "lfi") && d.request && typeof d.request === "object") {
+    const urls = [(d.request as { url?: unknown }).url, d.readUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x.replace(/__(FILE|CALLBACK_URL|CALLBACK_HOST|CALLBACK_PORT)__/g, "x"), base)).filter((u): u is string => !!u);
+    return urls.length ? urls : null;
+  }
+  const raw = (cls === "error-disclosure" || cls === "cross-actor" || cls === "injection" || cls === "ssrf" || cls === "dom-xss" || cls === "lfi" || cls === "mass-assignment" || cls === "cors" || cls === "reuse" || cls === "redirect" || cls === "graphql" || cls === "user-enum" || cls === "data-exposure" || cls === "bfla" || cls === "account-takeover") ? d.url : (cls === "jwt-none" || cls === "jwt-forge") ? d.url : (d.request as { url?: unknown } | undefined)?.url;
   if (cls === "cross-actor-write") {
     // An object that already exists: the write (first, it is the one gated as a write) and the owner's read.
     if (d.createUrl === undefined && typeof d.readUrl === "string") {
@@ -963,6 +998,8 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
   if (typeof raw !== "string") return null;
   const u = resolveExploreUrl(raw, base);
   if (!u) return null;
+  // The request that does not fail is read too.
+  if (cls === "error-disclosure") { const c = resolveExploreUrl(typeof d.control === "string" ? d.control : "/", base); return c && c !== u ? [u, c] : [u]; }
   // Mass-assignment reads the object back (with the actor's token): that URL is checked too.
   const read = cls === "mass-assignment" && typeof d.readUrl === "string" ? resolveExploreUrl(d.readUrl, base) : null;
   return read && read !== u ? [u, read] : [u];
@@ -970,7 +1007,7 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
 
 /** The keys of a claim's detail that only carry sample values: the baseline a probe starts from, the known name
  * an enumeration compares with, the body a create is sent with, what the answer is expected to hold. */
-const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "override", "expect", "control", "timing"]);
+const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "override", "expect", "control", "timing", "storeBody"]);
 /** The classes whose validator acts as account A when the claim names no account; the others act without credentials. */
 const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure"]);
 

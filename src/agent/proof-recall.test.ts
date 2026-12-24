@@ -24,7 +24,7 @@ function fixture() {
     let raw = "";
     req.on("data", (c) => { raw += c; });
     req.on("end", () => {
-      const who = issued.get((req.headers.authorization ?? "").replace(/^Bearer /, ""));
+      const who = issued.get((req.headers.authorization ?? "").replace(/^Bearer /, "")) ?? issued.get(/(?:^|; )sid=([^;]+)/.exec(req.headers.cookie ?? "")?.[1] ?? "");
       const json = (s: number, b: unknown) => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(b)); };
       const body = (() => { try { return JSON.parse(raw || "{}") as Record<string, unknown>; } catch { return {}; } })();
       // The same login behind a throttle (429 after five failures in a row) and behind a lockout (the
@@ -39,6 +39,30 @@ function fixture() {
         failed[u.pathname + user] = 0;
         const t = jwt(id); issued.set(t, id);
         return json(200, { token: t });
+      }
+      // A form login as server-rendered sites do it: a cookie whatever the password, and a redirect. The real password
+      // is sent to /home and a wrong one back to the form; /same-form-session sends both to the same page.
+      if ((u.pathname === "/form-session" || u.pathname === "/same-form-session") && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = f.get("username") ?? "";
+        const ok = pw[user] !== undefined && f.get("password") === pw[user];
+        const sid = `s${Math.random().toString(36).slice(2)}`;
+        if (ok) issued.set(sid, ids[user]!);
+        res.writeHead(302, { location: ok && u.pathname === "/form-session" ? "/home" : u.pathname, "set-cookie": `sid=${sid}; Path=/; HttpOnly` });
+        return res.end();
+      }
+      // An account page and its form, as a server-rendered site has them: the account is named by an id in the body,
+      // and every answer is a 200 page. /account-form takes any id, /safe-account-form only the sender's own, and
+      // /all-account-form sets every account's password whatever the id.
+      if (u.pathname === "/me-form") { res.writeHead(who ? 200 : 401, { "content-type": "text/html" }); return res.end(who ? `<form><input type="hidden" name="id" value="${who}"><input type="password" name="password"></form>` : "sign in"); }
+      const af = /^\/(account-form|safe-account-form|all-account-form)$/.exec(u.pathname);
+      if (af && req.method === "POST") {
+        const f = new URLSearchParams(raw), user = Object.keys(ids).find((k) => String(ids[k]) === f.get("id"));
+        res.writeHead(200, { "content-type": "text/html" });
+        if (!who) return res.end("<p>sign in</p>");
+        if (af[1] === "all-account-form") { for (const k of ["ana", "ben"]) pw[k] = f.get("password") ?? ""; return res.end("<p>saved</p>"); }
+        if (!user || (af[1] === "safe-account-form" && ids[user] !== who)) return res.end("<p>no such account</p>");
+        pw[user] = f.get("password") ?? "";
+        return res.end("<p>saved</p>");
       }
       if (u.pathname === "/session" && req.method === "POST") {
         logins++;
@@ -76,6 +100,8 @@ function fixture() {
       if (u.pathname === "/diag/digests") return who ? json(200, { accounts: [{ name: "ben", pw: createHash("md5").update(PW_B).digest("hex") }] }) : json(401, {});
       if (u.pathname === "/diag/clean") return json(200, { accounts: [{ name: "ben", password: "(hidden)" }] });
       if (u.pathname === "/diag/mine") return who === 11 ? json(200, { name: "ana", password: PW_A }) : json(401, {});
+      // The same create, with the flag read from a nested object of the body.
+      if (u.pathname === "/signup-nested" && req.method === "POST") { roster.push({ handle: String(body.handle ?? ""), staff: (body.profile as { staff?: unknown } | undefined)?.staff === true }); return json(201, { ok: true }); }
       if ((u.pathname === "/signup" || u.pathname === "/signup-safe") && req.method === "POST") {
         roster.push({ handle: String(body.handle ?? ""), staff: u.pathname === "/signup" && body.staff === true });
         return json(200, { message: "created" });
@@ -169,6 +195,12 @@ test("mass-assignment on create: a create that returns no id is read back from a
     assert.equal(v.state, "proven", v.reason);
     const safe = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup-safe" }), env);
     assert.equal(safe.state, "unproven");
+    // The body the model wrote already sets the field: the control is sent without it all the same.
+    const preset = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup", update: { handle: "__UNIQUE__", staff: true } }), env);
+    assert.equal(preset.state, "proven", preset.reason);
+    // A field the body had inside an object goes back inside it, not next to it.
+    const nested = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup-nested", update: { handle: "__UNIQUE__", profile: { city: "x", staff: true } } }), env);
+    assert.equal(nested.state, "proven", nested.reason);
     const noUnique = await validateClaim(claim("explore.mass-assignment", { ...d, url: "/signup", update: { handle: "fixed" } }), env);
     assert.equal(noUnique.state, "unproven");
     assert.match(noUnique.reason, /__UNIQUE__/);
@@ -255,6 +287,53 @@ test("no-rate-limit: a throttle, a lockout, a missing account and passive mode a
     assert.equal((await validateClaim(claim("explore.no-rate-limit", { as: "c" }), env)).state, "unproven");
   });
   await withFixture(async (env) => { assert.match((await validateClaim(claim("explore.no-rate-limit", { as: "b" }), env)).reason, /allowActiveTesting/); }, false);
+});
+
+const formLoginAt = (env: ValidatorEnv, url: string): ValidatorEnv => ({ ...env, options: { "authz-matrix": { accounts: {
+  a: { login: { url, username: "ana", passwordEnv: "CRENEL_TEST_PW_A", format: "form" } },
+  b: { login: { url, username: "ben", passwordEnv: "CRENEL_TEST_PW_B", format: "form" } },
+} } } });
+
+test("form login that sets a cookie whatever the password: a session is told by where the login redirects", async () => {
+  await withFixture(async (env) => {
+    const form = formLoginAt(env, "/form-session"), same = formLoginAt(env, "/same-form-session");
+    const rl = await validateClaim(claim("explore.no-rate-limit", { as: "b" }), form);
+    assert.equal(rl.state, "proven", rl.reason);
+    assert.match(rl.reason, /20 wrong passwords/);
+    assert.match((await validateClaim(claim("explore.no-rate-limit", { as: "b" }), same)).reason, /cannot be told from a failure/);
+    const weak = await validateClaim(claim("explore.weak-credential", { username: "ops" }), form);
+    assert.equal(weak.state, "proven", weak.reason);
+    assert.equal((await validateClaim(claim("explore.weak-credential", { username: "vault" }), form)).state, "unproven", "a strong password stays refused");
+    assert.equal((await validateClaim(claim("explore.weak-credential", { username: "ops" }), same)).state, "unproven", "no way to tell: nothing is proven");
+    const d = { method: "PUT", body: { password: "__PASSWORD__" }, attacker: "a", victim: "b" };
+    const to = await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), form);
+    assert.equal(to.state, "proven", to.reason);
+    assert.match(to.reason, /restored/);
+    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-people/:victim/pass" }), form)).state, "unproven");
+    assert.match((await validateClaim(claim("explore.account-takeover", { ...d, url: "/people/:victim/pass" }), same)).reason, /accepts anything/);
+  });
+});
+
+test("account-takeover on a form: the victim named by the id it reads on its own page, every answer a 200 page", async () => {
+  await withFixture(async (env) => {
+    const form = formLoginAt(env, "/form-session");
+    const d = { method: "POST", bodyType: "form", body: { id: "__VICTIM_ID__", password: "__PASSWORD__" }, idFrom: { url: "/me-form", field: "id" }, attacker: "a", victim: "b" };
+    const v = await validateClaim(claim("explore.account-takeover", { ...d, url: "/account-form" }), form);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /left the victim's login refusing that value/);
+    assert.match(v.reason, /restored/);
+    assert.ok(!JSON.stringify(v).includes(PW_B), "no password in the verdict");
+    assert.equal((await validateClaim(claim("explore.account-takeover", { ...d, url: "/safe-account-form" }), form)).state, "unproven");
+    // A write that sets the password whoever it names: the control catches it, and the password is put back.
+    const all = await validateClaim(claim("explore.account-takeover", { ...d, url: "/all-account-form" }), form);
+    assert.equal(all.state, "unproven");
+    assert.match(all.reason, /does not go to the account it names/);
+    const again = await validateClaim(claim("explore.account-takeover", { ...d, url: "/account-form" }), form);
+    assert.equal(again.state, "proven", `the declared password logs in again: ${again.reason}`);
+    assert.match((await validateClaim(claim("explore.account-takeover", { ...d, idFrom: undefined, url: "/account-form" }), form)).reason, /idFrom/);
+    assert.match((await validateClaim(claim("explore.account-takeover", { ...d, idFrom: { url: "/me-form", field: "nope" }, url: "/account-form" }), form)).reason, /its id is not known/);
+    assert.match((await validateClaim(claim("explore.account-takeover", { ...d, body: { password: "__PASSWORD__" }, url: "/account-form" }), form)).reason, /need the victim named/);
+  });
 });
 
 test("weak-credential: an account seen in a response that logs in with a common password is proven, masked", async () => {

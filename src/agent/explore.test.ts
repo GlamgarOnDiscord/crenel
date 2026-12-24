@@ -40,6 +40,9 @@ function app() {
     if (u.pathname === "/hello") return json(200, { msg: INJECTION });
     // An identity endpoint: each account's own id, which its objects carry as owner.
     if (u.pathname === "/api/me") return who ? json(200, { user: { id: who === "t_a" ? "acct_a_marker" : "acct_b_marker", plan: "pro" } }) : json(401, { error: "auth" });
+    // An account record (it names the account) and an object whose owner field holds an account's id.
+    if (u.pathname === "/api/users/me") return who ? json(200, { id: who === "t_a" ? 1 : 2, username: who === "t_a" ? "ana" : "bob" }) : json(401, { error: "auth" });
+    if (u.pathname === "/rpc/results.get") return !who ? json(401, { error: "auth" }) : u.searchParams.get("id") === "56" ? json(200, { exam: "Physics", user: 2, score: "75.00" }) : json(404, { error: "no result" });
     json(404, { error: "not found" });
   });
   return { srv, hits };
@@ -175,6 +178,31 @@ test("explore: a claim no validator proves is kept as a lead, with the reasoning
     assert.deepEqual(end.claims["cross-actor"], { submitted: 2, proven: 0, lost: { validator: 2 } });
     assert.equal(end.notedLeads, 1);
     assert.equal(end.requestsByActor.a, 1);
+  } finally { t.close(); }
+});
+
+test("explore: a claim replayed without a session on a route the model only reached as an account says so", async () => {
+  const stm = "/rpc/billing.getStatement?statement=stm_a_1";
+  const t = await setup({
+    // Three accounts: data-exposure needs two others than its reader before it sends anything.
+    options: { "authz-matrix": { accounts: { a: { token: "tok-a", marker: "acct_a_marker" }, b: { token: "tok-b", marker: "acct_b_marker" }, c: { token: "tok-c", marker: "acct_c_marker" } } } },
+    script: [
+      turn([{ tool: "http.request", args: { url: stm, as: "a" } }, { tool: "http.request", args: { url: "/rpc/billing.getPlan" } }]),
+      turn([
+        { tool: "claim.submit", args: { class: "replay", title: "Statement readable", severity: "medium", reasoning: "r", detail: { request: { url: stm }, expect: { status: 200, bodyIncludes: ["acct_a_marker"] } } } },
+        { tool: "claim.submit", args: { class: "injection", title: "Plan injectable", severity: "medium", reasoning: "r", detail: { url: "/rpc/billing.getPlan?q=1", param: "q" } } },
+        // A class whose validator takes account A when none is named: its replay carried a session, no note.
+        { tool: "claim.submit", args: { class: "data-exposure", title: "Statement lists everyone", severity: "medium", reasoning: "r", detail: { url: stm } } },
+      ]),
+      turn([], true),
+    ],
+  });
+  try {
+    await t.run.start();
+    const shown = t.llm.prompts[2]!;
+    assert.match(shown, /Rejoué SANS session[^\n]*\/rpc\/billing\.getStatement qu'en tant que a/);
+    assert.equal(shown.match(/Rejoué SANS session/g)!.length, 1, "a route reached without an account gets no such note");
+    assert.doesNotMatch(shown, /fewer than two other accounts/, "the data-exposure replay was sent, as account A");
   } finally { t.close(); }
 });
 
@@ -377,6 +405,21 @@ test("explore: without declared markers, each account's marker is derived from i
   } finally { t.close(); }
 });
 
+test("explore: with opaque tokens, the account record is read when a cross-account claim first needs it, and ties the object to its owner", async () => {
+  const t = await setup({ script: [
+    turn([{ tool: "http.request", args: { url: "/rpc/results.get?id=56", as: "a" } }]),
+    turn([{ tool: "claim.submit", args: { class: "cross-actor", title: "A reads B's exam result", severity: "high", reasoning: "sequential id", detail: { url: "/rpc/results.get?id=56", attacker: "a", owner: "b", id: "56" } } }], true),
+  ] });
+  try {
+    await t.run.start();
+    const firstMe = t.hits.findIndex((h) => h.startsWith("GET /api/users/me")), firstRead = t.hits.indexOf("GET /rpc/results.get?id=56 t_a");
+    assert.ok(firstRead >= 0 && firstMe > firstRead, "no identity read before a claim needs one");
+    assert.deepEqual(events(t.run, "explore.markers").at(-1), { path: "/api/users/me", accounts: [], ids: ["a", "b"] });
+    const f = t.store.findings().items.find((x) => x.check === "explore")!;
+    assert.equal(f.state, "proven", f.verdict ?? f.description);
+  } finally { t.close(); }
+});
+
 test("explore: a target that stops answering ends the exploration instead of burning the budget", async () => {
   const many = Array.from({ length: 6 }, (_, i) => ({ tool: "http.request", args: { url: `/rpc/billing.getPlan?i=${i}` } }));
   const t = await setup({ options: { explore: { targetWaitMs: 50 } }, script: [turn(many), turn(many)] });
@@ -464,6 +507,9 @@ test("claimSubject: sample values do not make another claim; another route, para
   same("user-enum", { url: "/login", method: "POST", existing: "ann", field: "username", password: "x", where: "json" }, { url: "/login", method: "POST", existing: "bob", field: "username", password: "y", where: "json" });
   same("mass-assignment", { mode: "create", url: "/users", update: { email: "a@x.test" }, field: "role", value: "admin", as: "a" }, { mode: "create", url: "/users", update: { email: "b@x.test" }, field: "role", value: "owner", as: "a" });
   same("jwt-forge", { url: "/me" }, { url: "/me", as: "a", override: { sub: "admin" } });
+  // The other fields a form needs are sample values of the same sink, written as an object or as a string.
+  same("stored-xss", { storeUrl: "/book", storeParam: "name", storeWhere: "body", storeBody: { msg: "x", sign: "Sign" }, retrieveUrl: "/book", as: "a" }, { storeUrl: "/book", storeParam: "name", storeWhere: "body", storeBody: "msg=x&sign=Sign", retrieveUrl: "/book", as: "a" });
+  other("stored-xss", { storeUrl: "/book", storeParam: "name", retrieveUrl: "/book", as: "a" }, { storeUrl: "/book", storeParam: "msg", retrieveUrl: "/book", as: "a" });
   other("jwt-forge", { url: "/me" }, { url: "/me", as: "anon" });
   other("injection", { url: "/search", param: "q" }, { url: "/search", param: "sort" });
   other("injection", { url: "/search", param: "q" }, { url: "/find", param: "q" });

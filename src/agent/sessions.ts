@@ -16,11 +16,11 @@
 // other objects. A changed password value drops the held session too.
 
 import { createHash } from "node:crypto";
-import { login, type LoginSpec } from "../checks/session.js";
+import { login, loginUrl, type LoginSpec } from "../checks/session.js";
 import type { Scope } from "../core/scope.js";
 import type { CheckContext } from "../core/types.js";
 
-export interface SessionAccount { token?: string; login?: LoginSpec }
+export interface SessionAccount { token?: string; cookie?: string; login?: LoginSpec }
 interface Held { token: string; cookie?: string; exp?: number; cred: string; origin: string }
 
 const held = new WeakMap<LoginSpec, Held>();
@@ -68,13 +68,16 @@ export function sessionCredential(acc: SessionAccount | undefined, now = Date.no
   return c ? `cookie ${c}` : undefined;
 }
 
-/** The cookie the account's login set next to its bearer, if any (never for a declared token). */
-export function sessionCookie(acc: SessionAccount | undefined, now = Date.now(), url?: string): string | undefined {
+/** The account's session cookie (never for a declared token): the one its login set, else the one the config
+ *  declares (accounts.<x>.cookie, a session the operator took by hand, as the authorization matrix uses it). */
+export function sessionCookie(acc: SessionAccount | undefined, now = Date.now(), url?: string, home?: string): string | undefined {
   const h = acc?.token ? undefined : live(acc, now);
-  if (!h?.cookie) return undefined;
-  // A cookie belongs to the origin whose login set it: another declared host never receives it.
-  if (url) { try { if (new URL(url).origin !== h.origin) return undefined; } catch { return undefined; } }
-  return h.cookie;
+  const cookie = h?.cookie ?? (acc?.token ? undefined : acc?.cookie || undefined);
+  if (!cookie) return undefined;
+  // A cookie belongs to the origin whose login set it, and a declared one to the staging origin (`home`): another
+  // declared host never receives it.
+  if (url) { try { const own = h?.cookie ? h.origin : home ? new URL(home).origin : undefined; if (!own || new URL(url).origin !== own) return undefined; } catch { return undefined; } }
+  return cookie;
 }
 
 /** Drop the session a login obtained (after a proof changed the account's credentials). */
@@ -86,12 +89,16 @@ export function forgetSession(spec: LoginSpec | undefined): void {
 export async function ensureSessions(accounts: Record<string, SessionAccount | undefined> | undefined, scope: Scope, stagingUrl: string | undefined, env: NodeJS.ProcessEnv = process.env, now = Date.now()): Promise<string[]> {
   const lines: string[] = [];
   if (!accounts || !stagingUrl || !scope.allowActiveTesting) return lines;
-  let origin: string;
-  try { origin = new URL(stagingUrl).origin; } catch { return lines; }
+  try { new URL(stagingUrl); } catch { return lines; }
   for (const [k, acc] of Object.entries(accounts)) {
     const spec = acc?.login;
     if (!spec || acc.token) continue;
-    const cred = createHash("sha256").update(`${spec.usernameEnv ? env[spec.usernameEnv] ?? "" : spec.username ?? ""}\n${env[spec.passwordEnv] ?? ""}`).digest("hex");
+    // The session belongs to the origin that gave it: the login's own, which may be another declared host than the staging URL.
+    let origin: string;
+    try { origin = new URL(loginUrl({ stagingUrl }, spec)).origin; } catch { continue; }
+    // Everything the login sends: a changed client secret or grant field is another session, like a changed password.
+    const extra = JSON.stringify([Object.entries(spec.extra ?? {}).sort(), Object.entries(spec.extraEnv ?? {}).sort().map(([f, name]) => [f, env[name] ?? ""])]);
+    const cred = createHash("sha256").update(`${spec.usernameEnv ? env[spec.usernameEnv] ?? "" : spec.username ?? ""}\n${env[spec.passwordEnv] ?? ""}\n${extra}`).digest("hex");
     const h = held.get(spec);
     const stale = !!h && (h.cred !== cred || h.origin !== origin);
     if (stale) held.delete(spec);

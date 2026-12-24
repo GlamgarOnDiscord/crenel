@@ -33,3 +33,22 @@ test("tokenIdentity and ownerFieldValues: who a token is, and whose an object is
   assert.deepEqual(ownerFieldValues(JSON.stringify({ data: { id: 7, UserId: 27, coupon: null } })), ["27"]);
   assert.deepEqual(ownerFieldValues(JSON.stringify({ id: 1, name: "catalog item" })), []);
 });
+
+test("recordIds and deriveIds: the id of the account record, kept only when it differs between accounts", async () => {
+  const { recordIds, deriveIds, ownerFieldValues } = await import("./markers.js");
+  assert.deepEqual(recordIds(JSON.stringify({ id: 4, username: "ana", plan: { id: 9 } })), ["4"]);
+  assert.deepEqual(recordIds(JSON.stringify({ plan: { id: 9, name: "pro" }, user: { pk: 12, email: "ana@example.test" } })), ["12"], "the plan's id is not the account's");
+  assert.deepEqual(recordIds(JSON.stringify({ id: 9, name: "pro" })), [], "no object names an account");
+  assert.deepEqual(recordIds(JSON.stringify([{ id: 1, username: "ana" }])), [], "a list is not the account itself");
+  assert.deepEqual(recordIds("<html>"), []);
+  assert.deepEqual(recordIds(JSON.stringify({ uuid: "5b0c", accountId: 31, email: "ana@example.test" })), ["5b0c", "31"]);
+  const a = { status: 200, body: JSON.stringify({ id: 1, username: "ana", tenant_id: 7 }) }, b = { status: 200, body: JSON.stringify({ id: 2, username: "bob", tenant_id: 7 }) };
+  assert.deepEqual(deriveIds({ a, b }, { status: 401, body: "" }), { a: ["1"], b: ["2"] });
+  assert.deepEqual(deriveIds({ a, b: a }), {}, "the same record for both accounts identifies neither");
+  assert.deepEqual(deriveIds({ a }), {}, "one account alone has nothing to differ from");
+  assert.deepEqual(deriveIds({ a, b }, a), { b: ["2"] }, "what the anonymous read shows is nobody's identity");
+  assert.deepEqual(deriveIds({ a, b: { status: 403, body: "{}" } }), {});
+  // A foreign key serialised under the relation's name.
+  assert.deepEqual(ownerFieldValues(JSON.stringify({ exam: "Physics", user: 2 })), ["2"]);
+  assert.deepEqual(ownerFieldValues(JSON.stringify({ user: { id: 2, name: "bob" } })), [], "a nested record is not a scalar owner field");
+});

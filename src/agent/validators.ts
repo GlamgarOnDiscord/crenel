@@ -23,11 +23,11 @@ import { isPlaceholder, PATTERNS } from "../checks/exposed-secrets.js";
 // Key shapes that are routinely PUBLIC in a browser context: proven only when liveness shows them usable.
 const AMBIGUOUS_PUBLIC_KEYS = new Set(["google-api-key"]);
 import { checkLiveness, verifierHost } from "../checks/key-liveness.js";
-import { xssOracle, sqliOracle, templateOracle, nosqlOracle, nonce } from "./inject.js";
+import { xssOracle, sqliOracle, expressionOracle, templateOracle, nosqlOracle, cspForbidsInline, sameAnswer, throttled as rateLimited, nonce } from "./inject.js";
 import { startCallback, remoteCallback, ssrfOracle, type AnyCallback, COLLECTOR_HITS_PATH, COLLECTOR_KEY_HEADER, MIN_COLLECTOR_KEY } from "./ssrf.js";
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayload } from "./domxss.js";
-import { traversalPayloads, pathTraversalPayloads, lfiOracle } from "./lfi.js";
+import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import { crossWriteOracle } from "./xwrite.js";
@@ -37,13 +37,15 @@ import { privEscOracle } from "./privesc.js";
 import { bflaOracle } from "./bfla.js";
 import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
+import { stackTrace, traceOracle } from "./trace.js";
+import { ADDRESS_HEADERS, bypassOracle, throttled, type ThrottleResp } from "./throttle.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
-import { login, loginAttempt, loginUrl, type LoginSpec } from "../checks/session.js";
+import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
-import { redirectOracle, type RedirectResp } from "./redirect.js";
+import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
 
@@ -95,6 +97,8 @@ export interface ValidatorEnv {
   stagingUrl?: string;
   /** Checks available for deterministic replay (the registry, or a test double). */
   checks: Check[];
+  /** Told the actor of each request a validator sends through sendAs ("anon" when it carries no session). */
+  onActor?: (actor: Actor) => void;
 }
 
 export interface Validator {
@@ -489,13 +493,23 @@ export function foreignCredential(options: Record<string, unknown>, actor: Actor
   return null;
 }
 
+/** What identifies an account in the application: the identity its token carries, the id the config declares
+ *  (accounts.<x>.id), and the ids of its own account record read at the start of the run (markers.ts). */
+export function actorIds(options: Record<string, unknown>, actor: Actor): string[] {
+  if (actor === "anon") return [];
+  const a = ((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { id?: unknown; ids?: unknown } | undefined;
+  const declared = typeof a?.id === "string" || typeof a?.id === "number" ? [String(a.id)] : [];
+  const derived = Array.isArray(a?.ids) ? a.ids.filter((x): x is string => typeof x === "string") : [];
+  return [...new Set([...tokenIdentity(actorToken(options, actor)), ...declared, ...derived])].filter(Boolean);
+}
+
 export function actorMarker(options: Record<string, unknown>, actor: Actor): string | undefined {
   if (actor === "anon") return undefined;
   return ((options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor]?.marker || undefined;
 }
 
 /** Send a model-described request as `actor`, through the scoped client. */
-export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl">, urlOverride?: string): Promise<SafeResponse> {
+export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor">, urlOverride?: string, own?: Record<string, string>, followRedirects = true): Promise<SafeResponse> {
   const url = urlOverride ?? resolveExploreUrl(req.url, env.stagingUrl);
   if (!url) throw new Error(`not an http(s) URL: ${String(req.url).slice(0, 120)}`);
   // An account that declares a login flow is logged in (again) when its token is missing or about to expire.
@@ -503,10 +517,14 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   const token = actorToken(env.options, actor);
   if (actor && actor !== "anon" && !actorCred(env.options, actor)) throw new Error(`no session for account ${actor.toUpperCase()}`);
   // A login that set a cookie next to its bearer needs both: the same session carries them together.
-  const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url) : undefined;
-  const headers = { ...cleanHeaders(req.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
+  const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url, env.stagingUrl) : undefined;
+  // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
+  const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
-  return safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024 });
+  const res = await safeFetch(url, env.scope, { method, headers, body: req.body, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) });
+  // Told once the request was answered, and as an account only if its bearer or a cookie valid for this origin went with it.
+  env.onActor?.(actor && actor !== "anon" && (token || cookie) ? actor : "anon");
+  return res;
 }
 
 const isReadRequest = (r: ExploreRequest, url: string) => {
@@ -694,11 +712,14 @@ const exploreCrossActorValidator: Validator = {
       // account may read (a catalog behind login) also gives the same body. Without a marker, the object's own
       // owner field (UserId, owner_id, …) must hold the owner's identity from its token, and not the attacker's.
       const owners = ownerFieldValues(ownerRes.body);
-      const ownerIds = tokenIdentity(ownerToken), attackerIds = attacker === "anon" ? [] : tokenIdentity(actorToken(env.options, attacker));
+      const ownerIds = actorIds(env.options, owner), attackerIds = actorIds(env.options, attacker);
+      // Two slots that share an id may be one account: an object of "the owner" would then be the attacker's own.
+      const shared = ownerIds.find((v) => attackerIds.includes(v));
+      if (shared !== undefined) return no(`accounts ${attacker.toUpperCase()} and ${owner.toUpperCase()} share the id ${shared}: not shown to be two tenants`, evidence);
       // The owner's own account record also counts: the URL names an id that is the owner's id in its token.
       const selfRecord = ownerIds.some((v) => namesObject(url, v) && new URL(url).pathname.split("/").includes(v)) && createdId(ownerRes.body) !== undefined && ownerIds.includes(createdId(ownerRes.body)!);
       if (!selfRecord && (!owners.some((v) => ownerIds.includes(v)) || owners.some((v) => attackerIds.includes(v)))) {
-        return no(`the attacker gets the same body as ${owner.toUpperCase()}, but nothing shows the object is ${owner.toUpperCase()}'s (no marker, and no owner field holding ${owner.toUpperCase()}'s id from its token): an object every account may read looks the same. Claim one of ${owner.toUpperCase()}'s own objects, or declare its marker`, evidence);
+        return no(`the attacker gets the same body as ${owner.toUpperCase()}, but nothing shows the object is ${owner.toUpperCase()}'s (no marker, and no owner field holding ${owner.toUpperCase()}'s id: the one in its token, in accounts.${owner}.id, or in its own account record): an object every account may read looks the same. Claim one of ${owner.toUpperCase()}'s own objects, or declare its marker`, evidence);
       }
     }
     // Content everyone gets is public, not a cross-tenant read: an anonymous read of the same object rules it out —
@@ -946,12 +967,20 @@ const exploreInjectionValidator: Validator = {
     // A template-only claim: the value goes where "__INJECT__" is in the JSON body, as a string (SQL, XSS, template
     // and command probes) or as an operator object (NoSQL, below).
     const tplOnly = !gql && !hasParam && !!template;
+    // Once a rate limiter has answered, the probes stop: more of them tell nothing and feed the limiter.
+    let limited = 0;
+    const probe = async (req: ExploreRequest, url: string) => {
+      if (limited) throw new Error("rate limited");
+      const res = await send(req, actor, env, url);
+      const retryAfter = res.headers.has("retry-after");
+      if (rateLimited({ status: res.status, retryAfter })) limited = res.status;
+      return { status: res.status, body: res.body, retryAfter, contentType: res.headers.get("content-type") ?? "", csp: res.headers.get("content-security-policy") };
+    };
     const fetchWith = async (value: string) => {
       const req = gql ? { ...injectGraphql(d.url as string, gql, value), as: actor }
         : tplOnly ? { url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: template!.replace('"__INJECT__"', JSON.stringify(value)), as: actor }
         : injectParam(base, inPath ? "path-segment" : d.param as string, value, where);
-      const res = await send(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
-      return { status: res.status, body: res.body, contentType: res.headers.get("content-type") ?? "" };
+      return probe(req, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
     };
     const ev = (what: string): Evidence => ({ request: `${tplOnly ? (typeof d.method === "string" ? d.method : "POST") : (base.method ?? "GET")} ${pathOnly(url0)} (${tplOnly ? template : `${pname}=…`})`, response: what });
     const leads: string[] = [];
@@ -962,7 +991,7 @@ const exploreInjectionValidator: Validator = {
     if (template) {
       try {
         const sub = (v: unknown) => template.replace('"__INJECT__"', JSON.stringify(v));
-        const jtSend = async (v: unknown) => { const res = await send({ url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: sub(v), as: actor }, actor, env, url0); return { status: res.status, body: res.body }; };
+        const jtSend = (v: unknown) => probe({ url: d.url as string, method: typeof d.method === "string" ? d.method : "POST", headers: { "content-type": "application/json" }, body: sub(v), as: actor }, url0);
         const r = nosqlOracle({ baseline: await jtSend(baseVal), truthy: await jtSend({ $ne: imp0 }), falsy: await jtSend({ $in: [] }) });
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (JSON body template, {$ne} vs {$in: []}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead") leads.push(`nosql template: ${r.reason}`);
@@ -1000,21 +1029,54 @@ const exploreInjectionValidator: Validator = {
           const t2 = c.t.replace("1=1", "2=2").replace("'1'='1", "'2'='2").replace('"1"="1', '"2"="2');
           if (t2 !== c.t) r = sqliOracle({ baseline, truthy, falsy, truthy2: await fetchWith(t2) });
         }
+        // A boolean proof must be stable: TRUE asked again, after FALSE, answers as it first did. A limiter or a
+        // state change that sets in between two probes reads as a differential.
+        // A bypass answers with a fresh session each time: there, TRUE asked again must still be accepted.
+        const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? await fetchWith(c.t) : null;
+        if (again && (r.kind === "sqli-boolean" ? !sameAnswer(truthy, again) : again.status !== truthy.status)) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SQL injection in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !decided) { leads.push(r.reason); decided = true; }
       }
     } catch (e) { leads.push(`sqli probe failed: ${(e as Error).message}`); }
 
+    // 1b. The same differential where the value lands in a server-side expression instead of SQL (a MongoDB $where, a
+    // filter evaluated as JavaScript): that language's closers and operators, TRUE written twice (inject.ts).
+    try {
+      for (const q of ["'", '"', ""]) {
+        const cond = (op: string, l: string, r: string) => `${baseVal}${q} ${op} ${q}${l}${q}==${q}${r}`;
+        const truthy = await fetchWith(cond("||", "1", "1"));
+        const falsy = await fetchWith(cond("&&", "1", "2"));
+        if (truthy.status === falsy.status && truthy.body === falsy.body) continue;
+        const r = expressionOracle({ truthy, truthy2: await fetchWith(cond("||", "2", "2")), falsy });
+        if (r.verdict === "proven" && !sameAnswer(truthy, await fetchWith(cond("||", "1", "1")))) { leads.push("expression: TRUE asked again answers differently: the route is not stable enough for a differential"); continue; }
+        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a server-side expression in ${pname} at ${pathOnly(url0)}: ${r.reason}: the server evaluated the value as code (a query written as an expression, such as a MongoDB $where)`, evidence: ev(r.reason), ceiling: "high" };
+        if (r.verdict === "lead" && !leads.some((l) => l.startsWith("expression: "))) leads.push(`expression: ${r.reason}`);
+      }
+    } catch (e) { leads.push(`expression probe failed: ${(e as Error).message}`); }
+
     // 2. Reflected XSS — unescaped markup.
+    let reflected: ClaimVerdict | null = null;
     try {
       const t = nonce(pname);
-      const res = await fetchWith(`<svg/onload=1>${t}`);
-      const r = xssOracle({ token: t, body: res.body, status: res.status });
+      let res = await fetchWith(`<svg/onload=1>${t}`);
+      let r = xssOracle({ token: t, body: res.body, status: res.status });
+      // Reflected inside a quoted attribute, a comment, or the text of a script or style element: the same markup
+      // behind what closes that context. If it gets through, the markup lands in the page; if not, it stays a string.
+      if ((r.kind === "xss-attribute" || r.kind === "xss-inert") && r.close) {
+        const t2 = nonce(pname + "q");
+        const res2 = await fetchWith(`${r.close}<svg/onload=1>${t2}`);
+        const r2 = xssOracle({ token: t2, body: res2.body, status: res2.status });
+        if (r2.verdict === "proven") { res = res2; r = { ...r2, reason: `the value closes the ${r.quote ? `${r.quote === '"' ? "double" : "single"}-quoted attribute` : r.close === "-->" ? "HTML comment" : `${r.close.slice(2, -1)} element`} it is reflected in, and the injected markup lands in the page unescaped` }; }
+      }
+      // A policy that forbids inline script keeps this markup from running: what is left is an injection of markup.
+      if (r.verdict === "proven" && cspForbidsInline(res.csp)) r = { verdict: "lead", kind: "xss-csp", reason: "the markup is reflected unescaped, but the page's Content-Security-Policy forbids inline script: a browser would not run it, an exploit needs a script from a source the policy allows" };
       // Only an HTML/XML context executes markup: reflected markup inside a JSON or
       // plain-text response is not XSS. Unknown/empty content-type stays trusted.
       const htmlCtx = !res.contentType || /html|xhtml|\bxml\b|xml;/i.test(res.contentType);
-      if (r.verdict === "proven" && htmlCtx) return { claimId: claim.id, state: "proven", validator: this.name, reason: `Reflected XSS in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "medium" };
-      if (r.verdict === "proven") leads.push(`markup reflected unescaped but served as ${res.contentType.split(";")[0]} (not an HTML context): review by hand`);
+      // Not returned yet: a value reflected unescaped may also be evaluated by a template engine or a shell, which is
+      // the graver finding. The computation probes below run first; the reflection is the answer if none proves.
+      if (r.verdict === "proven" && htmlCtx) reflected = { claimId: claim.id, state: "proven", validator: this.name, reason: `Reflected XSS in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "medium" };
+      else if (r.verdict === "proven") leads.push(`markup reflected unescaped but served as ${res.contentType.split(";")[0]} (not an HTML context): review by hand`);
       else if (r.verdict === "lead") leads.push(r.reason);
     } catch (e) { leads.push(`xss probe failed: ${(e as Error).message}`); }
 
@@ -1042,6 +1104,8 @@ const exploreInjectionValidator: Validator = {
       } catch (e) { leads.push(`command probe failed: ${(e as Error).message}`); }
     }
 
+    if (reflected) return reflected;
+
     // 5. NoSQL injection — operator injection ($ne always-true vs an always-false
     // operator), in the same place the parameter lives: bracket keys in the query
     // or form body (param[$ne]=…, falsy param[$eq]=<fresh nonce>), or an operator
@@ -1050,7 +1114,7 @@ const exploreInjectionValidator: Validator = {
     if (gql === null && hasParam && !inPath) {
       const imp = `crenel-${nonce(pname)}`;
       if (where !== "json") {
-        const opSend = async (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); const res = await send({ ...req, as: actor }, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); return { status: res.status, body: res.body }; };
+        const opSend = (op: string) => { const req = injectParam(base, `${d.param as string}[${op}]`, imp, where); return probe({ ...req, as: actor }, resolveExploreUrl(req.url, env.stagingUrl) ?? url0); };
         try {
           const r = nosqlOracle({ baseline: await fetchWith(baseVal), truthy: await opSend("$ne"), falsy: await opSend("$eq") });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (${where} operators ${pname}[$ne] vs ${pname}[$eq]=<fresh nonce>): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
@@ -1060,7 +1124,7 @@ const exploreInjectionValidator: Validator = {
         // Keep the other fields of the model's body; only the parameter becomes an operator object.
         let obj: Record<string, unknown> = {};
         if (typeof d.body === "string") { try { const p = JSON.parse(d.body); if (p && typeof p === "object" && !Array.isArray(p)) obj = p as Record<string, unknown>; } catch { /* fresh */ } }
-        const jSend = async (v: unknown) => { const res = await send({ url: d.url as string, method: base.method, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...obj, [d.param as string]: v }), as: actor }, actor, env, url0); return { status: res.status, body: res.body }; };
+        const jSend = (v: unknown) => probe({ url: d.url as string, method: base.method, headers: { "content-type": "application/json" }, body: JSON.stringify({ ...obj, [d.param as string]: v }), as: actor }, url0);
         try {
           const r = nosqlOracle({ baseline: await jSend(baseVal), truthy: await jSend({ $ne: imp }), falsy: await jSend({ $in: [] }) });
           if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `NoSQL injection in ${pname} at ${pathOnly(url0)} (JSON operators {$ne} vs {$in: []}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
@@ -1092,9 +1156,23 @@ const exploreInjectionValidator: Validator = {
       }
     }
     if (breaker.halted()) return no(`not tested to the end: ${breaker.halted()}`, ev(leads.slice(0, 2).join(" | ")));
+    if (limited) return no(`a rate limiter answered (HTTP ${limited}) while the probes were sent: nothing can be concluded from them. Replay this claim later, once the limit has passed`);
     return no(leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)", ev(leads.slice(0, 2).join(" | ")));
   },
 };
+
+/** A request the model wrote itself, with one placeholder the validator fills: read from detail.request. Null when
+ *  the request has no url or does not carry the placeholder in its url or its body. */
+function requestTemplate(raw: unknown, placeholder: string): { url: string; method: string; write: boolean; headers?: Record<string, string>; body?: string; as?: unknown } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const t = raw as { url?: unknown; method?: unknown; headers?: unknown; body?: unknown; as?: unknown };
+  if (typeof t.url !== "string") return null;
+  const body = typeof t.body === "string" ? t.body : t.body && typeof t.body === "object" ? JSON.stringify(t.body) : undefined;
+  if (!t.url.includes(placeholder) && !(body ?? "").includes(placeholder)) return null;
+  const method = typeof t.method === "string" ? t.method.toUpperCase() : body !== undefined ? "POST" : "GET";
+  const headers = t.headers && typeof t.headers === "object" && !Array.isArray(t.headers) ? Object.fromEntries(Object.entries(t.headers as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string")) : undefined;
+  return { url: t.url, method, write: method !== "GET" && method !== "HEAD", headers, body, as: t.as };
+}
 
 /* ---------------- explore.ssrf ---------------- */
 // Proves SSRF out-of-band: the model points at a candidate parameter (REST or
@@ -1105,18 +1183,26 @@ const exploreSsrfValidator: Validator = {
   class: "explore.ssrf",
   name: "ssrf (out-of-band callback)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; gql?: unknown; as?: unknown; callbackHost?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; gql?: unknown; as?: unknown; callbackHost?: unknown; request?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     const gql = typeof d.gql === "string" && /__INJECT__|__CALLBACK_URL__/.test(d.gql) ? d.gql : null;
-    if (typeof d.url !== "string") return no("need detail.url");
-    if (!gql && typeof d.param !== "string") return no("need detail.param (REST) or detail.gql with __INJECT__ or __CALLBACK_URL__ (GraphQL)");
-    const url0 = resolveExploreUrl(d.url, env.stagingUrl);
+    // A request of the model's own making (an XML entity, a serialized object, a webhook body): __CALLBACK_URL__ is
+    // where the listener's address goes. What is proven is the same: the server called it.
+    const tpl = requestTemplate(d.request, "__CALLBACK_URL__");
+    if (d.request !== undefined && !tpl) return no('detail.request needs a url and "__CALLBACK_URL__" (in its url or its body) where the callback address goes');
+    if (tpl?.write && !env.scope.allowActiveTesting) return no(`a ${tpl.method} needs allowActiveTesting`);
+    const target = tpl ? tpl.url.replace(/__CALLBACK_(URL|HOST|PORT)__/g, "x") : d.url;
+    if (typeof target !== "string") return no("need detail.url");
+    if (!tpl && !gql && typeof d.param !== "string") return no("need detail.param (REST) or detail.gql with __INJECT__ or __CALLBACK_URL__ (GraphQL)");
+    const url0 = resolveExploreUrl(target, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
+    // A request the model wrote whole goes to the declared staging origin only, as for a file read.
+    if (tpl && (!env.stagingUrl || new URL(url0).origin !== new URL(env.stagingUrl).origin)) return no("detail.request goes only to the declared stagingUrl's origin");
     const opts = (env.options.explore as { ssrfCallbackHost?: string; ssrfCallbackPort?: number; ssrfCollectorUrl?: string } | undefined) ?? {};
     // The callback host is operator config only: never let a claim point the target
     // at an arbitrary third-party host (that would turn Crenel into an SSRF relay).
     const host = opts.ssrfCallbackHost || "127.0.0.1";
-    const actor = parseActor(d.as);
+    const actor = parseActor(tpl ? tpl.as : d.as);
     const where: "query" | "body" = d.where === "body" ? "body" : "query";
     // A collector (`crenel collector`) listens where the target can reach it, when it cannot reach this machine:
     // the callback goes to ssrfCallbackHost:ssrfCallbackPort and the hits are read back from ssrfCollectorUrl.
@@ -1132,21 +1218,24 @@ const exploreSsrfValidator: Validator = {
       cb = remoteCallback(host, opts.ssrfCallbackPort, async () => (await safeFetch(hitsUrl, env.scope, { headers: { [COLLECTOR_KEY_HEADER]: key } })).body);
     } else cb = await startCallback(host, typeof opts.ssrfCallbackPort === "number" ? opts.ssrfCallbackPort : 0);
     try {
-      const n = nonce(String(d.param ?? "gql"));
+      const n = nonce(String(d.param ?? (tpl ? "req" : "gql")));
       // Single URL parameter: inject the whole callback URL (validator composes it).
       // Structured/GraphQL (host/port/path split): the model built the callback from
       // the advertised host:port and left __INJECT__ as the nonce slot, so inject the nonce.
       // A GraphQL template may name the listener's parts: __CALLBACK_URL__ (the whole URL), or __CALLBACK_HOST__ and
       // __CALLBACK_PORT__ for an API that takes them apart; the validator fills them, the claim never chooses a host.
       const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-      const filled = gql ? gql.replace(/__CALLBACK_URL__/g, cb.url(n)).replace(/__CALLBACK_HOST__/g, authority).replace(/__CALLBACK_PORT__/g, String(cb.port)) : null;
+      const fillCb = (t: string) => t.replace(/__CALLBACK_URL__/g, cb.url(n)).replace(/__CALLBACK_HOST__/g, authority).replace(/__CALLBACK_PORT__/g, String(cb.port));
+      const filled = gql ? fillCb(gql) : null;
       const payload = gql ? n : cb.url(n);
-      const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "body" ? "POST" : "GET"), as: actor };
-      const req = filled ? { ...injectGraphql(d.url, filled, payload), as: actor } : injectParam(base, d.param as string, payload, where);
+      const base: ExploreRequest = { url: target, method: tpl ? tpl.method : typeof d.method === "string" ? d.method : (where === "body" ? "POST" : "GET"), as: actor };
+      const req: ExploreRequest = tpl ? { url: fillCb(tpl.url), method: tpl.method, headers: tpl.headers, body: tpl.body === undefined ? undefined : fillCb(tpl.body), as: actor } : filled ? { ...injectGraphql(target, filled, payload), as: actor } : injectParam(base, d.param as string, payload, where);
       // The server often BLOCKS on the outbound SSRF request, so sendAs may time
       // out or error — the callback can still have fired. Fire-and-forget, then
       // poll the listener regardless of the request's own outcome.
-      sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0).catch(() => {});
+      // Redirects are not followed: an open redirect to the callback would make THIS client call the listener, and
+      // a call of ours is not a request of the server's.
+      sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0, undefined, false).catch(() => {});
       // give the server time to make the outbound call (longer than one HTTP timeout)
       let hits: string[] = [];
       try {
@@ -1158,6 +1247,7 @@ const exploreSsrfValidator: Validator = {
         }
       } catch (e) { return no(`the collector stopped answering while the callback was awaited (${(e as Error).message}): nothing can be concluded`); }
       const r = ssrfOracle({ nonce: n, hits });
+      if (r.verdict === "proven" && tpl) return { claimId: claim.id, state: "proven", validator: this.name, reason: `Server-side request caused by ${tpl.method} ${pathOnly(url0)}: the server called the address the request carried; ${r.reason}`, evidence: { request: `${tpl.method} ${pathOnly(url0)} (callback ${payload})${tpl.body === undefined ? "" : `\n${tpl.body.slice(0, 400)}`}`, response: "out-of-band hit received" }, ceiling: "high" };
       if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SSRF in ${String(d.param ?? "gql")} at ${pathOnly(url0)}: ${r.reason}`, evidence: { request: `${base.method} ${pathOnly(url0)} (callback ${payload})`, response: "out-of-band hit received" }, ceiling: "high" };
       return no(`${r.reason} (callback host ${host}:${cb.port}; set options.explore.ssrfCallbackHost to an address the target can reach)`);
     } finally {
@@ -1176,7 +1266,7 @@ const exploreStoredXssValidator: Validator = {
   class: "explore.stored-xss",
   name: "stored XSS (store then serve, unescaped markup)",
   async validate(claim, env) {
-    const d = claim.detail as { storeUrl?: unknown; storeParam?: unknown; storeWhere?: unknown; storeGql?: unknown; storeMethod?: unknown; retrieveUrl?: unknown; retrieveGql?: unknown; renderUrl?: unknown; as?: unknown };
+    const d = claim.detail as { storeUrl?: unknown; storeParam?: unknown; storeWhere?: unknown; storeBody?: unknown; storeGql?: unknown; storeMethod?: unknown; retrieveUrl?: unknown; retrieveGql?: unknown; renderUrl?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     const storeGql = typeof d.storeGql === "string" && d.storeGql.includes("__INJECT__") ? d.storeGql : null;
     if (typeof d.storeUrl !== "string") return no("need detail.storeUrl");
@@ -1186,14 +1276,25 @@ const exploreStoredXssValidator: Validator = {
     if (!sUrl || !rUrl) return no("not http(s) URLs");
     if (!env.scope.allowActiveTesting) return no("stored XSS writes a record: needs allowActiveTesting");
     const actor = parseActor(d.as);
-    const where: "query" | "body" = d.storeWhere === "query" ? "query" : "body";
+    const where: "query" | "body" | "json" = d.storeWhere === "query" ? "query" : d.storeWhere === "json" ? "json" : "body";
+    // The other fields of the form or of the JSON object the store request needs (a form rarely stores one field alone).
+    const storeBody = where === "query" ? undefined : typeof d.storeBody === "string" ? d.storeBody : d.storeBody && typeof d.storeBody === "object" && !Array.isArray(d.storeBody)
+      ? (where === "json" ? JSON.stringify(d.storeBody) : new URLSearchParams(Object.entries(d.storeBody as Record<string, unknown>).map(([k, v]) => [k, String(v)] as [string, string])).toString()) : undefined;
     const t = nonce(String(d.storeParam ?? "stored"));
     const payload = `<svg/onload=1>${t}`;
-    const sBase: ExploreRequest = { url: d.storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : (storeGql ? "POST" : "POST"), as: actor };
+    // In query mode the other fields the request needs are query parameters too.
+    let storeUrl = d.storeUrl;
+    if (where === "query" && d.storeBody !== undefined && d.storeBody !== null) {
+      const extra = typeof d.storeBody === "string" ? new URLSearchParams(d.storeBody) : typeof d.storeBody === "object" && !Array.isArray(d.storeBody) ? new URLSearchParams(Object.entries(d.storeBody as Record<string, unknown>).map(([k, v]) => [k, String(v)] as [string, string])) : null;
+      const u = extra ? resolveExploreUrl(d.storeUrl, env.stagingUrl) : null;
+      if (u && extra) { const full = new URL(u); for (const [k, v] of extra) if (!full.searchParams.has(k)) full.searchParams.set(k, v); storeUrl = full.toString(); }
+    }
+    const sBase: ExploreRequest = { url: storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : (storeGql ? "POST" : "POST"), as: actor, body: storeBody };
     const sReq = storeGql ? { ...injectGraphql(d.storeUrl, storeGql, payload), as: actor } : injectParam(sBase, d.storeParam as string, payload, where);
     try { await sendAs(sReq, actor, env, resolveExploreUrl(sReq.url, env.stagingUrl) ?? sUrl); } catch (e) { return no(`store request failed: ${(e as Error).message}`); }
     let body: string;
     let ctype = "";
+    let csp: string | null = null;
     try {
       const rReq: ExploreRequest = typeof d.retrieveGql === "string"
         ? { url: d.retrieveUrl, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: d.retrieveGql }), as: actor }
@@ -1201,8 +1302,11 @@ const exploreStoredXssValidator: Validator = {
       const res = await sendAs(rReq, actor, env, rUrl);
       body = res.body;
       ctype = res.headers.get("content-type") ?? "";
+      csp = res.headers.get("content-security-policy");
     } catch (e) { return no(`retrieve request failed: ${(e as Error).message}`); }
     let r = xssOracle({ token: t, body, status: 200 });
+    // As for reflected XSS: a policy that forbids inline script keeps the stored markup from running.
+    if (r.verdict === "proven" && cspForbidsInline(csp)) r = { verdict: "lead", kind: "xss-csp", reason: "the stored markup is served unescaped, but the page's Content-Security-Policy forbids inline script: a browser would not run it" };
     // As for reflected XSS: only an HTML context runs markup. Stored markup served inside JSON is what a page may
     // later render unescaped, which this validator cannot see: a lead.
     if (r.verdict === "proven" && ctype && !/html|xhtml|\bxml\b|xml;/i.test(ctype)) {
@@ -1287,8 +1391,45 @@ const exploreLfiValidator: Validator = {
   class: "explore.lfi",
   name: "path traversal / LFI (system-file content)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; as?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; where?: unknown; method?: unknown; as?: unknown; request?: unknown; readUrl?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
+    // A request of the model's own making (an XML entity, a serialized object, an include named in a body): __FILE__
+    // is where the file's path goes. The validator names a file that cannot exist, then a system file, and reads the
+    // answer each time (or detail.readUrl, when another page serves what the request stored).
+    if (d.request !== undefined) {
+      const tpl = requestTemplate(d.request, "__FILE__");
+      if (!tpl) return no('detail.request needs a url and "__FILE__" (in its url or its body) where the file\'s path goes');
+      if (tpl.write && !env.scope.allowActiveTesting) return no(`a ${tpl.method} needs allowActiveTesting`);
+      const actor = parseActor(tpl.as);
+      const origin = env.stagingUrl ? new URL(env.stagingUrl).origin : "";
+      const readUrl = typeof d.readUrl === "string" ? resolveExploreUrl(d.readUrl, env.stagingUrl) : undefined;
+      if (typeof d.readUrl === "string" && (!readUrl || new URL(readUrl).origin !== origin)) return no("detail.readUrl must be on the declared stagingUrl's origin");
+      const send = async (file: string) => {
+        const u = resolveExploreUrl(tpl.url.replace(/__FILE__/g, file), env.stagingUrl);
+        if (!u || new URL(u).origin !== origin) throw new Error("the request goes only to the declared stagingUrl's origin");
+        // Redirects are not followed: the page a redirect leads to is not this request's answer (readUrl names it).
+        const r = await sendAs({ url: u, method: tpl.method, headers: tpl.headers, body: tpl.body?.replace(/__FILE__/g, file), as: actor }, actor, env, u, undefined, false);
+        return readUrl ? sendAs({ url: readUrl, method: "GET", as: actor }, actor, env, readUrl, undefined, false) : r;
+      };
+      const all = traversalPayloads();
+      const files = [{ file: "/etc/passwd", marker: all[0]!.marker }, { file: "C:/Windows/win.ini", marker: all[all.length - 1]!.marker }];
+      const shown = pathOnly(resolveExploreUrl(tpl.url.replace(/__FILE__/g, "…"), env.stagingUrl) ?? tpl.url);
+      try {
+        // A record the application keeps may already carry a copy (an earlier test): it is read before the control,
+        // which must add none, and the request that names the file must add one.
+        const before = readUrl ? (await sendAs({ url: readUrl, method: "GET", as: actor }, actor, env, readUrl, undefined, false)).body : "";
+        const ctl = await send(`/crenel-${nonce("lfi")}/none`);
+        if (files.some((f) => fileCopies(ctl.body, f.marker) > fileCopies(before, f.marker))) return no("a system file's content is already served when the request names a file that cannot exist: it is not this request that brings it");
+        for (const f of files) {
+          const res = await send(f.file);
+          if (lfiOracle({ body: res.body, marker: f.marker, baseline: ctl.body, stored: !!readUrl }).verdict !== "proven") continue;
+          const at = f.marker.exec(fileText(res.body))!;
+          const left = readUrl ? `; what was read stays in the record ${pathOnly(readUrl)} shows: delete it` : "";
+          return { claimId: claim.id, state: "proven", validator: this.name, reason: `Arbitrary file read through ${tpl.method} ${shown}: the request returns the content of ${f.file} when it names it${readUrl ? ` (served at ${pathOnly(readUrl)})` : ""}, and not when it names a file that cannot exist${left}`, evidence: { request: `${tpl.method} ${shown} with __FILE__ = ${f.file}${tpl.body === undefined ? "" : `\n${tpl.body.slice(0, 400)}`}`, response: `HTTP ${res.status}\n${res.body.slice(Math.max(0, at.index - 40), at.index + 160)}`, sha256: sha(res.body), control: `the same request naming a file that cannot exist -> HTTP ${ctl.status}, no file content` }, ceiling: "high" };
+        }
+        return no(`the request did not return a system file's content${!readUrl && ctl.status >= 300 && ctl.status < 400 ? ` (it answers HTTP ${ctl.status} and redirects are not followed: name the page that shows the result in detail.readUrl)` : ""}`);
+      } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    }
     // A file named by a path segment: detail.url carries __INJECT__ where the name goes.
     if (typeof d.url === "string" && d.where === "path") {
       if (!d.url.includes("__INJECT__")) return no('where:"path" needs __INJECT__ in detail.url where the file name goes');
@@ -1323,7 +1464,13 @@ const exploreLfiValidator: Validator = {
       try {
         const req = injectParam(base, d.param as string, payload, where);
         const res = await sendAs(req, actor, env, resolveExploreUrl(req.url, env.stagingUrl) ?? url0);
-        const r = lfiOracle({ body: res.body, marker });
+        if (lfiOracle({ body: res.body, marker }).verdict !== "proven") continue;
+        // Control: the same parameter naming a file that cannot exist must not bring the file's content (a page that
+        // prints it whatever the parameter is not a traversal).
+        const creq = injectParam(base, d.param as string, `crenel-${nonce("lfi")}`, where);
+        const ctl = await sendAs(creq, actor, env, resolveExploreUrl(creq.url, env.stagingUrl) ?? url0);
+        const r = lfiOracle({ body: res.body, marker, baseline: ctl.body });
+        if (r.verdict !== "proven") { leads.push(r.reason); continue; }
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Path traversal in ${d.param} at ${pathOnly(url0)}: served ${what}`, evidence: { request: `${base.method} ${pathOnly(url0)} (${d.param}=${payload.slice(0, 40)})`, response: r.reason }, ceiling: "high" };
       } catch (e) { leads.push((e as Error).message); }
     }
@@ -1467,11 +1614,15 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   if (!url || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("create mode writes only to the declared stagingUrl's origin");
   const actor = parseActor(d.as);
   if (actor && actor !== "anon" && !actorCred(env.options, actor)) return no(`no session for account ${actor.toUpperCase()}`);
-  const base = d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {};
+  // A body that already sets the field would write it in the control too: it is taken out, the probe puts it back.
+  const stripped = withoutField(d.update && typeof d.update === "object" && !Array.isArray(d.update) ? (d.update as Record<string, unknown>) : {}, d.field);
+  const base = stripped.base;
+  // The field goes back where the body had it (a nested object), or where its dotted name says.
+  const setAs = !d.field.includes(".") && stripped.path ? stripped.path : d.field;
   const fresh = (u: string) => JSON.parse(JSON.stringify(base).replace(/__UNIQUE__/g, listing ? () => u : () => nonce("u"))) as Record<string, unknown>;
-  const create = async (extra: Record<string, unknown> | null) => {
+  const create = async (extra: { value: unknown } | null) => {
     const u = nonce("u");
-    const r = await sendAs({ url, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...fresh(u), ...(extra ?? {}) }), as: actor }, actor, env, url);
+    const r = await sendAs({ url, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(extra ? setPath(fresh(u), setAs, extra.value) : fresh(u)), as: actor }, actor, env, url);
     if (listing) {
       if (!ok2xx(r.status)) return { status: r.status, body: r.body, id: undefined };
       const listUrl = resolveExploreUrl(d.readUrl as string, env.stagingUrl);
@@ -1488,7 +1639,7 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
     return { status: rr.status, body: rr.body, id };
   };
   let control, injected;
-  try { control = await create(null); injected = await create({ [d.field]: d.value }); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+  try { control = await create(null); injected = await create({ value: d.value }); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
   if (!control.id || !injected.id) return no(listing ? `a created record was not found in the listing at ${String(d.readUrl)} by its unique value (HTTP ${control.status} / ${injected.status}): nothing to read back` : `the create endpoint did not return a new object's id (HTTP ${control.status}): nothing to read back. If a listing returns the created records, give it as readUrl (without ":id")`);
   const r = createAssignOracle({ field: d.field, injected: d.value, controlRead: control, injectedRead: injected });
   const left = `; two objects were created (ids ${control.id} and ${injected.id}) and left in place: delete them`;
@@ -1506,11 +1657,17 @@ const exploreTakeoverValidator: Validator = {
   class: "explore.account-takeover",
   name: "account takeover (another account's password set, proven by the victim's login)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; method?: unknown; body?: unknown; attacker?: unknown; victim?: unknown };
+    const d = claim.detail as { url?: unknown; method?: unknown; body?: unknown; bodyType?: unknown; idFrom?: unknown; attacker?: unknown; victim?: unknown };
     const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
-    if (typeof d.url !== "string" || !d.url.includes(":victim")) return no('need detail.url with ":victim" where the victim\'s login name goes');
     const bodyTpl = typeof d.body === "string" ? d.body : d.body && typeof d.body === "object" ? JSON.stringify(d.body) : "";
+    // The victim is named where the application reads it: in the path or the query (":victim"), or in the body, by its
+    // login name ("__VICTIM__") or by its id ("__VICTIM_ID__", read by the victim itself from its own page: idFrom).
+    const byId = bodyTpl.includes("__VICTIM_ID__") || (typeof d.url === "string" && d.url.includes(":victimId"));
+    if (typeof d.url !== "string" || !(d.url.includes(":victim") || bodyTpl.includes("__VICTIM__") || byId)) return no('need the victim named: ":victim" in detail.url, or "__VICTIM__" (its login name) or "__VICTIM_ID__" (its id, with detail.idFrom) in detail.body');
     if (!bodyTpl.includes("__PASSWORD__")) return no('need detail.body with "__PASSWORD__" where the new password goes');
+    const idFrom = d.idFrom && typeof d.idFrom === "object" ? (d.idFrom as { url?: unknown; field?: unknown }) : undefined;
+    if (byId && !(typeof idFrom?.url === "string" && typeof idFrom.field === "string")) return no("need detail.idFrom {url, field}: the page or the answer where the victim reads its own id, and the name of the field");
+    const form = d.bodyType === "form";
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
     if (!["PUT", "PATCH", "POST"].includes(method)) return no("the write must be PUT, PATCH or POST");
     const attacker = parseActor(d.attacker) ?? "a", victim = parseActor(d.victim) ?? "b";
@@ -1521,46 +1678,82 @@ const exploreTakeoverValidator: Validator = {
     const name = spec ? (spec.usernameEnv ? process.env[spec.usernameEnv] : spec.username) : undefined;
     if (!spec || !old || !name) return no(`account ${victim.toUpperCase()} needs a declared login flow (username and passwordEnv): its own login is the proof, and its password is restored from it`);
     if (attacker !== "anon" && !actorCred(env.options, attacker)) return no(`no session for account ${attacker.toUpperCase()}`);
-    const at = (who: string) => resolveExploreUrl((d.url as string).replace(/:victim/g, encodeURIComponent(who)), env.stagingUrl);
-    const url = at(name), ctl = at(`crenel-nonexistent-${randomBytes(6).toString("hex")}`);
+    // The victim's id is the one the victim reads on its own page: nothing the model says about it is taken.
+    let id = "";
+    if (byId) {
+      const src = resolveExploreUrl(idFrom!.url as string, env.stagingUrl);
+      if (!src || !env.stagingUrl || new URL(src).origin !== new URL(env.stagingUrl).origin) return no("detail.idFrom.url must be on the declared stagingUrl's origin");
+      const page = await sendAs({ url: src, method: "GET" }, victim, env, src);
+      const v = ok2xx(page.status) ? fieldRaw(page.body, idFrom!.field as string) : undefined;
+      if (v === undefined || v === null || String(v) === "") return no(`account ${victim.toUpperCase()} does not read "${String(idFrom!.field).slice(0, 60)}" at ${pathOnly(src)} (HTTP ${page.status}): its id is not known`);
+      id = String(v);
+    }
+    const who = { name, id }, nobody = { name: `crenel-nonexistent-${randomBytes(6).toString("hex")}`, id: /^\d+$/.test(id) ? String(900000000 + randomBytes(3).readUIntBE(0, 3)) : `crenel-nonexistent-${randomBytes(6).toString("hex")}` };
+    type Target = typeof who;
+    const at = (t: Target) => resolveExploreUrl((d.url as string).replace(/:victimId/g, encodeURIComponent(t.id)).replace(/:victim/g, encodeURIComponent(t.name)), env.stagingUrl);
+    const url = at(who), ctl = at(nobody);
     if (!url || !ctl || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the write goes only to the declared stagingUrl's origin");
     const fresh = `Cr-${randomBytes(12).toString("base64url")}`;
-    const body = (pw: string) => bodyTpl.replace(/__PASSWORD__/g, () => JSON.stringify(pw).slice(1, -1));
+    const fill = (t: string, pw: string, to: Target, esc: (x: string) => string) => t.replace(/__PASSWORD__/g, () => esc(pw)).replace(/__VICTIM_ID__/g, () => esc(to.id)).replace(/__VICTIM__/g, () => esc(to.name));
+    const body = (pw: string, to: Target = who) => form && d.body && typeof d.body === "object" && !Array.isArray(d.body)
+      ? new URLSearchParams(Object.entries(d.body as Record<string, unknown>).map(([k, v]) => [k, fill(String(v ?? ""), pw, to, (x) => x)] as [string, string])).toString()
+      : fill(bodyTpl, pw, to, form ? encodeURIComponent : (x) => JSON.stringify(x).slice(1, -1));
+    const contentType = form ? "application/x-www-form-urlencoded" : "application/json";
     // A login that answers below 500 without a session REFUSED the password. A 5xx, a network or a scope
     // failure says nothing about the password: it is an error of the proof, never a refusal.
+    // A login that sets a cookie whatever the password: a session is then the answer the victim's own password gets
+    // (status and redirect target), when a random password gets another one.
+    const lctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
+    let accepted: string | null = null;
+    try {
+      const w = await loginAttempt(lctx, spec, name, `Cr-${randomBytes(12).toString("base64url")}`);
+      if (w.status < 500 && !w.session?.token && w.session?.cookie) { const r = await loginAttempt(lctx, spec, name, old); if (!r.session?.token && r.session?.cookie && loginShape(r) !== loginShape(w)) accepted = loginShape(r); }
+    } catch { /* the plain login below reports it */ }
     const tryLogin = async (pw: string) => {
+      if (accepted !== null) { const a = await loginAttempt(lctx, spec, name, pw); if (a.status >= 500) throw new Error(`the login answered ${a.status}`); return a.session && loginShape(a) === accepted ? a.session : null; }
       try { return await login({ stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, spec, { ...process.env, [spec.passwordEnv]: pw }); }
       catch (e) { const m = /answered (\d+) with no token/.exec((e as Error).message); if (m && Number(m[1]) < 500) return null; throw e; }
     };
-    const write = (to: string, pw: string, as: Actor) => sendAs({ url: to, method, headers: { "content-type": "application/json" }, body: body(pw), as }, as, env, to);
+    const write = (to: string, pw: string, as: Actor, target: Target = who) => sendAs({ url: to, method, headers: { "content-type": contentType }, body: body(pw, target), as }, as, env, to);
     const oldWorkedBefore = !!(await tryLogin(old)), newWorkedBefore = !!(await tryLogin(fresh));
     if (!oldWorkedBefore || newWorkedBefore) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: 0, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
-    const control = await write(ctl, fresh, attacker);
-    if (ok2xx(control.status)) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
+    const control = await write(ctl, fresh, attacker, nobody);
     // From here the password may have changed: whatever fails, the restore below runs and is reported.
-    let res: SafeResponse | undefined, session: Awaited<ReturnType<typeof tryLogin>> = null, oldWorksAfter = true, failure = "";
+    let res: SafeResponse | undefined, session: Awaited<ReturnType<typeof tryLogin>> = null, oldWorksAfter = true, failure = "", newWorksAfterControl: boolean | undefined;
     try {
-      res = await write(url, fresh, attacker);
-      session = await tryLogin(fresh);
-      oldWorksAfter = !!(await tryLogin(old));
+      // A site that answers 200 to every form (the error is in the page) says nothing by its status: the control is
+      // then the victim's login itself, which must still refuse the probe value after the write that names nobody.
+      if (ok2xx(control.status)) { session = await tryLogin(fresh); newWorksAfterControl = !!session; }
+      if (!ok2xx(control.status) || newWorksAfterControl === false) {
+        res = await write(url, fresh, attacker);
+        session = await tryLogin(fresh);
+        oldWorksAfter = !!(await tryLogin(old));
+      }
     } catch (e) { failure = (e as Error).message; }
+    if (newWorksAfterControl) {
+      // The control changed the password: put it back, then drop the victim's held session as on every other path
+      // (after the restore: a login taken while the password is still the probe's would be held for nothing).
+      const note = await (async () => { try { await write(url, old, attacker); return (await tryLogin(old)) ? `${victim.toUpperCase()}'s declared password logs in again; a write that sets a password whoever it names may have changed other accounts: check them by hand` : `${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`; } catch { return `${victim.toUpperCase()}'s declared password may not log in any more: check it by hand`; } })();
+      forgetSession(spec);
+      return no(`${takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason}; ${note}`);
+    }
     // Put the password back: as the victim (its new session), else by the same write the attacker used.
     let restored = false;
     try {
-      if (session) await safeFetch(url, env.scope, { method, headers: { "content-type": "application/json", ...(session.token ? { authorization: `Bearer ${session.token}` } : {}), ...(session.cookie ? { cookie: session.cookie } : {}) }, body: body(old) });
+      if (session) await safeFetch(url, env.scope, { method, headers: { "content-type": contentType, ...(session.token ? { authorization: `Bearer ${session.token}` } : {}), ...(session.cookie ? { cookie: session.cookie } : {}) }, body: body(old) });
       if (!(await tryLogin(old))) { await write(url, old, attacker); restored = !!(await tryLogin(old)); } else restored = true;
     } catch { restored = false; }
     // The victim's held session may have been revoked by the change: the next probe logs in again.
     forgetSession(spec);
     const restoreNote = restored ? `; ${victim.toUpperCase()}'s declared password logs in` : `; ${victim.toUpperCase()}'s declared password does NOT log in any more: reset it by hand`;
     if (failure || !res) return no(`the proof could not finish (${failure || "no answer to the write"})${restoreNote}`);
-    const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
-    const who = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
+    const r = takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: control.status, newWorksAfterControl, writeStatus: res.status, newWorksAfter: !!session, oldWorksAfter });
+    const by = attacker === "anon" ? "no token at all" : `account ${attacker.toUpperCase()}`;
     // The write may have changed the password even when the takeover is not shown: the restore is always reported.
     const tail = session && restored ? `; ${victim.toUpperCase()}'s password was restored and logs in again` : restoreNote;
     const evidence: Evidence = { request: `${reqLine(method, url, attacker, env)} with a new password (value withheld)`, response: `HTTP ${res.status}; the victim's login then accepts the new value: ${session ? "yes" : "no"}; the old one: ${oldWorksAfter ? "yes" : "no"}`, control: `${method} ${ctl} -> HTTP ${control.status}` };
     if (r.verdict !== "proven") return no(r.reason + tail, evidence);
-    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${who} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${by} sets account ${victim.toUpperCase()}'s password at ${pathOnly(url)}: ${r.reason}${tail}`, evidence, ceiling: "critical" };
   },
 };
 
@@ -1723,7 +1916,7 @@ const exploreUserEnumValidator: Validator = {
       const dot = field!.lastIndexOf(".");
       return { url: d.url as string, method, headers: { "content-type": "application/json" }, body: JSON.stringify(setPath(setPath({}, field!, user), dot > 0 ? `${field!.slice(0, dot)}.password` : "password", pass)) };
     };
-    const send = async (user: string) => { const r = await sendAs(build(user), "anon", env, resolveExploreUrl(build(user).url, env.stagingUrl) ?? url0); return { status: r.status, body: r.body }; };
+    const send = async (user: string) => { const r = await sendAs(build(user), "anon", env, resolveExploreUrl(build(user).url, env.stagingUrl) ?? url0); return { status: r.status, body: r.body, retryAfter: r.headers.has("retry-after") }; };
     let rE, rA1, rA2;
     try {
       rE = await send(existing); rA1 = await send(a1);
@@ -1735,7 +1928,7 @@ const exploreUserEnumValidator: Validator = {
       }
       rA2 = await send(a2);
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-    const r = userEnumOracle({ existingName: existing, absentName1: a1, absentName2: a2, existing: rE, absent1: rA1, absent2: rA2 });
+    const r = userEnumOracle({ existingName: existing, absentName1: a1, absentName2: a2, existing: rE, absent1: rA1, absent2: rA2, read: method === "GET" || method === "HEAD" });
     const evidence: Evidence = { request: `${method} ${pathOnly(url0)} with an existing vs two non-existing usernames`, response: r.reason, control: `existing "${existing}" -> HTTP ${rE.status}; non-existing -> HTTP ${rA1.status} and ${rA2.status} (identical)` };
     if (r.verdict === "enum") return { claimId: claim.id, state: "proven", validator: this.name, reason: `User enumeration at ${pathOnly(url0)}: ${r.reason}`, evidence, ceiling: "low" };
     return refute(no(r.reason, evidence), r.verdict === "denied" && [rE, rA1, rA2].every((x) => x.status < 500 && x.status !== 429));
@@ -1925,6 +2118,99 @@ const exploreCorsValidator: Validator = {
   },
 };
 
+/* ---------------- explore.error-disclosure ---------------- */
+// A stack trace served in an error response. The validator replays the read
+// that fails and a request that does not (detail.control, else the site root);
+// traceOracle proves it from the shape of the frames, with the request's own
+// text and the control as negatives. Read-only. See trace.test.ts.
+const exploreErrorDisclosureValidator: Validator = {
+  class: "explore.error-disclosure",
+  name: "stack trace in an error response",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; control?: unknown; as?: unknown; method?: unknown; body?: unknown; contentType?: unknown; controlBody?: unknown };
+    const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
+    if (typeof d.url !== "string") return no("need detail.url (the request that fails)");
+    // A form or an API call that fails on its body: the same request is sent with the body that fails and with a
+    // well-formed one (detail.controlBody). A write, so only in active mode.
+    const method = typeof d.method === "string" ? d.method.toUpperCase() : "GET";
+    const withBody = method !== "GET" && method !== "HEAD";
+    if (withBody && !env.scope.allowActiveTesting) return no(`a ${method} request needs allowActiveTesting`);
+    if (withBody && typeof d.body !== "string") return no("need detail.body (a string: the body that makes the request fail)");
+    const url = resolveExploreUrl(d.url, env.stagingUrl);
+    const control = resolveExploreUrl(typeof d.control === "string" ? d.control : "/", env.stagingUrl);
+    if (!url || !control) return no("not an http(s) URL");
+    if (!env.scope.isHostAllowed(url) || !env.scope.isHostAllowed(control)) return no("off-scope host");
+    const sameBodyRoute = withBody && typeof d.controlBody === "string" && d.controlBody !== d.body;
+    if (withBody && !sameBodyRoute) return no("need detail.controlBody: a well-formed body for the same request, which must answer without a trace");
+    if (!withBody && url === control) return no("detail.control must be another request: one that does not fail");
+    const actor = (typeof d.as === "string" ? d.as : "anon") as Actor;
+    const read = async (u: string) => { const r = await sendAs({ method: "GET", url: u }, actor, env, u); return { status: r.status, body: r.body }; };
+    const ctype = typeof d.contentType === "string" ? d.contentType : /^\s*[{[]/.test(String(d.body ?? "")) ? "application/json" : "application/x-www-form-urlencoded";
+    const write = async (body: string) => { const r = await sendAs({ method, url, headers: { "content-type": ctype }, body }, actor, env, url); return { status: r.status, body: r.body }; };
+    let probe, ctl = null;
+    try { probe = withBody ? await write(d.body as string) : await read(url); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    try { ctl = sameBodyRoute ? await write(d.controlBody as string) : await read(control); } catch { /* the oracle refuses without a control */ }
+    // A trace served with a success status must come from the input. Same path and another query: it does. A sibling
+    // path (/items/A1 and /items/zz) could be two pages, one of which prints a trace as its content: there the route
+    // must also fail on an identifier of the validator's own choosing, which no page written in advance answers.
+    const U = new URL(url), Cn = new URL(control);
+    const parent = (x: URL) => x.origin + x.pathname.replace(/\/+$/, "").replace(/\/[^/]*$/, "/");
+    // The same request with another body is the same route by construction.
+    let sameRoute = sameBodyRoute || (!withBody && typeof d.control === "string" && U.origin === Cn.origin && U.pathname === Cn.pathname && U.search !== Cn.search);
+    if (!sameRoute && !withBody && probe.status < 400 && typeof d.control === "string" && parent(U) === parent(Cn) && parent(U) !== U.origin + "/") {
+      const own = parent(U) + `crenel-${nonce("t")}` + (U.pathname.endsWith("/") ? "/" : "") + U.search;
+      try { sameRoute = !!stackTrace((await read(own)).body); } catch { /* stays unproven */ }
+    }
+    const v = traceOracle({ probe, control: ctl, sent: `${method} ${url}\n${(() => { try { return decodeURIComponent(url); } catch { return ""; } })()}${withBody ? `\n${d.body as string}` : ""}`, sameRoute });
+    if (v.verdict !== "proven") return no(v.reason);
+    return { claimId: claim.id, state: "proven", validator: this.name, reason: `${v.hit?.diagnostic ? "Error detail" : "Stack trace"} disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)}${withBody ? ` (${excerpt(d.body as string, 120)})` : ""}`, response: `HTTP ${probe.status}\n${excerpt(probe.body)}`, sha256: sha(probe.body), control: `${sameBodyRoute ? `${method} ${pathOnly(url)} with a well-formed body` : `GET ${pathOnly(control)}`} -> HTTP ${ctl!.status}, no trace; frame: ${v.hit!.sample}` }, ceiling: "low" };
+  },
+};
+
+/* ---------------- explore.throttle-bypass ---------------- */
+// A rate limit that counts by the address the request claims. The validator
+// repeats the request until the limit refuses it, then, for each header a proxy
+// passes the client address in, sends the sandwich bypassOracle reads: refused,
+// refused with an unrelated header, answered with another address, refused again.
+// The address headers are the validator's own: the model cannot send them.
+const THROTTLE_TRIES = 40;
+const exploreThrottleBypassValidator: Validator = {
+  class: "explore.throttle-bypass",
+  name: "rate limit reset by a client-supplied address header",
+  async validate(claim, env) {
+    const d = claim.detail as { request?: unknown };
+    const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
+    const req = d.request as ExploreRequest | undefined;
+    if (!req || typeof req.url !== "string") return no("need detail.request (the request the limit applies to; one that changes nothing when repeated)");
+    const url = resolveExploreUrl(req.url, env.stagingUrl);
+    if (!url) return no("not an http(s) URL");
+    if (!env.scope.isHostAllowed(url)) return no("off-scope host");
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD" && !env.scope.allowActiveTesting) return no(`repeating a ${method} needs allowActiveTesting`);
+    const actor = parseActor(req.as) ?? "anon";
+    // No address header of the claim's own is sent: the sandwich must be the only thing that sets one.
+    const address = new Set(ADDRESS_HEADERS.map((h) => h.name.toLowerCase()));
+    const bare: ExploreRequest = { ...req, headers: Object.fromEntries(Object.entries(req.headers ?? {}).filter(([k]) => !address.has(k.toLowerCase()))) };
+    let lastBody = "";
+    const send = async (own?: Record<string, string>): Promise<ThrottleResp> => { const r = await sendAs(bare, actor, env, url, own); lastBody = r.body; return { status: r.status, retryAfter: r.headers.has("retry-after") }; };
+    try {
+      let sent = 0, hit = false;
+      while (sent < THROTTLE_TRIES && !hit) { hit = throttled(await send()); sent++; }
+      if (!hit) return no(`${THROTTLE_TRIES} requests in a row were all answered: no limit was reached, so there is none to bypass here`);
+      let last = "";
+      for (const h of ADDRESS_HEADERS) {
+        const ip = `203.0.113.${1 + randomBytes(1)[0]! % 254}`;
+        const before = await send(), inert = await send({ [`x-crenel-${nonce("h")}`]: ip }), spoofed = await send({ [h.name.toLowerCase()]: h.value(ip) }), answered = lastBody, after = await send();
+        const v = bypassOracle({ before, inert, spoofed, after, header: h.name });
+        if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Rate limit bypass at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)} with ${h.name}: ${h.value(ip)}`, response: `HTTP ${spoofed.status}\n${excerpt(answered)}`, sha256: sha(answered), control: `without the header -> HTTP ${before.status} before and HTTP ${after.status} after; with an unrelated header -> HTTP ${inert.status}` }, ceiling: "medium" };
+        last = v.reason;
+        if (!throttled(before)) break;
+      }
+      return no(last || "the limit could not be held long enough to test");
+    } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+  },
+};
+
 /* ---------------- explore.reuse ---------------- */
 // Business logic: a single-use artifact (coupon, credit, invite) applied more
 // than once. The validator replays the SAME application twice and an invalid one
@@ -1971,30 +2257,42 @@ const exploreRedirectValidator: Validator = {
   class: "explore.redirect",
   name: "open redirect (parameter becomes the redirect target)",
   async validate(claim, env) {
-    const d = claim.detail as { url?: unknown; param?: unknown };
+    const d = claim.detail as { url?: unknown; param?: unknown; as?: unknown };
     const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason });
     if (typeof d.url !== "string") return no("need detail.url");
+    // A redirect behind a login is read as the account that reaches it (detail.as); anonymous otherwise.
+    const actor: Actor = d.as === "a" || d.as === "b" || d.as === "c" ? d.as : "anon";
     const tmpl = d.url.includes("__INJECT__");
     if (!tmpl && typeof d.param !== "string") return no("need detail.param (the redirect parameter) or __INJECT__ in detail.url");
     const url0 = resolveExploreUrl(tmpl ? d.url.replace(/__INJECT__/g, "x") : d.url, env.stagingUrl);
     if (!url0) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url0)) return no("off-scope host");
     const s1 = `crenel-redirect-${nonce("r1")}.invalid`, s2 = `crenel-redirect-${nonce("r2")}.invalid`;
-    const inject = (host: string): string | null => {
-      const sentinel = `https://${host}/landing`;
+    const inject = (host: string, bare = false): string | null => {
+      const sentinel = bare ? host : `https://${host}/landing`;
       if (tmpl) return resolveExploreUrl((d.url as string).replace(/__INJECT__/g, encodeURIComponent(sentinel)), env.stagingUrl);
       try { const u = new URL(url0); u.searchParams.set(d.param as string, sentinel); return u.toString(); } catch { return null; }
     };
-    const u1 = inject(s1), u2 = inject(s2);
+    let u1 = inject(s1), u2 = inject(s2);
     if (!u1 || !u2) return no("could not build the probe URL");
     const probe = async (u: string): Promise<RedirectResp> => {
-      const r = await safeFetch(u, env.scope, { method: "GET", followRedirects: false, maxBytes: 64 * 1024 });
+      const r = await sendAs({ method: "GET", url: u }, actor, env, u, undefined, false);
       return { status: r.status, location: r.headers.get("location"), body: r.body };
     };
     let r1, r2;
     try { r1 = await probe(u1); r2 = await probe(u2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-    const v = redirectOracle({ reqUrl: u1, s1, r1, s2, r2 });
-    if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(u1)} (redirect read, not followed)`, response: v.reason }, ceiling: v.ceiling };
+    let v = redirectOracle({ reqUrl: u1, s1, r1, s2, r2 });
+    // A route that writes the scheme itself ("http://" + value) redirects to a bare host and mangles a full URL:
+    // the same two sentinels, sent as hosts alone, with the same oracle.
+    if (v.verdict === "denied" && redirectHost(r1, u1) !== null && redirectHost(r2, u2) !== null) {
+      const b1 = inject(s1, true), b2 = inject(s2, true);
+      if (b1 && b2) {
+        try { r1 = await probe(b1); r2 = await probe(b2); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+        const vb = redirectOracle({ reqUrl: b1, s1, r1, s2, r2 });
+        if (vb.verdict !== "denied") { v = vb; u1 = b1; u2 = b2; }
+      }
+    }
+    if (v.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Open redirect at ${pathOnly(url0)}: ${v.reason}`, evidence: { request: `GET ${pathOnly(u1)}${actor === "anon" ? "" : ` as account ${actor.toUpperCase()}`} (redirect read, not followed)`, response: v.reason }, ceiling: v.ceiling };
     return no(v.reason);
   },
 };
@@ -2166,8 +2464,10 @@ const exploreRateLimitValidator: Validator = {
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
     // A session is a token. A cookie counts only on a login that sets none on a wrong password (many set one on every answer).
-    let cookieOnFailure = false;
-    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean }> => { const a = await loginAttempt(ctx, spec, username, pw); return { status: a.status, opened: !!a.session?.token || (!!a.session?.cookie && !cookieOnFailure), cookieOnly: !a.session?.token && !!a.session?.cookie, retryAfter: a.retryAfter, ms: a.ms }; };
+    // On a login that does, a session is the answer the real password gets (status and redirect target), when a random
+    // password gets another one.
+    let cookieOnFailure = false, accepted: string | null = null;
+    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean; shape: string }> => { const a = await loginAttempt(ctx, spec, username, pw); const cookieOnly = !a.session?.token && !!a.session?.cookie; return { status: a.status, opened: !!a.session?.token || (cookieOnly && (!cookieOnFailure || loginShape(a) === accepted)), cookieOnly, shape: loginShape(a), retryAfter: a.retryAfter, ms: a.ms }; };
     const wrong: Attempt[] = [];
     let realBefore: Attempt | null = null, realAfter: Attempt | null = null, failure = "";
     const t0 = Date.now();
@@ -2175,7 +2475,10 @@ const exploreRateLimitValidator: Validator = {
       const probe = await one(`crenel-wrong-${nonce("rl")}`);
       cookieOnFailure = probe.cookieOnly;
       const before = await one(real);
-      if (cookieOnFailure && before.cookieOnly) return no("this login sets a cookie on a wrong password and returns no token: a success cannot be told from a failure here");
+      if (cookieOnFailure && before.cookieOnly) {
+        if (before.shape === probe.shape) return no("this login sets a cookie on a wrong password, returns no token and answers the real password the same way: a success cannot be told from a failure here");
+        accepted = before.shape; before.opened = true;
+      }
       realBefore = before;
       if (realBefore.opened) {
         for (let i = 0; i < BURST; i++) {
@@ -2220,13 +2523,19 @@ const exploreWeakCredentialValidator: Validator = {
     const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
     if (!env.scope.isHostAllowed(loginUrl(ctx, spec))) return no("off-scope login host");
     // As above: a cookie the login also sets for a random password is not a session.
-    let cookieOnFailure = false;
-    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean }> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); return { status: a.status, opened: !!a.session?.token || (!!a.session?.cookie && !cookieOnFailure), cookieOnly: !a.session?.token && !!a.session?.cookie, retryAfter: a.retryAfter, ms: a.ms }; };
+    // On such a login a guess opens a session only when it is answered as the declared account's own password is
+    // (status and redirect target), an answer a random password does not get.
+    let cookieOnFailure = false, accepted: string | null = null;
+    const one = async (pw: string): Promise<Attempt & { cookieOnly: boolean; shape: string }> => { const a = await loginAttempt(ctx, spec, d.username as string, pw); const cookieOnly = !a.session?.token && !!a.session?.cookie; return { status: a.status, opened: !!a.session?.token || (cookieOnly && (!cookieOnFailure || loginShape(a) === accepted)), cookieOnly, shape: loginShape(a), retryAfter: a.retryAfter, ms: a.ms }; };
     let control: Attempt | null = null, hit: { index: number; attempt: Attempt } | null = null, tried = 0, found = "", failure = "";
     try {
       const c1 = await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`);
       // Two random passwords both "opening" a cookie session: the cookie is set on every answer.
       if (c1.cookieOnly) { cookieOnFailure = (await one(`crenel-none-${nonce("wc")}-${nonce("wc")}`)).cookieOnly; }
+      if (cookieOnFailure) {
+        const own = declared[0], pw = process.env[spec.passwordEnv ?? ""];
+        if (own && pw) { const real = await loginAttempt(ctx, spec, own, pw); if (!real.session?.token && real.session?.cookie && loginShape(real) !== c1.shape) accepted = loginShape(real); }
+      }
       control = cookieOnFailure ? { ...c1, opened: false } : c1;
       // The guesses start only after a plain refusal: not on a login that accepts anything, throttles or fails.
       if (!control.opened && control.status !== 429 && !control.retryAfter && control.status < 500) {
@@ -2249,7 +2558,7 @@ const exploreWeakCredentialValidator: Validator = {
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 

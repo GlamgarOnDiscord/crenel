@@ -13,7 +13,7 @@
 // string. Pure, so it is tested without a network.
 
 const sha = (s: string) => s; // bodies are compared after normalization, below
-export interface Observed { status: number; body: string }
+export interface Observed { status: number; body: string; /** The answer carries Retry-After. */ retryAfter?: boolean }
 
 /** Remove the submitted identifier (and generic volatile noise) so two answers that
  * differ only by the echoed username compare equal. */
@@ -28,11 +28,24 @@ function normalize(body: string, injected: string): string {
     .trim();
 }
 
+/** How many times `name` stands alone as a value in a body: between quotes, or as the whole text between two tags. */
+export function wholeValues(body: string, name: string): number {
+  if (!name) return 0;
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return (body.match(new RegExp(`(?:["'>]|&quot;)\\s*${n}\\s*(?=["'<]|&quot;)`, "g")) ?? []).length;
+}
+
 export function userEnumOracle(input: {
   existingName: string; absentName1: string; absentName2: string;
   existing: Observed; absent1: Observed; absent2: Observed;
+  /** The probe is a plain read (GET). */
+  read?: boolean;
 }): { verdict: "enum" | "lead" | "denied"; reason: string; signal?: string } {
   const { existing, absent1, absent2 } = input;
+  // A rate limiter that starts between two probes reads as "the existing name answers differently".
+  if ([existing, absent1, absent2].some((r) => r.status === 429 || (r.status === 503 && r.retryAfter === true))) {
+    return { verdict: "lead", reason: "a probe was answered by a rate limiter (HTTP 429, or 503 with Retry-After), not by the endpoint: nothing can be concluded, replay it later" };
+  }
   const nE = normalize(existing.body, input.existingName);
   const nA1 = normalize(absent1.body, input.absentName1);
   const nA2 = normalize(absent2.body, input.absentName2);
@@ -45,6 +58,18 @@ export function userEnumOracle(input: {
   const bodyDiff = nE !== nA1;
   if (!statusDiff && !bodyDiff) {
     return { verdict: "denied", reason: "an existing and a non-existing username get the same answer: no enumeration" };
+  }
+  // A read that answers with the account it was asked for (a search, a profile, a directory) is a lookup: its purpose
+  // is to say who exists. Whether it should be readable is a question of access, which other classes judge; it is not
+  // the side channel of a login or a reset that this class is about. The account is "returned" when the name stands
+  // as a whole value (a JSON string, a text node, an attribute) more often than a name that does not exist does in
+  // its own answer: an echoed query counts for both, and a sentence that merely contains the name ("alice is
+  // taken") is not a record.
+  if (input.read) {
+    const e = wholeValues(existing.body, input.existingName);
+    if (e > wholeValues(absent1.body, input.absentName1) && e > wholeValues(absent2.body, input.absentName2)) {
+      return { verdict: "lead", reason: "this read returns the account it is asked for: a lookup or a search, not an enumeration side channel (whether it should be readable is a question of access)" };
+    }
   }
   const signal = statusDiff
     ? `existing -> HTTP ${existing.status}, non-existing -> HTTP ${absent1.status}`

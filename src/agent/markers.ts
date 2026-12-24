@@ -58,6 +58,44 @@ export function deriveMarkers(reads: Partial<Record<"a" | "b" | "c", Read>>, ano
   return out;
 }
 
+// The keys that name an account in its own record, and the keys that hold that record's id.
+const RECORD_KEYS = ["email", "username", "login", "handle"];
+const RECORD_ID_KEYS = ["id", "_id", "uid", "pk", "uuid", "user_id", "userId", "account_id", "accountId", "sub"];
+
+/** The ids of the account record a body holds: the object (the root, or nested up to 3 deep) that names an account
+ *  by email, username, login or handle. Only that object's own id fields, so the id of a plan or a team is not taken. */
+export function recordIds(body: string): string[] {
+  let root: unknown;
+  try { root = JSON.parse(body); } catch { return []; }
+  const walk = (n: unknown, depth: number): string[] => {
+    if (!n || typeof n !== "object" || Array.isArray(n) || depth > 3) return [];
+    const o = n as Record<string, unknown>;
+    if (RECORD_KEYS.some((k) => typeof o[k] === "string" && o[k])) return RECORD_ID_KEYS.filter((k) => (typeof o[k] === "string" && o[k]) || typeof o[k] === "number").map((k) => String(o[k]));
+    for (const v of Object.values(o)) { const r = walk(v, depth + 1); if (r.length) return r; }
+    return [];
+  };
+  return [...new Set(walk(root, 0))];
+}
+
+/**
+ * For each account whose own read succeeded, the ids of its account record that no other account's record holds and
+ * that the anonymous read does not hold either. Used only for an exact match against an object's owner field, so a
+ * short number is fine here (it would not be as a marker searched in a body).
+ */
+export function deriveIds(reads: Partial<Record<"a" | "b" | "c", Read>>, anon?: Read): Partial<Record<"a" | "b" | "c", string[]>> {
+  const out: Partial<Record<"a" | "b" | "c", string[]>> = {};
+  const ok = (r?: Read) => !!r && r.status >= 200 && r.status < 300;
+  const keys = (Object.keys(reads) as ("a" | "b" | "c")[]).filter((k) => ok(reads[k]));
+  if (keys.length < 2) return out; // one account alone has nothing to differ from
+  const ids = new Map(keys.map((k) => [k, recordIds(reads[k]!.body)]));
+  const anonIds = ok(anon) ? recordIds(anon!.body) : [];
+  for (const k of keys) {
+    const mine = ids.get(k)!.filter((v) => !anonIds.includes(v) && !keys.some((o) => o !== k && ids.get(o)!.includes(v)));
+    if (mine.length) out[k] = mine;
+  }
+  return out;
+}
+
 /** Usual identity endpoints (paths only, the same for any API); options.authz-matrix.whoami puts one first. */
 export const WHOAMI_PATHS = ["/api/me", "/me", "/api/users/me", "/api/user", "/api/auth/me", "/api/whoami", "/whoami", "/api/profile", "/api/v1/me", "/api/account", "/api/session", "/api/users/current"];
 
@@ -77,7 +115,8 @@ export function tokenIdentity(token: string | undefined): string[] {
 }
 
 // Fields that name an object's owner, in any API ("UserId", "owner_id", "accountId", "createdBy", …).
-const OWNER_FIELD = /^(user|owner|account|customer|author|member|created_?by|tenant)_?id$|^(owner|created_?by)$/i;
+// A bare "user" or "owner" counts too: a foreign key is often serialised under the relation's name.
+const OWNER_FIELD = /^(user|owner|account|customer|author|member|created_?by|tenant)_?id$|^(owner|user|created_?by)$/i;
 
 /** Owner-field values of a JSON object (at the root or under one wrapper such as data). Pure. */
 export function ownerFieldValues(body: string): string[] {

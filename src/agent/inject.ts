@@ -21,7 +21,15 @@
 import { createHash } from "node:crypto";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-export type InjVerdict = { verdict: "proven" | "lead" | "denied"; kind: string; reason: string };
+/** A rate limiter answered instead of the application: that response says nothing about what the request asked. */
+/** A 503 is one only when it says when to retry (throttle.ts): alone, it is a failure of the application. */
+export const throttled = (r: { status: number; retryAfter?: boolean }): boolean => r.status === 429 || (r.status === 503 && r.retryAfter === true);
+type Answer = { status: number; body: string; retryAfter?: boolean };
+const THROTTLED: InjVerdict = { verdict: "lead", kind: "throttled", reason: "a probe was answered by a rate limiter (HTTP 429, or 503 with Retry-After), not by the application: a differential read through it proves nothing, replay it later" };
+/** Two answers are the same: status and body, or the same lines in another order (a store read without a sort). */
+export const sameAnswer = (a: { status: number; body: string }, b: { status: number; body: string }): boolean =>
+  a.status === b.status && (a.body === b.body || a.body.split("\n").sort().join("\n") === b.body.split("\n").sort().join("\n"));
+export type InjVerdict = { verdict: "proven" | "lead" | "denied"; kind: string; reason: string; /** xss-attribute: the quote that encloses the reflected value. */ quote?: string; /** xss-attribute, xss-inert: what closes the context the value is reflected in. */ close?: string };
 
 /** A short, unique, URL-safe token to tie a probe to its response. */
 export function nonce(seed = ""): string {
@@ -38,7 +46,53 @@ const SQL_ERRORS = [
   "operationalerror", "programmingerror", // Python DB-API 2.0 (PEP 249) SQL execution/syntax errors, any driver
 ];
 
+/** A shell's own diagnostic ("/bin/sh: 1: Syntax error: Unterminated quoted string", "bash: -c: line 1: unexpected EOF"):
+ *  the value reached a command line, not a database. Its words must not be read as a database error. */
+const SHELL_DIAGNOSTIC = /(?:\/[\w.\/-]*\/)?\b(?:ba|da|k|z|a)?sh: ?(?:-c: )?(?:line )?\d+: [^\n<]{0,240}/gi;
+export const withoutShellDiagnostics = (body: string): string => body.replace(SHELL_DIAGNOSTIC, " ");
+
 /* ---------------- reflected XSS ---------------- */
+/**
+ * Where position `at` falls in a page: the quote that encloses it inside a quoted attribute value, "comment",
+ * "script" or "style" inside a comment or the text of such an element, else null (text, an unquoted attribute).
+ * In the first four, markup is a string: it runs only if what closes that context gets through. One pass over the
+ * page before `at`. Pure.
+ */
+export function markupContext(body: string, at: number): string | null {
+  let q: string | null = null, inTag = false, name = "";
+  for (let i = 0; i < at; i++) {
+    const c = body[i]!;
+    if (!inTag) {
+      if (c !== "<") continue;
+      if (body.startsWith("<!--", i)) { const end = body.indexOf("-->", i + 4); if (end < 0 || end >= at) return "comment"; i = end + 2; continue; }
+      const m = /^<\/?([a-zA-Z][\w:-]*)/.exec(body.slice(i, i + 40));
+      if (m) { inTag = true; name = body[i + 1] === "/" ? "" : m[1]!.toLowerCase(); i += m[0].length - 1; }
+    } else if (q) { if (c === q) q = null; }
+    else if (c === '"' || c === "'") q = c;
+    else if (c === ">") {
+      inTag = false;
+      if (name === "script" || name === "style") { const end = body.toLowerCase().indexOf(`</${name}`, i); if (end < 0 || end >= at) return name; i = end - 1; }
+    }
+  }
+  return inTag ? q : null;
+}
+/** The quote that encloses position `at` when it falls inside a quoted attribute value of a tag, else null. Pure. */
+export function attributeQuote(body: string, at: number): string | null {
+  const c = markupContext(body, at);
+  return c === '"' || c === "'" ? c : null;
+}
+
+/** True when a Content-Security-Policy keeps a browser from running inline script (an event handler, a script
+ *  element written in the page): it restricts scripts and does not allow 'unsafe-inline'. Pure. */
+export function cspForbidsInline(csp: string | null | undefined): boolean {
+  if (!csp) return false;
+  // Several policies (one header each, joined by commas when read) all apply: one that forbids is enough.
+  if (csp.includes(",")) return csp.split(",").some((p) => cspForbidsInline(p));
+  const dirs = new Map(csp.split(";").map((d) => d.trim().split(/\s+/)).filter((d) => d[0]).map((d) => [d[0]!.toLowerCase(), d.slice(1).map((x) => x.toLowerCase())] as const));
+  const src = dirs.get("script-src-attr") ?? dirs.get("script-src") ?? dirs.get("default-src");
+  return !!src && !src.includes("'unsafe-inline'");
+}
+
 // payload the validator should send: `<svg/onload=1>${token}` (angle brackets matter).
 export function xssOracle(input: { token: string; body: string; status: number }): InjVerdict {
   const { token, body } = input;
@@ -47,6 +101,16 @@ export function xssOracle(input: { token: string; body: string; status: number }
   // Only what the payload itself carries: a page's own inline SVG (`"><svg viewBox…`) is not our markup.
   const rawForms = [`<svg/onload=1>${token}`, `<svg/onload=1>`, `<script>${token}`];
   if (rawForms.some((f) => body.includes(f))) {
+    // Every copy of the markup sits inside a quoted attribute value, a comment, or the text of a script or style
+    // element: a string there, not an element, unless what closes that context gets through too.
+    const form = rawForms.find((f) => body.includes(f))!;
+    const ctx: Array<string | null> = [];
+    for (let i = body.indexOf(form); i >= 0; i = body.indexOf(form, i + 1)) ctx.push(markupContext(body, i));
+    if (ctx.every((x) => x)) {
+      const c = ctx.find((x) => x === '"' || x === "'") ?? ctx[0]!;
+      if (c === '"' || c === "'") return { verdict: "lead", kind: "xss-attribute", quote: c, close: `${c}>`, reason: `the markup is reflected unescaped, but inside an attribute value in ${c === '"' ? "double" : "single"} quotes: it is a string there unless the quote itself gets through` };
+      return { verdict: "lead", kind: "xss-inert", close: c === "comment" ? "-->" : `</${c}>`, reason: `the markup is reflected unescaped, but inside ${c === "comment" ? "an HTML comment" : `the text of a ${c} element`}: it is not an element there unless the value closes that ${c === "comment" ? "comment" : "element"}` };
+    }
     return { verdict: "proven", kind: "xss", reason: "the injected markup is reflected unescaped (HTML context)" };
   }
   // Reflected but the angle brackets were encoded -> not exploitable as-is.
@@ -59,17 +123,20 @@ export function xssOracle(input: { token: string; body: string; status: number }
 /* ---------------- SQL injection ---------------- */
 // baseline: the param's normal value; truthy: value + "' OR '1'='1"; falsy: value + "' AND '1'='2".
 export function sqliOracle(input: {
-  baseline: { status: number; body: string };
-  truthy: { status: number; body: string };
-  falsy: { status: number; body: string };
+  baseline: Answer;
+  truthy: Answer;
+  falsy: Answer;
   /** Optional: a second, differently written TRUE condition (2=2 for 1=1). */
-  truthy2?: { status: number; body: string };
+  truthy2?: Answer;
 }): InjVerdict {
   const { baseline, truthy, falsy } = input;
+  if ([baseline, truthy, falsy, input.truthy2].some((r) => r && throttled(r))) return THROTTLED;
   const base = baseline.body.toLowerCase();
   // An error only counts when the injection CAUSED it: the marker must be new,
   // not already present in the baseline page (e.g. "postgresql" in ordinary text).
-  const errored = [truthy, falsy].find((r) => SQL_ERRORS.some((e) => r.body.toLowerCase().includes(e) && !base.includes(e)));
+  // A shell that could not close the quote says so in words a database also uses: that line is set aside,
+  // and the command probes decide.
+  const errored = [truthy, falsy].find((r) => { const b = withoutShellDiagnostics(r.body).toLowerCase(); return SQL_ERRORS.some((e) => b.includes(e) && !base.includes(e)); });
   if (errored) return { verdict: "proven", kind: "sqli-error", reason: "a NEW database error surfaced when the quote was injected (absent from the baseline)" };
   const same = (a: { status: number; body: string }, b: { status: number; body: string }) =>
     a.status === b.status && (a.body === b.body || sha(a.body) === sha(b.body));
@@ -102,6 +169,23 @@ export function sqliOracle(input: {
   return { verdict: "denied", kind: "sqli", reason: "no differential between TRUE and FALSE injections" };
 }
 
+/* ---------------- expression injection (boolean) ---------------- */
+// The value is pasted into an expression the server evaluates (a MongoDB $where, a filter run as JavaScript).
+// truthy and truthy2: the value closed and joined with || to a TRUE comparison written two ways ('1'=='1',
+// '2'=='2'); falsy: joined with && to a FALSE one. Proven iff the two TRUE forms answer the same and FALSE
+// differently: a value compared or echoed as text cannot do both. No baseline and no error text are read.
+// Answers are compared by their lines whatever the order: a store read without a sort returns the same records in
+// another order from one request to the next.
+export function expressionOracle(input: { truthy: Answer; truthy2: Answer; falsy: Answer }): InjVerdict {
+  const { truthy, truthy2, falsy } = input;
+  if ([truthy, truthy2, falsy].some(throttled)) return THROTTLED;
+  const same = sameAnswer;
+  if (same(truthy, falsy)) return { verdict: "denied", kind: "expression", reason: "no differential between TRUE and FALSE conditions" };
+  if (truthy.status < 200 || truthy.status >= 300 || !truthy.body.trim()) return { verdict: "lead", kind: "expression", reason: `TRUE and FALSE differ but TRUE is not a served page (HTTP ${truthy.status}): review by hand` };
+  if (!same(truthy, truthy2)) return { verdict: "denied", kind: "expression", reason: "TRUE and FALSE differ, but TRUE written another way differs too: the value is echoed or compared as text" };
+  return { verdict: "proven", kind: "expression-boolean", reason: "two differently written TRUE conditions joined with || give the same response while a FALSE one joined with && differs" };
+}
+
 /* ---------------- NoSQL injection ---------------- */
 // Mongo/document stores: operator injection ($ne, $gt, $in) through bracket query
 // keys or a JSON body turns a filter into always-true / always-false. The proof is
@@ -113,11 +197,12 @@ const NOSQL_ERRORS = [
   "failed to parse", "e11000", "unterminated object",
 ];
 export function nosqlOracle(input: {
-  baseline: { status: number; body: string };
-  truthy: { status: number; body: string };
-  falsy: { status: number; body: string };
+  baseline: Answer;
+  truthy: Answer;
+  falsy: Answer;
 }): InjVerdict {
   const { baseline, truthy, falsy } = input;
+  if ([baseline, truthy, falsy].some(throttled)) return THROTTLED;
   // A document-store error counts only when the operator brought it: the same text on the baseline is the page, not a signal.
   const errs = (r: { body: string }) => NOSQL_ERRORS.filter((e) => r.body.toLowerCase().includes(e));
   const baseErrs = errs(baseline);

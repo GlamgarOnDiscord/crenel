@@ -119,6 +119,37 @@ test("safeFetch refuses a redirect that leaves the allowlist", async () => {
   } finally { await new Promise<void>((r) => server.close(() => r())); }
 });
 
+test("safeFetch follows a 302 or 303 answering a POST with a GET and no body, and keeps the method on a 307", async () => {
+  const http = await import("node:http");
+  const seen: string[] = [];
+  const server = http.createServer((q, s) => {
+    let got = "";
+    q.on("data", (c) => (got += c));
+    q.on("end", () => {
+      seen.push(`${q.method} ${q.url} [${got}] ${q.headers["content-type"] ?? "-"}`);
+      // Post/Redirect/Get: the form answers 302 to itself, as a failed login does.
+      if (q.method === "POST" && q.url === "/login") { s.writeHead(302, { location: "/login" }); return s.end(); }
+      if (q.method === "POST" && q.url === "/see-other") { s.writeHead(303, { location: "/done" }); return s.end(); }
+      if (q.method === "POST" && q.url === "/moved") { s.writeHead(307, { location: "/kept" }); return s.end(); }
+      s.writeHead(200); s.end(`${q.method} ${q.url}`);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as import("node:net").AddressInfo).port;
+  try {
+    const scope = new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true });
+    const post = (path: string) => safeFetch(`http://127.0.0.1:${port}${path}`, scope, { method: "POST", body: "u=a&p=b", headers: { "content-type": "application/x-www-form-urlencoded", cookie: "sid=1" } });
+    assert.equal((await post("/login")).body, "GET /login", "no loop: the redirect is read, the write is not sent again");
+    assert.equal((await post("/see-other")).body, "GET /done");
+    assert.equal((await post("/moved")).body, "POST /kept", "a 307 keeps the method and the body");
+    assert.deepEqual(seen, [
+      "POST /login [u=a&p=b] application/x-www-form-urlencoded", "GET /login [] -",
+      "POST /see-other [u=a&p=b] application/x-www-form-urlencoded", "GET /done [] -",
+      "POST /moved [u=a&p=b] application/x-www-form-urlencoded", "POST /kept [u=a&p=b] application/x-www-form-urlencoded",
+    ]);
+  } finally { await new Promise<void>((r) => server.close(() => r())); }
+});
+
 test("safeFetch caps the body", async () => {
   const http = await import("node:http");
   const big = "x".repeat(3 * 1024 * 1024); // > 2 MB cap
