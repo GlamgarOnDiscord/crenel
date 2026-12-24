@@ -212,6 +212,7 @@ export class Explorer {
   private notedLeads = 0;
   private residue: string[] = [];
   private provenSubjects = new Set<string>();
+  private executed: Executed = new Map();
   private noted = new Set<string>();
   private idsTried = false;
   private repeatedProofs = 0;
@@ -397,7 +398,7 @@ export class Explorer {
         `   secret: {request:{url,as?}}. Prouvé si la réponse contient une clé secrète de forme connue (pas une clé publique).\n` +
         `   credential-exposure: {request:{method?,url,as?,body?}}. Fuite d'identifiants: prouvé si la réponse à cette lecture contient le mot de passe d'un AUTRE compte de test (en clair ou en condensat md5/sha non salé), que le validateur connaît et que tu ne vois jamais. À soumettre pour tout point qui renvoie des comptes avec un champ password/hash (debug, liste d'utilisateurs, export, dump obtenu par injection), en anonyme ou depuis un autre compte.\n` +
         `   file-match: {file, text, line?}. Prouvé si le texte cité (12 caractères min.) est dans le fichier.\n` +
-        `   injection: {url, param, where?:"query"|"body"|"json", value?, body?: les AUTRES champs du formulaire ou de l'objet quand la requête en exige (chaîne, ex. "submit=Search&category=1" ou un objet JSON sérialisé), method?, as?, timing?:true pour une SQLi aveugle temporelle (dernier recours quand aucun différentiel booléen/erreur n'apparaît)} pour un point REST (where:"json" place le paramètre dans un corps JSON pour les API JSON), OU {url, gql:"{ champ(arg:\\"__INJECT__\\"){...} }"} pour GraphQL (mets __INJECT__ là où la charge entre), OU {url:"/users/__INJECT__", value:"une valeur valide du segment"} quand le paramètre est un SEGMENT DE CHEMIN (mets __INJECT__ à la place du segment; value est la valeur normale, qui sert de référence). Le validateur génère LUI-MÊME ses charges et prouve par oracle générique: SQLi (une condition VRAIE répond comme la base, une FAUSSE diverge; ou une erreur SQL), XSS réfléchi (balise injectée renvoyée non échappée), injection de template/commande (un calcul 7*7=49 que le serveur a évalué), NoSQL (opérateurs $ne/$eq en query bracket, body JSON, ou body multi-champ via bodyTemplate avec "__INJECT__" au champ ciblé, ex. login {user, pass:"__INJECT__"}: toujours-vrai répond comme la base, toujours-faux diverge), valeur passée à l'évaluateur du langage (eval: une expression qui lance un calcul de shell et en rend la sortie). Un paramètre ignoré n'est jamais prouvé. kind?:"sql"|"nosql"|"xss"|"template"|"command"|"code" n'envoie que les sondes de CETTE famille: 4 à 16 requêtes (42 pour sql) au lieu de 55 pour toutes. Mets kind dès que tu sais quelle injection tu affirmes ("code" = valeur passée à eval), et soumets UNE claim par famille quand un même paramètre en présente plusieurs (une XSS et une SQLi sur le même champ sont deux preuves). Sans kind, toutes les familles sont envoyées et la première preuve l'emporte.`,
+        `   injection: {url, param, where?:"query"|"body"|"json", value?, body?: les AUTRES champs du formulaire ou de l'objet quand la requête en exige (chaîne, ex. "submit=Search&category=1" ou un objet JSON sérialisé), method?, as?, timing?:true pour une SQLi aveugle temporelle (dernier recours quand aucun différentiel booléen/erreur n'apparaît)} pour un point REST (where:"json" place le paramètre dans un corps JSON pour les API JSON), OU {url, gql:"{ champ(arg:\\"__INJECT__\\"){...} }"} pour GraphQL (mets __INJECT__ là où la charge entre), OU {url:"/users/__INJECT__", value:"une valeur valide du segment"} quand le paramètre est un SEGMENT DE CHEMIN (mets __INJECT__ à la place du segment; value est la valeur normale, qui sert de référence). Le validateur génère LUI-MÊME ses charges et prouve par oracle générique: SQLi (une condition VRAIE répond comme la base, une FAUSSE diverge; ou une erreur SQL), XSS réfléchi (balise injectée renvoyée non échappée), injection de template/commande (un calcul 7*7=49 que le serveur a évalué), NoSQL (opérateurs $ne/$eq en query bracket, body JSON, ou body multi-champ via bodyTemplate avec "__INJECT__" au champ ciblé, ex. login {user, pass:"__INJECT__"}: toujours-vrai répond comme la base, toujours-faux diverge), valeur passée à l'évaluateur du langage (eval: une expression qui lance un calcul de shell et en rend la sortie). Un paramètre ignoré n'est jamais prouvé. kind?:"sql"|"nosql"|"xss"|"template"|"command"|"code" n'envoie que les sondes de CETTE famille: 4 à 16 requêtes (42 pour sql) au lieu de 55 pour toutes. Mets kind dès que tu sais quelle injection tu affirmes ("code" = valeur passée à eval), et soumets UNE claim par famille quand un même paramètre en présente plusieurs (une XSS et une SQLi sur le même champ sont deux preuves). Sans kind, toutes les familles sont envoyées et la première preuve l'emporte. Une exécution de commande ou de code prouvée couvre la lecture de fichier et la requête sortante par le même paramètre: ne les soumets pas en plus (lfi, ssrf), elles ne seraient pas comptées.`,
         `   ssrf: {url, param (ou gql), where?, method?, as?}. Prouvé hors-bande : un écouteur reçoit la requête que le serveur a faite vers l'URL de rappel injectée (l'adresse de rappel vient de la config, jamais de la claim). En GraphQL, écris __CALLBACK_URL__ là où va une URL, ou __CALLBACK_HOST__, __CALLBACK_PORT__ (sans guillemets si Int) et "/__INJECT__" pour un hôte, un port et un chemin séparés: le validateur les remplit. Quand l'appel sortant ne vient pas d'un simple paramètre (entité externe XML, objet désérialisé, code évalué, webhook), donne à la place {request:{method?,url,as?,headers?,body?}} avec __CALLBACK_URL__ là où va l'adresse (dans l'url ou le corps): même preuve, par le rappel reçu.${ssrfCb}`,
         `   stored-xss: {storeUrl, storeParam (ou storeGql avec __INJECT__), storeWhere?:"body"|"json"|"query", storeBody?: les AUTRES champs que la requête d'écriture exige (objet ou chaîne, ex. {"id":"3","code":"x","submit":"Save"}), retrieveUrl, retrieveGql?, renderUrl?}. Pour une XSS STOCKÉE: le validateur stocke un marqueur <svg> via la 1re requête puis vérifie qu'il est servi NON échappé par la 2e (retrieveUrl). Si la valeur revient dans du JSON (API, GraphQL), ajoute renderUrl: la PAGE HTML du front qui affiche cet enregistrement; le validateur la charge dans un vrai navigateur et prouve l'exécution.`,
         `   no-rate-limit: {as:"a"|"b"}. Absence de limitation de débit et de verrouillage sur le login DÉCLARÉ de ce compte: le validateur envoie une rafale de mauvais mots de passe puis le vrai. Rien d'autre à fournir. Soumets-la en fin d'exploration (une cible qui verrouille le compte le rend inutilisable ensuite), de préférence sur un compte dont tu n'as plus besoin.`,
@@ -784,6 +785,9 @@ export class Explorer {
     // The same claim with other sample values, already proven: nothing to replay, and it does not count.
     const subject = claimSubject(a.class, a.detail);
     if (this.provenSubjects.has(subject) || this.provenSubjects.has(claimSubject(a.class, a.detail, true))) { this.repeatedProofs++; return { text: "déjà prouvé: même classe, même cible, même point d'entrée (seules les valeurs d'exemple changent, ou c'est déjà prouvé sans identifiants). Rien n'a été rejoué et l'affirmation n'est pas comptée; passe à autre chose.", summary: "already proven" }; }
+    // A file read or an outbound request through a parameter already proven to run commands is that same flaw again.
+    const through = a.class === "lfi" || a.class === "ssrf" ? restatesExecution(this.executed, a.detail, this.d.config.scope.stagingUrl) : null;
+    if (through) { this.repeatedProofs++; return { text: `conséquence d'une faille déjà prouvée: l'exécution de commande ou de code par le paramètre ${through} de cette route est prouvée, et lire un fichier ou appeler une adresse par ce même paramètre n'est pas une autre faille. Rien n'a été rejoué et l'affirmation n'est pas comptée; passe à autre chose (une autre faille de cette route se soumet avec son propre detail.param).`, summary: "already proven" }; }
     if (this.claimed.size >= MAX_CLAIMS) return refuse(`au plus ${MAX_CLAIMS} affirmations par exploration`);
     this.claimed.add(key);
     // Only the detail goes to the validator; any "state" or "proven" the model writes is ignored.
@@ -821,6 +825,7 @@ export class Explorer {
     if (verdict.left) this.leave(verdict.left);
     const proven = verdict.state === "proven";
     if (proven) this.provenSubjects.add(subject);
+    if (proven && verdict.executes) noteExecution(this.executed, a.detail, this.d.config.scope.stagingUrl);
     const fc = (this.funnel[a.class] ??= { submitted: 0, proven: 0, lost: {} });
     fc.submitted++;
     if (proven) fc.proven++;
@@ -1018,6 +1023,40 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
 const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "override", "expect", "control", "timing", "storeBody"]);
 /** The classes whose validator acts as account A when the claim names no account; the others act without credentials. */
 const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure"]);
+
+/** Where the server was proven to run a command or code of the request's choosing: route path -> the parameters. */
+export type Executed = Map<string, Set<string>>;
+const claimRequest = (detail: Record<string, unknown>, stagingUrl: string | undefined): { path: string; fields: Set<string> } | null => {
+  const r = (detail.request ?? {}) as { url?: unknown; body?: unknown };
+  const url = typeof detail.url === "string" ? detail.url : typeof r.url === "string" ? r.url : null;
+  if (!url) return null;
+  let u: URL;
+  try { u = new URL(url, stagingUrl); } catch { return null; }
+  const fields = new Set<string>(u.searchParams.keys());
+  const body = typeof detail.body === "string" ? detail.body : typeof r.body === "string" ? r.body : "";
+  let json: unknown;
+  try { json = JSON.parse(body); } catch { json = undefined; }
+  if (json && typeof json === "object" && !Array.isArray(json)) for (const k of Object.keys(json)) fields.add(k);
+  else for (const k of new URLSearchParams(body).keys()) fields.add(k);
+  return { path: u.pathname, fields };
+};
+/** Records a proof of execution by its route and parameter. Pure but for the map it fills. */
+export function noteExecution(executed: Executed, detail: Record<string, unknown>, stagingUrl: string | undefined): void {
+  const at = claimRequest(detail, stagingUrl);
+  if (!at || typeof detail.param !== "string" || !detail.param) return;
+  if (!executed.has(at.path)) executed.set(at.path, new Set());
+  executed.get(at.path)!.add(detail.param);
+}
+/** The parameter through which this route is already proven to run commands, when a file-read or outbound-request
+ *  claim goes through that same parameter: it restates the flaw by one of its consequences. A claim that names
+ *  another parameter, or whose request does not set the proven one, is another claim. Pure. */
+export function restatesExecution(executed: Executed, detail: Record<string, unknown>, stagingUrl: string | undefined): string | null {
+  const at = claimRequest(detail, stagingUrl);
+  const params = at && executed.get(at.path);
+  if (!at || !params) return null;
+  if (typeof detail.param === "string" && detail.param) return params.has(detail.param) ? detail.param : null;
+  return [...params].find((p) => at.fields.has(p)) ?? null;
+}
 
 /** What a claim is about, apart from its sample values: its class and every other field of its detail, with the
  * account it acts as written out. Two claims with one subject ask a validator for the same proof. Pure. Any field

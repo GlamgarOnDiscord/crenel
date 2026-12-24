@@ -231,6 +231,11 @@ when the same claim is already proven without credentials: it costs no request
 and does not count towards the forty. Any other difference in the detail (route,
 parameter, account, a field this rule does not know) makes it another claim.
 
+A file read or an outbound request claimed through a parameter already proven to
+run a command or code on the same route restates that flaw by one of its
+consequences: it is not replayed and does not count either. A claim that names
+another parameter, or whose request does not set the proven one, is replayed.
+
 The injection validator stops probing a parameter the target no longer answers:
 when its first request times out, or after two timeouts in a row. A probe left
 unanswered stays queued on the target, and a server that handles one request at

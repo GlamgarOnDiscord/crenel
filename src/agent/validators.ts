@@ -77,6 +77,9 @@ export interface ClaimVerdict {
   evidence?: Evidence;
   /** The highest severity this proof supports (generic validators): a model's severity is capped to it. */
   ceiling?: Severity;
+  /** The proof shows the server running a command or code of the request's choosing. Reading a file or calling an
+   * address through the same parameter is then a consequence, not another flaw. */
+  executes?: true;
   /** Unproven because the test ran to its end and the application explicitly refused (401, 403 or 404 to the
    * attacker, the same answer for a known and an unknown name, no secret in a served file): a negative result,
    * not a lead. Never set when the test could not be run, nor on a server error or an ambiguous answer. */
@@ -1031,7 +1034,7 @@ const exploreInjectionValidator: Validator = {
           const t = nonce(pname + form);
           const res = await fetchWith(form.replace("T", t));
           const r = templateOracle({ token: t, product: "49", body: res.body });
-          if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Code injection in ${pname} at ${pathOnly(url0)}: the value is evaluated as ${lang} code, which ran a shell command (${r.reason})`, evidence: ev(r.reason), ceiling: "critical" };
+          if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Code injection in ${pname} at ${pathOnly(url0)}: the value is evaluated as ${lang} code, which ran a shell command (${r.reason})`, evidence: ev(r.reason), ceiling: "critical", executes: true };
         } catch (e) { leads.push(`code probe failed: ${(e as Error).message}`); }
       }
       return null;
@@ -1164,7 +1167,7 @@ const exploreInjectionValidator: Validator = {
         const t = nonce(pname + form);
         const res = await fetchWith(`${baseVal}${form.replace("T", t)}`);
         const r = templateOracle({ token: t, product: "49", body: res.body });
-        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `OS command injection in ${pname} at ${pathOnly(url0)} (${form.trim()}): the shell evaluated the expression`, evidence: ev(r.reason), ceiling: "critical" };
+        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `OS command injection in ${pname} at ${pathOnly(url0)} (${form.trim()}): the shell evaluated the expression`, evidence: ev(r.reason), ceiling: "critical", executes: true };
         if (r.verdict === "lead") leads.push(`cmd ${form.trim()}: ${r.reason}`);
       } catch (e) { leads.push(`command probe failed: ${(e as Error).message}`); }
     }
