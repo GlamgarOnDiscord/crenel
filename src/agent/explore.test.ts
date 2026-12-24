@@ -537,13 +537,18 @@ test("explore: a claim already proven is not replayed when only its sample value
 
 test("explore: the model is shown every claim it already submitted, and a noted lead does not take a claim's place", async () => {
   const claim = { tool: "claim.submit", args: { class: "replay", title: "A reads B's billing statement", severity: "critical", reasoning: "query-param id", detail: { request: { url: "/rpc/billing.getStatement?statement=stm_b_19", as: "a" }, expect: { status: 200, bodyIncludes: ["acct_b_marker"] }, id: "stm_b_19" } } };
-  const leads = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ tool: "note.lead", args: { title: `lead ${from + i}`, reasoning: "to check by hand" } }));
+  // The first lead names its place, the second only the request it was seen on, the others neither.
+  const place = (i: number) => (i === 0 ? { location: "/account/export" } : i === 1 ? { requests: [{ url: "/rpc/billing.listStatements", as: "a" }] } : {});
+  const leads = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ tool: "note.lead", args: { title: `lead ${from + i}`, reasoning: "to check by hand", ...place(from + i) } }));
   const t = await setup({ script: [turn(leads(0, 8)), turn(leads(8, 8)), turn(leads(16, 8)), turn(leads(24, 8)), turn([claim]), turn([], true)] });
   try {
     await t.run.start();
     const results = events(t.run, "explore.tool").map((e) => e.result);
-    assert.equal(results.filter((r) => typeof r === "string" && r.startsWith("lead noted: ")).length, 30);
-    assert.equal(results[0], "lead noted: lead 0", "the journal names the lead, so a run cut short still says what it suspected");
+    // The journal names each lead and where it is, so a run cut short still says what it suspected.
+    const named = results.filter((r) => typeof r === "string" && r.startsWith("lead noted: "));
+    assert.equal(named[0], "lead noted: lead 0 (/account/export)");
+    assert.match(String(named[1]), /^lead noted: lead 1 \(GET http:\/\/[^ ]+\/rpc\/billing\.listStatements as=a\)$/);
+    assert.deepEqual(named.slice(2), Array.from({ length: 28 }, (_, i) => `lead noted: lead ${i + 2}`));
     assert.equal(results.filter((r) => r === "lead limit").length, 2);
     assert.equal(results.at(-1), "replay -> proven", "thirty leads noted, the claim is still replayed");
     const last = t.llm.prompts.at(-1)!;
