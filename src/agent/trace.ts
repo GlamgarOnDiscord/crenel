@@ -56,6 +56,8 @@ export function traceOracle(i: TraceInput): { verdict: "proven" | "denied"; reas
   if (stackTrace(sent) || plain(sent).includes(hit.sample)) return { verdict: "denied", reason: "the trace is in the request itself: an echo is not a disclosure" };
   if (!i.control) return { verdict: "denied", reason: "the control request could not be read" };
   if (stackTrace(i.control.body)) return { verdict: "denied", reason: "the control request carries a trace too: the page prints one whatever is asked, which is content, not a failure" };
+  // Against a success-status trace, the control must itself be an answer: a 404 or a 500 without a trace shows nothing.
+  if (i.probe.status < 400 && i.sameRoute && i.control.status >= 400) return { verdict: "denied", reason: `the control answers HTTP ${i.control.status}: against a trace served with HTTP ${i.probe.status}, it must be a request the route answers normally` };
   if (i.probe.status < 400 && !i.sameRoute) return { verdict: "denied", reason: `the response is HTTP ${i.probe.status}, not an error: give detail.control, a well-formed request on the SAME route that answers without a trace` };
   return { verdict: "proven", hit, reason: `HTTP ${i.probe.status} carries a ${hit.runtime} stack trace (${hit.frames} frame${hit.frames > 1 ? "s" : ""}, e.g. ${hit.sample}) that a well-formed request does not` };
 }

@@ -52,6 +52,8 @@ test("traceOracle: denied when there is no trace, when the request carries it, o
   const clean = { status: 200, body: "ok" };
   assert.equal(traceOracle({ probe: { status: 500, body: `{"error":"boom"}` }, control: clean, sent: "GET /x", sameRoute: true }).verdict, "denied");
   assert.match(traceOracle({ probe: { status: 500, body: `you sent: ${NODE}` }, control: clean, sent: `GET /x?q=${encodeURIComponent(NODE)}\n${NODE}`, sameRoute: true }).reason, /echo/);
+  // A trace served with HTTP 200 against a control that itself fails: nothing is shown.
+  assert.match(traceOracle({ probe: { status: 200, body: NODE }, control: { status: 404, body: "not found" }, sent: "GET /x?q=1", sameRoute: true }).reason, /must be a request the route answers normally/);
   // The same echo, sent form-encoded ("+" for a space): still the request's own text.
   const form = `GET /x?q=${encodeURIComponent(NODE).replace(/%20/g, "+")}`;
   assert.match(traceOracle({ probe: { status: 500, body: `you sent: ${NODE}` }, control: clean, sent: form, sameRoute: true }).reason, /echo/);

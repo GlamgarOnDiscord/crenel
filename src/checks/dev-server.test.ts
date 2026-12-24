@@ -5,11 +5,11 @@ import type { AddressInfo } from "node:net";
 import { devServer } from "./dev-server.js";
 import { Scope } from "../core/scope.js";
 
-function serve(handler: (url: string) => { status: number; body: string } | null) {
+function serve(handler: (url: string) => { status: number; body: string; headers?: Record<string, string> } | null) {
   return createServer((req, res) => {
     const r = handler(req.url ?? "/");
     if (!r) { res.writeHead(404); return res.end("not found"); }
-    res.writeHead(r.status); res.end(r.body);
+    res.writeHead(r.status, r.headers); res.end(r.body);
   });
 }
 
@@ -74,7 +74,8 @@ test("dev-server: a debug error page on a missing path is proven; a plain 404 is
   // A site whose home page prints the same marks (a tutorial) shows content, not a failure.
   assert.equal((await run(serve((url) => (url === "/" ? { status: 200, body: `how to read this:\n${rails}` } : { status: 404, body: rails })))).length, 0);
   // A missing path that redirects is not judged by where it lands.
-  assert.equal((await run(serve((url) => (url === "/" ? { status: 200, body: "home" } : { status: 302, body: django })))).length, 0);
+  // A missing path that redirects to a debug page: followed, it would be judged by where it lands.
+  assert.equal((await run(serve((url) => (url === "/" ? { status: 200, body: "home" } : url === "/landing" ? { status: 500, body: django } : { status: 302, body: "", headers: { location: "/landing" } })))).length, 0);
   // A site that answers every path with its application shell (HTTP 200) is not an error page.
   assert.equal((await run(serve(() => ({ status: 200, body: django })))).length, 0);
 });
