@@ -1045,8 +1045,10 @@ const claimRequest = (detail: Record<string, unknown>, stagingUrl: string | unde
   if (json && typeof json === "object") jsonKeys(json, "", fields);
   else for (const k of new URLSearchParams(body).keys()) fields.add(`b:${k}`);
   const inBody = detail.where === "body" || detail.where === "json";
+  // The injected place is a path segment or a GraphQL argument: whatever param says, it names no field of a request.
+  const unnamed = typeof detail.gql === "string" || url.split("?")[0]!.includes("__INJECT__");
   const method = typeof detail.method === "string" ? detail.method : typeof r.method === "string" ? r.method : detail.request === undefined && inBody ? "POST" : "GET";
-  return { key: `${method.toUpperCase()} ${u.origin}${u.pathname}`, fields, own: typeof detail.param === "string" && detail.param ? `${inBody ? "b" : "q"}:${detail.param}` : null };
+  return { key: `${method.toUpperCase()} ${u.origin}${u.pathname}`, fields, own: typeof detail.param === "string" && detail.param && !unnamed ? `${inBody ? "b" : "q"}:${detail.param}` : null };
 };
 /** Records a proof of execution by its method, route, parameter and where the parameter travels. A proof whose
  *  injected place has no name (a path segment, a GraphQL argument) records nothing: there would be nothing sure to

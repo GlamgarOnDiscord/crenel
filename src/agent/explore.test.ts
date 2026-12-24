@@ -493,7 +493,9 @@ test("a file read or an outbound request through a parameter proven to run comma
   // A proof with no named parameter (a path segment, a GraphQL argument) records nothing to compare with.
   const n = ex.size;
   noteExecution(ex, { url: "/run/__INJECT__" }, base);
-  assert.equal(ex.size, n);
+  noteExecution(ex, { url: "/run/__INJECT__", param: "id" }, base);
+  noteExecution(ex, { url: "/graphql", gql: '{ run(cmd:"__INJECT__") }', param: "cmd" }, base);
+  assert.equal(ex.size, n, "even when the claim also carries a param");
 });
 
 test("explore: a claim already proven is not replayed when only its sample values change", async () => {

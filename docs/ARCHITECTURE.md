@@ -233,7 +233,7 @@ parameter, account, a field this rule does not know) makes it another claim.
 
 A file read or an outbound request claimed through a parameter already proven to
 run a command or code restates that flaw by one of its consequences: it is not
-replayed and does not count either. The match is on the host, the method, the
+replayed and does not count either. The match is on the origin (scheme, host and port), the method, the
 route, the parameter (a nested JSON field by its dotted path) and the part of the
 request it travels in. A claim that differs in any of them, or whose request does
 not set the proven parameter, is replayed; so is every claim after a proof whose
