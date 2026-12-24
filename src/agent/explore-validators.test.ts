@@ -912,12 +912,13 @@ test("a write behind a form's anti-forgery token is replayed with the token its 
 });
 
 test("injection: a value handed to the language's evaluator is proven by a shell arithmetic it returns, a calculator is not", async () => {
-  const { execSync } = await import("node:child_process");
+  // What a POSIX shell prints for "echo <text>$((a*b))", whatever shell the machine running the tests has.
+  const shell = (cmd: string) => cmd.replace(/^echo /, "").replace(/\$\(\((\d+)\*(\d+)\)\)/g, (_m, a: string, b: string) => String(Number(a) * Number(b))) + "\n";
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x"), v = u.searchParams.get("expr") ?? "";
     const send = (code: number, b: string) => { res.writeHead(code, { "content-type": "text/plain" }); res.end(b); };
     // eval() with what a script of the runtime sees.
-    if (u.pathname === "/calc") { try { return send(200, `= ${String(runInNewContext(v, { require: (m: string) => (m === "child_process" ? { execSync } : {}) }))}`); } catch { return send(500, "error"); } }
+    if (u.pathname === "/calc") { try { return send(200, `= ${String(runInNewContext(v, { require: (m: string) => (m === "child_process" ? { execSync: shell } : {}) }))}`); } catch { return send(500, "error"); } }
     // The same without anything of the runtime: it computes, loads nothing.
     if (u.pathname === "/calc-safe") { try { return send(200, `= ${String(runInNewContext(v, {}))}`); } catch { return send(500, "error"); } }
     // And a page that only prints the value back.
@@ -956,6 +957,8 @@ test("injection: a search page that prints the value back is compared without th
     // the two TRUE forms fit, the FALSE one is cut.
     if (u.pathname === "/lookup") return page(rows.filter((r) => r.startsWith(`${v} `)), v);
     if (u.pathname === "/lookup-cut") return page(rows.filter((r) => r.startsWith(`${v} `)), v.slice(0, 12));
+    // And one that says how long the value is: the two TRUE forms are as long as each other, FALSE is longer.
+    if (u.pathname === "/lookup-count") return page([`${v.length} characters`], v);
     res.writeHead(404); res.end();
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -966,7 +969,7 @@ test("injection: a search page that prints the value back is compared without th
     const v = await validateClaim(claim("explore.injection", { url: "/search?q=1", param: "q" }), env);
     assert.equal(v.state, "proven", v.reason);
     assert.match(v.reason, /^SQL injection in q/);
-    for (const safe of ["/lookup?q=1", "/lookup-cut?q=1"]) {
+    for (const safe of ["/lookup?q=1", "/lookup-cut?q=1", "/lookup-count?q=1"]) {
       const s = await validateClaim(claim("explore.injection", { url: safe, param: "q" }), env);
       assert.doesNotMatch(s.reason, /SQL injection|Injection into a query/, `${safe}: ${s.reason}`);
     }

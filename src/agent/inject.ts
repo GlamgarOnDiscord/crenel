@@ -22,18 +22,24 @@ import { createHash } from "node:crypto";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 /** A rate limiter answered instead of the application: that response says nothing about what the request asked. */
-/** The forms in which a page prints back a value it was sent: as sent, HTML-escaped, URL-encoded, in a JSON string. */
-function echoForms(v: string): string[] {
-  const html = (quot: string, apos: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, quot).replace(/'/g, apos);
-  const url = encodeURIComponent(v);
-  return [...new Set([v, html("&quot;", "&#039;"), html("&quot;", "&#39;"), html("&quot;", "&#x27;"), html("&quot;", "&apos;"), html("&quot;", "'"), html('"', "'"), url, url.replace(/%20/g, "+"), JSON.stringify(v).slice(1, -1)])].sort((a, b) => b.length - a.length);
-}
-/** A body where the value it prints back (a search box that keeps what was typed) is replaced by `by`, and how many
- *  times it stood there. Two answers that differ only by that echo then compare equal. Pure. */
+/** The ways a page writes a value it prints back: as sent, HTML-escaped, URL-encoded (as a path, as a form), in a JSON string. */
+const ECHO_FORMS: ((v: string) => string)[] = (() => {
+  const html = (quot: string, apos: string) => (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, quot).replace(/'/g, apos);
+  return [(v) => v, html("&quot;", "&#039;"), html("&quot;", "&#39;"), html("&quot;", "&#x27;"), html("&quot;", "&apos;"), html("&quot;", "'"), html('"', "'"), (v) => encodeURIComponent(v), (v) => encodeURIComponent(v).replace(/%20/g, "+"), (v) => new URLSearchParams({ v }).toString().slice(2), (v) => JSON.stringify(v).slice(1, -1)];
+})();
+/** A body where the value it prints back (a search box that keeps what was typed) is replaced by `by`, written the
+ *  way the page wrote the value, and how many times it stood there. Two answers that differ only by that echo then
+ *  compare equal. Pure. */
 export function withoutEcho(body: string, sent: string, by: string): { body: string; n: number } {
   if (sent.length < 6) return { body, n: 0 };
   let n = 0, out = body;
-  for (const f of echoForms(sent)) { const parts = out.split(f); if (parts.length > 1) { n += parts.length - 1; out = parts.join(by); } }
+  const seen = new Set<string>();
+  for (const [from, to] of ECHO_FORMS.map((f) => [f(sent), f(by)] as const).sort((a, b) => b[0].length - a[0].length)) {
+    if (seen.has(from)) continue;
+    seen.add(from);
+    const parts = out.split(from);
+    if (parts.length > 1) { n += parts.length - 1; out = parts.join(to); }
+  }
   return { body: out, n };
 }
 

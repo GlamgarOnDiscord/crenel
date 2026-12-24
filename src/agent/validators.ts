@@ -1082,8 +1082,15 @@ const exploreInjectionValidator: Validator = {
         // A bypass answers with a fresh session each time: there, TRUE asked again must still be accepted.
         const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? still(await fetchWith(c.t)) : null;
         if (again && (r.kind === "sqli-boolean" ? !sameAnswer(truthy, again) : again.status !== truthy.status)) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
-        // An error text of a database is no proof of this other language: only its boolean answer is.
-        if (c.cs && r.verdict === "proven" && r.kind !== "sqli-boolean") continue;
+        // Read without its echo, a page that reacts to the length of what was typed (a counter, a cut) also answers
+        // the two TRUE forms alike and FALSE differently. TRUE padded to FALSE's length must still answer as TRUE.
+        if (echoed && r.verdict === "proven" && r.kind === "sqli-boolean" && c.f.length > c.t.length) {
+          const pad = c.t.replace(/ (OR|AND|or|and) /, (m) => m + " ".repeat(c.f.length - c.t.length));
+          const padded = pad.length === c.f.length ? still(await fetchWith(pad)) : null, eP = padded ? withoutEcho(padded.body, pad, baseVal) : null;
+          if (!padded || !eP || eP.n !== eT.n || !sameAnswer(T, { ...padded, body: eP.body })) { if (!decided) { leads.push("TRUE and FALSE differ once the echoed value is set aside, but TRUE written at FALSE's length answers differently: the page reacts to the length of the value"); decided = true; } continue; }
+        }
+        // An error text of a database is no proof of this other language: its boolean answer or a bypass is.
+        if (c.cs && r.verdict === "proven" && r.kind === "sqli-error") continue;
         if (c.cs && r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Injection into a query in ${pname} at ${pathOnly(url0)}: ${r.reason.replace("(1=1, 2=2)", "('1'='1', '2'='2')").replace("(1=2)", "('1'='2')")}. The conditions are evaluated with lowercase operators only (or, and): a query language whose operators are case-sensitive, such as XPath, or SQL behind a filter on uppercase keywords`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `SQL injection in ${pname} at ${pathOnly(url0)}: ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
         if (r.verdict === "lead" && !decided) { leads.push(r.reason); decided = true; }

@@ -250,6 +250,8 @@ test("withoutEcho: the value a page prints back is replaced in each form a page 
   assert.deepEqual(withoutEcho(`<input value="${sent}">`, sent, "1"), { body: '<input value="1">', n: 1 });
   assert.deepEqual(withoutEcho("<input value=\"1&#039; or &#039;1&#039;=&#039;1\"> q=1'%20or%20'1'%3D'1", sent, "1"), { body: '<input value="1"> q=1', n: 2 });
   assert.equal(withoutEcho("<p>nothing of it</p>", sent, "1").n, 0);
+  assert.deepEqual(withoutEcho("q=1%27+or+%271%27%3D%271", sent, "1"), { body: "q=1", n: 1 }, "as a form encodes it");
+  assert.deepEqual(withoutEcho('<input value="a&#39;b or &#39;1&#39;=&#39;1">', "a'b or '1'='1", "a'b"), { body: '<input value="a&#39;b">', n: 1 }, "the replacement is written as the page wrote the value");
   assert.equal(withoutEcho("a 1 b 1", "1", "x").n, 0, "a short value is left alone: it stands in pages for other reasons");
 });
 
