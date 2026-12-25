@@ -51,8 +51,9 @@ import { login, loginAttempt, loginShape, loginUrl, sessionHeaders, type LoginSp
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { writeLikeBrowser } from "./formtoken.js";
-import { linkedPages, shownOn } from "./published.js";
+import { linkedPages, sameRouteObjects, shownByDesign, shownOn, type Linked } from "./published.js";
 import { byPlace, counterCookies, forgeCookies, forgeOracle, type ForgedCookie } from "./sessionforge.js";
+import { actingPath } from "./gate.js";
 import { looksHtml } from "./pageview.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
@@ -110,6 +111,8 @@ export interface ValidatorEnv {
   checks: Check[];
   /** Told the actor of each request a validator sends through sendAs ("anon" when it carries no session). */
   onActor?: (actor: Actor) => void;
+  /** Pages of the application one account may be read (the entry page and those it links) before a read between accounts is proven: what the run's request budget affords. Nine when not given. */
+  pagesPerAccount?: number;
 }
 
 export interface Validator {
@@ -737,6 +740,12 @@ const exploreReplayValidator: Validator = {
       if (published) return no(`replayed (${fact}), but ${published}`, { ...evidence, control: seen.join("; ") });
       return no(`replayed (${fact}), but nothing in it is another account's data: whether it is a flaw is the model's reading. Expect another account's marker, or use the secret class for a key`, { ...evidence, control: seen.join("; ") });
     }
+    // Read by another account, the same rule as the cross-actor class: a route the application's own pages show to
+    // accounts that do not own its objects proves no broken access control.
+    if (actor !== "anon" && method === "GET") {
+      const sharedRoute = await sharedRouteNote(url, typeof claim.detail.id === "string" ? claim.detail.id : undefined, actor, foreign[0], env);
+      if (sharedRoute) return no(`replayed (${fact}), but ${sharedRoute}`, { ...evidence, control: seen.join("; ") });
+    }
     return {
       claimId: claim.id, state: "proven", validator: this.name,
       reason: `${fact}; the body carries account ${foreign[0].toUpperCase()}'s marker`,
@@ -851,6 +860,12 @@ const exploreCrossActorValidator: Validator = {
     } else if (attackerRes.body.includes(marker)) {
       const published = publishedNote(owner, await shownToVisitors(marker, env));
       if (published) return no(published, evidence);
+    }
+    // A route the application itself shows to accounts that do not own its objects (a member directory, a common
+    // catalogue) answers exactly as a broken one does. What tells them apart is in the application's own pages.
+    if (attacker !== "anon") {
+      const sharedRoute = await sharedRouteNote(url, id, attacker, owner, env);
+      if (sharedRoute) return no(sharedRoute, evidence);
     }
     // Stable: a second read gives the same verdict.
     const again = await sendAs(req, attacker, env, url);
@@ -1010,6 +1025,74 @@ async function shownToVisitors(marker: string, env: Pick<ValidatorEnv, "scope" |
   }
   return { unread };
 }
+/**
+ * What the application's own pages link for one account: the page at the configured staging URL and the pages it
+ * links, read as that account, a handful at most, none that reads as an action (a link that signs out). `failed`
+ * when the entry page could not be asked at all: the pages were not seen. An entry that is no page (an API) links nothing.
+ */
+const pagesSeen = new WeakMap<object, Map<string, Promise<{ pages: Linked[]; failed?: string; unread?: string }>>>();
+/** Pages read for one account at most: the entry page and the pages it links. */
+const PAGES_PER_ACCOUNT = 9;
+/** Whether the pages of `actor` are already held for this run: a later read between accounts spends nothing on them. */
+export const pagesHeld = (scope: object, actor: string, stagingUrl: string | undefined): boolean => pagesSeen.get(scope)?.has(`${actor} ${stagingUrl ?? ""}`) ?? false;
+/** The pages of one account, read once per run (its scope is the key): every later claim reuses them, a page that
+ * came back cut short included (it would come back the same). Only an entry page that could not be asked is asked again. */
+function pagesFor(actor: Actor, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor" | "pagesPerAccount">): Promise<{ pages: Linked[]; failed?: string; unread?: string }> {
+  const run = pagesSeen.get(env.scope) ?? new Map<string, Promise<{ pages: Linked[]; failed?: string; unread?: string }>>();
+  pagesSeen.set(env.scope, run);
+  const key = `${actor} ${env.stagingUrl ?? ""}`, known = run.get(key);
+  if (known) return known;
+  const read = readPages(actor, env).then((r) => { if (r.failed) run.delete(key); return r; });
+  run.set(key, read);
+  return read;
+}
+async function readPages(actor: Actor, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor" | "pagesPerAccount">): Promise<{ pages: Linked[]; failed?: string; unread?: string }> {
+  if (!env.stagingUrl) return { pages: [] };
+  const origin = new URL(env.stagingUrl).origin;
+  // A page of the application, its links, whether it was read whole, and the cookies it set.
+  const read = async (url: string, cookies?: Record<string, string>) => {
+    const r = await sendAs({ url, ...(cookies && Object.keys(cookies).length ? { cookies } : {}) }, actor, env, url), at = r.url || url;
+    return ok2xx(r.status) && new URL(at).origin === origin && looksHtml(r.body, r.headers.get("content-type")) ? { page: at, links: linkedPages(r.body, at, 400), whole: !r.truncated && !r.short, set: r.headers.getSetCookie() } : undefined;
+  };
+  let entry: Awaited<ReturnType<typeof read>>;
+  try { entry = await read(env.stagingUrl); } catch (e) { return { pages: [], failed: (e as Error).message }; }
+  if (!entry) return { pages: [] };
+  const pages: Linked[] = [{ page: entry.page, links: entry.links }];
+  // A page cut short, or one that could not be asked, may link what was not seen: it is named, and nothing is concluded from its silence.
+  let unread = entry.whole ? undefined : pathOnly(entry.page);
+  for (const u of entry.links.filter((u) => !actingPath(u)).slice(0, Math.max(0, (env.pagesPerAccount ?? PAGES_PER_ACCOUNT) - 1))) {
+    try {
+      // As the account's browser would ask it: with the cookies the entry page set for it, next to its session.
+      const p = await read(u, Object.fromEntries([...heldCookies(entry.set, entry.page, [u]).values()].map((c) => [c.name, c.value])));
+      if (p) { pages.push({ page: p.page, links: p.links }); if (!p.whole) unread ??= pathOnly(u); }
+    } catch { unread ??= pathOnly(u); }
+  }
+  return { pages, ...(unread ? { unread } : {}) };
+}
+
+/**
+ * Why a read of `owner`'s object by `reader`, another account, shows no broken access control: the application's own
+ * pages lead the reader to that object, or lead both accounts to a same object of its route. Undefined when nothing
+ * in the pages says the route is shared. The owner's pages are read only when the reader's link an object of the route.
+ */
+async function sharedRouteNote(url: string, id: string | undefined, reader: Actor, owner: Actor, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor" | "pagesPerAccount">): Promise<string | undefined> {
+  const R = reader.toUpperCase(), O = owner.toUpperCase();
+  const mine = await pagesFor(reader, env);
+  if (mine.failed) return `the application's pages could not be read as account ${R} (${mine.failed}): whether it shows this route to every account was not checked, so the read is not shown to be a broken access control`;
+  const direct = shownByDesign(url, id, mine.pages, []);
+  if (direct) return `the application's own page ${pathOnly(direct.page)} links account ${R} to this very object: the application shows it to an account that does not own it, so reading it is a fact, not a broken access control. Check by hand whether it should be private`;
+  const unseen = (who: string, at: string) => `${at}, a page the application leads account ${who} to, could not be read whole: whether the application shows this route to accounts that do not own its objects was not seen, so the read is not shown to be a broken access control. Check by hand`;
+  // The owner's pages matter only when the reader's link an object of this route.
+  if (actorCred(env.options, owner) && mine.pages.some((p) => sameRouteObjects(url, p.links, id).length)) {
+    const theirs = await pagesFor(owner, env);
+    const route = shownByDesign(url, id, mine.pages, theirs.pages);
+    if (route) return `the application's own pages lead accounts ${R} and ${O} alike to another object of this route (${pathOnly(route.object)}, linked from ${pathOnly(route.page)}): the route shows an object to accounts that do not own it, by design, so ${O}'s data read there is a fact, not shown to be a broken access control. Check by hand whether it should be private`;
+    if (theirs.failed) return `the application's pages could not be read as account ${O} (${theirs.failed}): whether it leads both accounts to a same object of this route was not checked, so the read is not shown to be a broken access control`;
+    if (!mine.unread && theirs.unread) return unseen(O, theirs.unread);
+  }
+  return mine.unread ? unseen(R, mine.unread) : undefined;
+}
+
 /** Why a marker a visitor is led to, or may be led to, proves no anonymous read; undefined when it is the owner's alone. */
 const publishedNote = (owner: string, seen: { at?: string; unread?: string }): string | undefined => seen.at
   ? `${owner.toUpperCase()}'s marker is shown to any visitor at ${seen.at}, a page the application's own entry page leads to: the application publishes it, so reading it without a token does not show a broken access control. Check by hand whether it should be public`
