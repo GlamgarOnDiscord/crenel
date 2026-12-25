@@ -4,7 +4,7 @@
 // generic, by the shape of the value (a hidden field holding a long opaque token), never by a framework's name.
 
 import { linkedPages } from "./published.js";
-import { RISKY_PATH } from "./gate.js";
+import { actingPath } from "./gate.js";
 import { cookieFor } from "./csrf.js";
 
 const attr = (tag: string, name: string): string | undefined => {
@@ -187,7 +187,8 @@ export function cookiesTo(told: Told, to: string, now = Date.now()): string {
 type Read = (url: string, cookie?: string, manual?: boolean) => Promise<Page>;
 /** A page of the site as a browser reaches it: the site's own redirects followed one hop at a time (three at most),
  *  what each answer set kept and sent on where it applies. `left` is how many reads may still be made: each one
- *  counts, a redirect hop included. A redirect to another origin is not followed. */
+ *  counts, a redirect hop included. A redirect to another origin is not followed, nor is one to an address that
+ *  reads as an action (signing out, deleting): read as a signed-in account, it would be carried out. */
 async function walk(page: Read, origin: string, url: string, told: Told, left: { n: number }): Promise<{ body: string; at: string; told: Told } | undefined> {
   try {
     told = [...told];
@@ -195,7 +196,7 @@ async function walk(page: Read, origin: string, url: string, told: Told, left: {
       left.n--;
       const p = await page(at, cookiesTo(told, at) || undefined, true), where = p.url && sameOrigin(p.url, origin) ? p.url : at;
       for (const line of p.cookies ?? []) told.push({ line, from: where });
-      if (p.status >= 300 && p.status < 400 && p.to) { const next = new URL(p.to, where).toString(); if (!sameOrigin(next, origin)) return undefined; at = next; continue; }
+      if (p.status >= 300 && p.status < 400 && p.to) { const next = new URL(p.to, where).toString(); if (!sameOrigin(next, origin) || actingPath(next)) return undefined; at = next; continue; }
       return p.status >= 400 || (p.url !== undefined && !sameOrigin(p.url, origin)) ? undefined : { body: p.body, at: where, told };
     }
   } catch { /* unread */ }
@@ -203,7 +204,8 @@ async function walk(page: Read, origin: string, url: string, told: Told, left: {
 }
 
 /** Where the forms of a site post, each under the page that serves it, and the first page read that gives scripts a
- *  token in a meta tag. */
+ *  token in a meta tag, by the address its read started from: the redirects that lead to the page are walked again,
+ *  and what they set goes with the token. */
 interface Forms { places: Map<string, string>; meta?: string }
 /** A form is often served on one page and posted to another address, which has no page of its own (a sign-in form
  *  that posts to a sessions route). A browser gets there from the entry page: that page and the pages it links to
@@ -219,15 +221,14 @@ function formPages(run: object, site: Site, page: Read): Promise<Forms> {
   let seen = per.get(k);
   if (!seen) per.set(k, (seen = (async () => {
     const found: Forms = { places: new Map() }, left = { n: 16 };
-    const file = (p: { body: string; at: string }) => {
+    const file = (p: { body: string; at: string }, from: string) => {
       for (const place of formPlaces(p.body, p.at)) if (!found.places.has(place)) found.places.set(place, p.at);
-      if (found.meta === undefined && formTokens(p.body).meta !== undefined) found.meta = p.at;
+      if (found.meta === undefined && formTokens(p.body).meta !== undefined) found.meta = from;
     };
     const entry = await walk(page, origin, site.entry, [], left);
     if (!entry) return found;
-    file(entry);
-    const acts = (u: string): boolean => { try { return RISKY_PATH.test(new URL(u).pathname); } catch { return true; } };
-    for (const u of linkedPages(entry.body, entry.at)) { if (left.n <= 0) break; if (acts(u)) continue; const p = await walk(page, origin, u, entry.told, left); if (p) file(p); }
+    file(entry, site.entry);
+    for (const u of linkedPages(entry.body, entry.at)) { if (left.n <= 0) break; if (actingPath(u)) continue; const p = await walk(page, origin, u, entry.told, left); if (p) file(p, u); }
     return found;
   })()));
   return seen;
@@ -282,7 +283,7 @@ export async function sendWithFormTokens<R extends Answer>(o: {
       const forms = await formPages(o.run, o.site, o.page), own = forms.places.get(want), from = own ?? forms.meta;
       if (!from) return null;
       const left = { n: 6 }, entry = await walk(o.page, origin, o.site.entry, [], left);
-      const p = entry && entry.at === from ? entry : await walk(o.page, origin, from, entry?.told ?? [], left);
+      const p = entry && (entry.at === from || (own === undefined && from === o.site.entry)) ? entry : await walk(o.page, origin, from, entry?.told ?? [], left);
       if (!p) return null;
       let t: FormTokens;
       if (own !== undefined) {

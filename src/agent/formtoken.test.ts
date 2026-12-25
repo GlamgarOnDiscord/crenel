@@ -204,7 +204,7 @@ test("cookiesTo: what a browser sends to an address after what it was told on it
 });
 
 // A site whose form is served on one page and posted to another, which has no page of its own.
-function elsewhere(o: { entry: "redirects" | "links" | "nothing" | "far" | "loops"; otherForm?: boolean; cookieAt?: "entry"; meta?: boolean; hopCookie?: boolean; narrowCookie?: boolean; siteMeta?: "entry" | "linked" | "stale" }) {
+function elsewhere(o: { entry: "redirects" | "links" | "nothing" | "far" | "loops"; otherForm?: boolean; cookieAt?: "entry"; meta?: boolean; hopCookie?: boolean; narrowCookie?: boolean; siteMeta?: "entry" | "linked" | "stale" | "hop" }) {
   const seen: string[] = [];
   let n = 0;
   const form = (action: string, t: string) => `<form method="post" action="${action}"><input type="hidden" name="_tok" value="${t}"><input name="email"></form>`;
@@ -220,13 +220,22 @@ function elsewhere(o: { entry: "redirects" | "links" | "nothing" | "far" | "loop
       if (o.entry === "nothing") return page("<p>welcome</p>");
       // A site that gives its scripts one token for every write, in a meta tag of its pages; its menu also links to
       // what signs the reader out and to what deletes, as a signed-in page does.
-      if (o.siteMeta) { const t = `${TOK}s${++n}`; return page(`${o.siteMeta === "linked" ? "" : `<meta name="csrf-token" content="${t}">`}<a href="/about">About</a><a href="/users/sign_out">Sign out</a><a href="/logout">Log out</a><a href="/items/7/delete">Delete</a>`, 200, o.siteMeta === "linked" ? {} : { "set-cookie": `site=${t}; Path=/` }); }
+      if (o.siteMeta) {
+        const t = `${TOK}s${++n}`, own = o.siteMeta === "entry" || o.siteMeta === "stale";
+        const menu = `<a href="/about">About</a><a href="/users/sign_out">Sign out</a><a href="/logout">Log out</a><a href="/log_out">Log out</a><a href="/account/logoff">Log off</a><a href="/sign%5Fout">Sign out</a><a href="/items/7/delete">Delete</a><a href="/go">Leave</a>`;
+        return page(`${own ? `<meta name="csrf-token" content="${t}">` : ""}${menu}`, 200, own ? { "set-cookie": `site=${t}; Path=/` } : {});
+      }
       // The entry page may be the one that hands the browser its cookie.
       return page(`<a href="/about">About</a><a href="https://elsewhere.example/x">Out</a><a href="/login/">Sign in</a>`, 200, o.cookieAt === "entry" ? { "set-cookie": `csrf=${TOK}e${++n}; Path=/` } : {});
     }
+    // A link that is harmless by its address and redirects to the sign-out route.
+    if (method === "GET" && u.pathname === "/go" && o.siteMeta) return page("", 302, { location: "/logout" });
+    // The page with the token is reached through a redirect that sets a cookie the write is checked against too.
+    if (method === "GET" && u.pathname === "/about" && o.siteMeta === "hop") return page("", 302, { location: "/about/", "set-cookie": "way=in; Path=/" });
+    if (method === "GET" && u.pathname === "/about/" && o.siteMeta === "hop") { const t = `${TOK}s${++n}`; return page(`<meta name="csrf-token" content="${t}"><p>about</p>`, 200, { "set-cookie": `site=${t}; Path=/` }); }
     if (method === "GET" && u.pathname === "/about" && o.siteMeta === "linked") { const t = `${TOK}s${++n}`; return page(`<meta name="csrf-token" content="${t}"><p>about</p>`, 200, { "set-cookie": `site=${t}; Path=/` }); }
     // A write of the site with no form of its own on the pages read: the token of the meta tag lifts it, in its header.
-    if (method === "POST" && u.pathname === "/items/7" && o.siteMeta) { const t = h("x-csrf-token"); return o.siteMeta !== "stale" && t && cookie.includes(`site=${t}`) && !new URLSearchParams(body ?? "").has("_tok") ? page("", 302, { location: "/items/7" }) : page("forgery", 422); }
+    if (method === "POST" && u.pathname === "/items/7" && o.siteMeta) { const t = h("x-csrf-token"); return o.siteMeta !== "stale" && t && cookie.includes(`site=${t}`) && (o.siteMeta !== "hop" || cookie.includes("way=in")) && !new URLSearchParams(body ?? "").has("_tok") ? page("", 302, { location: "/items/7" }) : page("forgery", 422); }
     if (method === "GET" && /^\/r\d+$/.test(u.pathname)) return page("", 302, { location: u.pathname });
     if (method === "GET" && u.pathname === "/about") return page(o.otherForm ? form("/newsletter", `${TOK}zz`) : o.entry === "far" ? `<a href="/login/">Sign in</a>` : "<p>about</p>");
     if (method === "GET" && u.pathname === "/login/") {
@@ -284,13 +293,17 @@ test("writeLikeBrowser: with no form that posts to the route, the token a page g
   // The entry page carries the meta token. The pages it links to are read, but not the links that act.
   const s = elsewhere({ entry: "links", siteMeta: "entry" }), run = {};
   assert.equal((await post(s, run, "a", "http://x/items/7", { who: "a", entry: "http://x/" })).status, 302);
-  assert.deepEqual(s.seen.splice(0), ["POST /items/7", "GET /items/7", "GET /", "GET /about", "GET /", "POST /items/7"], "the refusal, the route's own page, the site read without its sign-out and delete links, the entry page again for a fresh token, the write again");
+  assert.deepEqual(s.seen.splice(0), ["POST /items/7", "GET /items/7", "GET /", "GET /about", "GET /go", "GET /", "POST /items/7"], "the refusal, the route's own page, the site read without its sign-out and delete links (the redirect to one is not followed), the entry page again for a fresh token, the write again");
   // The token then goes with every write to the route.
   assert.equal((await post(s, run, "a", "http://x/items/7", { who: "a", entry: "http://x/" })).status, 302);
   // The first page that carries one is used when the entry page has none.
   const l = elsewhere({ entry: "links", siteMeta: "linked" });
   assert.equal((await post(l, {}, "a", "http://x/items/7", { who: "a", entry: "http://x/" })).status, 302);
-  assert.ok(!l.seen.some((x) => /sign_out|logout|delete/.test(x)), l.seen.join(", "));
+  assert.ok(!l.seen.some((x) => /sign.*out|log.*out|logoff|delete/i.test(x)), l.seen.join(", "));
+  // The redirect that leads to the page with the token sets a cookie: it is walked again, and the cookie goes with the write.
+  const hp = elsewhere({ entry: "links", siteMeta: "hop" });
+  assert.equal((await post(hp, {}, "a", "http://x/items/7", { who: "a", entry: "http://x/" })).status, 302);
+  assert.deepEqual(hp.seen, ["POST /items/7", "GET /items/7", "GET /", "GET /about", "GET /about/", "GET /go", "GET /", "GET /about", "GET /about/", "POST /items/7"]);
   // A route the token does not lift refuses for its own reasons: asked twice, then left alone.
   const st = elsewhere({ entry: "links", siteMeta: "stale" }), runS = {};
   assert.equal((await post(st, runS, "a", "http://x/items/7", { who: "a", entry: "http://x/" })).status, 422);
