@@ -1173,6 +1173,8 @@ export function probeBreaker(name: string): { run<T>(send: () => Promise<T>): Pr
 export const INJECTION_KINDS = ["sql", "nosql", "xss", "template", "command", "code"] as const;
 export type InjectionKind = (typeof INJECTION_KINDS)[number];
 export const INJECTION_KIND_COST: Record<InjectionKind, number> = { sql: 42, nosql: 21, xss: 4, template: 5, command: 11, code: 20 };
+/** What detail.readUrl adds to an injection claim: one read of the page that renders the stored value after each probe of the family. */
+export const INJECTION_READ_COST: Partial<Record<InjectionKind, number>> = { template: 4, command: 10 };
 /** What the time-based probes add to an injection claim that asks for them (detail.timing): three forms, six samples each. */
 export const INJECTION_TIMING_COST = 18;
 
@@ -1180,7 +1182,7 @@ const exploreInjectionValidator: Validator = {
   class: "explore.injection",
   name: "injection (generic oracle: differential, reflection, computation)",
   async validate(claim, env) {
-    const d = claim.detail as { kind?: unknown; url?: unknown; param?: unknown; where?: unknown; method?: unknown; value?: unknown; as?: unknown; gql?: unknown; bodyTemplate?: unknown; body?: unknown; timing?: unknown };
+    const d = claim.detail as { kind?: unknown; url?: unknown; param?: unknown; where?: unknown; method?: unknown; value?: unknown; as?: unknown; gql?: unknown; bodyTemplate?: unknown; body?: unknown; timing?: unknown; readUrl?: unknown };
     const no = (reason: string, ev?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence: ev });
     const gql = typeof d.gql === "string" && d.gql.includes("__INJECT__") ? d.gql : null;
     const hasParam = typeof d.param === "string" && d.param.length > 0;
@@ -1241,6 +1243,29 @@ const exploreInjectionValidator: Validator = {
     // browser that sent it and in no other, so the reflection probes are not sent there.
     const want = (...k: InjectionKind[]) => (!kind || k.includes(kind)) && !(where === "cookie" && k.length === 1 && k[0] === "xss");
 
+    // Second order (detail.readUrl): the request stores the value and another page renders it. Only a computation
+    // tied to a nonce is read there (a template the page evaluates, a command a later step runs): the nonce is
+    // new at every probe, so nothing the page held before can answer for it. Stored markup is the stored-xss class.
+    let readAt: string | null = null;
+    if (d.readUrl !== undefined) {
+      readAt = typeof d.readUrl === "string" && d.readUrl ? resolveExploreUrl(d.readUrl, env.stagingUrl) : null;
+      if (!readAt || !env.stagingUrl || new URL(readAt).origin !== new URL(env.stagingUrl).origin) return no("detail.readUrl (the page that renders the stored value) is read only on the declared stagingUrl's origin");
+      if (new URL(url0).origin !== new URL(env.stagingUrl).origin) return no("a stored value is written only to the declared stagingUrl's origin");
+      if (kind !== "template" && kind !== "command") return no('detail.readUrl needs detail.kind "template" or "command": a value stored here and evaluated there is proven by a computation the server performed (stored markup is the stored-xss class)');
+      if (!env.scope.allowActiveTesting) return no("a stored value writes a record: needs allowActiveTesting");
+    }
+    // Where the server's computation may show: the answer itself (its redirects followed, so it may already be the
+    // page that renders the value), then the page that renders what was stored. Either way a value was stored.
+    const computed = async (res: { body: string }, t: string): Promise<{ r: ReturnType<typeof templateOracle>; at: string | null }> => {
+      const r = templateOracle({ token: t, product: "49", body: res.body });
+      if (r.verdict === "proven" || !readAt) return { r, at: null };
+      const page = await probe({ url: readAt, method: "GET", as: actor }, readAt);
+      const r2 = templateOracle({ token: t, product: "49", body: page.body });
+      return r2.verdict === "denied" ? { r, at: null } : { r: r2, at: readAt };
+    };
+    const stored = (at: string | null, what: string) => (at ? `Stored ${what} in ${pname}: written at ${pathOnly(url0)}, evaluated on ${pathOnly(at)}` : null);
+    const left = readAt ? "; the probe values stored were left in place" : "";
+
     // A page that changes by itself (a form token issued at every response, a clock) never answers twice the same:
     // before any family that compares answers, the baseline is asked twice, and what differs between the two without
     // a cause is masked in every answer compared.
@@ -1271,8 +1296,8 @@ const exploreInjectionValidator: Validator = {
         try {
           const t = nonce(pname + form);
           const res = await fetchWith(form.replace("T", t));
-          const r = templateOracle({ token: t, product: "49", body: res.body });
-          if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Code injection in ${pname} at ${pathOnly(url0)}: the value is evaluated as ${lang} code, which ran a shell command (${r.reason})`, evidence: ev(r.reason), ceiling: "critical", executes: true };
+          const { r, at } = await computed(res, t);
+          if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `${stored(at, "code injection") ?? `Code injection in ${pname} at ${pathOnly(url0)}`}: the value is evaluated as ${lang} code, which ran a shell command (${r.reason})${left}`, evidence: at ? { ...ev(r.reason), control: `read back at ${pathOnly(at)} after the write; the nonce is new at every probe` } : ev(r.reason), ceiling: "critical", executes: true };
         } catch (e) { leads.push(`code probe failed: ${(e as Error).message}`); }
       }
       return null;
@@ -1422,9 +1447,9 @@ const exploreInjectionValidator: Validator = {
       try {
         const t = nonce(pname + form);
         const res = await fetchWith(`${t}${form.replace("N", "7*7")}`);
-        const r = templateOracle({ token: t, product: "49", body: res.body });
-        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Template/expression injection in ${pname} at ${pathOnly(url0)} (${form}): ${r.reason}`, evidence: ev(r.reason), ceiling: "high" };
-        if (r.verdict === "lead") leads.push(`${form}: ${r.reason}`);
+        const { r, at } = await computed(res, t);
+        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `${stored(at, "template/expression injection") ?? `Template/expression injection in ${pname} at ${pathOnly(url0)}`} (${form}): ${r.reason}${left}`, evidence: at ? { ...ev(r.reason), control: `read back at ${pathOnly(at)} after the write; the nonce is new at every probe` } : ev(r.reason), ceiling: "high" };
+        if (r.verdict === "lead") leads.push(`${form}${at ? ` (read at ${pathOnly(at)})` : ""}: ${r.reason}`);
       } catch (e) { leads.push(`template probe failed: ${(e as Error).message}`); }
     }
 
@@ -1435,9 +1460,9 @@ const exploreInjectionValidator: Validator = {
       try {
         const t = nonce(pname + form);
         const res = await fetchWith(`${baseVal}${form.replace("T", t)}`);
-        const r = templateOracle({ token: t, product: "49", body: res.body });
-        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `OS command injection in ${pname} at ${pathOnly(url0)} (${form.trim()}): the shell evaluated the expression`, evidence: ev(r.reason), ceiling: "critical", executes: true };
-        if (r.verdict === "lead") leads.push(`cmd ${form.trim()}: ${r.reason}`);
+        const { r, at } = await computed(res, t);
+        if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `${stored(at, "OS command injection") ?? `OS command injection in ${pname} at ${pathOnly(url0)}`} (${form.trim()}): the shell evaluated the expression${left}`, evidence: at ? { ...ev(r.reason), control: `read back at ${pathOnly(at)} after the write; the nonce is new at every probe` } : ev(r.reason), ceiling: "critical", executes: true };
+        if (r.verdict === "lead") leads.push(`cmd ${form.trim()}${at ? ` (read at ${pathOnly(at)})` : ""}: ${r.reason}`);
       } catch (e) { leads.push(`command probe failed: ${(e as Error).message}`); }
     }
 
