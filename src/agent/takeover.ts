@@ -33,3 +33,40 @@ export function takeoverOracle(o: TakeoverObservation): { verdict: "proven" | "d
   if (o.oldWorksAfter) return { verdict: "lead", reason: "the victim's login accepts both the old and the new password after the write: inconclusive" };
   return { verdict: "proven", reason: `after the attacker's write (HTTP ${o.writeStatus}) the victim's login accepts the attacker's value and refuses the old password, while the same write to an account that cannot exist ${ok2xx(o.controlStatus) ? `(HTTP ${o.controlStatus}) left the victim's login refusing that value` : `was refused (HTTP ${o.controlStatus})`}` };
 }
+
+/**
+ * The id a page puts in a route: the one value standing where ":victimId" is in the route, in the links and the form
+ * actions of the page (not in its text or its scripts). The placeholder is one whole segment of the path, or the
+ * value of one query parameter. A page of the victim's own that carries the route carries it with the victim's id; a
+ * page that carries it with several ids (a list of accounts) names nobody, and nothing is returned. Each address is
+ * resolved against the page's own, on its origin only, and the id is returned decoded (the caller encodes it again).
+ */
+export function routeId(html: string, urlTemplate: string, pageUrl = "http://page.invalid/"): string | undefined {
+  const P = ":victimId";
+  let tpl: URL, origin: string;
+  try { tpl = new URL(urlTemplate, pageUrl); origin = new URL(pageUrl).origin; } catch { return undefined; }
+  const trim = (x: string) => x.replace(/\/+$/, "");
+  const segs = trim(tpl.pathname).split("/"), at = segs.indexOf(P);
+  const inPath = segs.filter((x) => x.includes(P)).length, params = [...tpl.searchParams].filter(([, v]) => v.includes(P));
+  // One place only, and something of the route's own around it: a route that is nothing but the id matches every link.
+  const byPath = inPath === 1 && at >= 0 && params.length === 0 && /[A-Za-z0-9]/.test(segs.filter((_, k) => k !== at).join(""));
+  const byQuery = inPath === 0 && params.length === 1 && params[0]![1] === P;
+  if (!byPath && !byQuery) return undefined;
+  const ids = new Set<string>();
+  for (const m of html.matchAll(/(?:href|action|formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))/gi)) {
+    let u: URL;
+    try { u = new URL((m[1] ?? m[2] ?? m[3] ?? "").replace(/&amp;/g, "&"), pageUrl); } catch { continue; }
+    if (u.origin !== origin) continue;
+    let id: string | null | undefined;
+    if (byPath) {
+      const got = trim(u.pathname).split("/");
+      if (got.length !== segs.length || !segs.every((x, k) => k === at || x === got[k])) continue;
+      try { id = decodeURIComponent(got[at] ?? ""); } catch { continue; }
+    } else {
+      if (trim(u.pathname) !== trim(tpl.pathname)) continue;
+      id = u.searchParams.get(params[0]![0]);
+    }
+    if (id && id.length <= 128 && !/[\u0000-\u001f]/.test(id)) ids.add(id);
+  }
+  return ids.size === 1 ? [...ids][0] : undefined;
+}

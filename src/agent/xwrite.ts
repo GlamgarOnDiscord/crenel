@@ -17,6 +17,26 @@ import { fieldValue, canonical } from "./massassign.js";
 export interface Observed { status: number; body: string }
 const ok2xx = (s: number) => s >= 200 && s < 300;
 const gone = (s: number) => s === 404 || s === 410;
+const escHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+/** The ways a page writes a value: as it is, or escaped for HTML (the apostrophe has three spellings). */
+const written = (value: string): string[] => [...new Set([value, ...["&#39;", "&#039;", "&#x27;", "&apos;"].map((q) => escHtml(value).replace(/'/g, q))])];
+const unescHtml = (s: string) => s.replace(/&(?:#39|#039|#x27|apos);/gi, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+/** The place is in the text a page renders: not inside a tag (an attribute), a comment, a script or a style. */
+const inText = (html: string, i: number): boolean => {
+  if (html.lastIndexOf("<", i - 1) > html.lastIndexOf(">", i - 1)) return false;
+  const c = html.lastIndexOf("<!--", i);
+  if (c >= 0) { const e = html.indexOf("-->", c + 4); if (e < 0 || e >= i) return false; }
+  const low = html.toLowerCase();
+  for (const el of ["script", "style"]) { const o = low.lastIndexOf(`<${el}`, i); if (o >= 0) { const e = low.indexOf(`</${el}`, o); if (e < 0 || e >= i) return false; } }
+  return true;
+};
+/** Where a page renders a value as text: as it is, or escaped for HTML. An attribute, a script or a comment that carries it is not the page showing it. */
+const shownAt = (body: string, value: string): { at: number; as: string }[] => {
+  const out: { at: number; as: string }[] = [];
+  if (value) for (const w of written(value)) for (let i = body.indexOf(w); i >= 0; i = body.indexOf(w, i + w.length)) if (inText(body, i)) out.push({ at: i, as: w });
+  return out;
+};
+export const shows = (body: string, value: string): boolean => shownAt(body, value).length > 0;
 
 export function crossWriteOracle(input: {
   method: "DELETE" | "PUT" | "PATCH" | "POST";
@@ -53,5 +73,33 @@ export function crossWriteOracle(input: {
   if (!ok2xx(after.status)) return { verdict: "lead", reason: `the owner's read failed after the attacker's write (HTTP ${after.status}): inconclusive` };
   const v1 = fieldValue(after.body, field);
   if (v1 === want) return { verdict: "written", reason: `"${field}" of the object the owner had just created was ${v0}; the attacker's ${method} set it to ${want} and the owner's own re-read confirms it, while an anonymous ${method} had left it at ${v0}` };
+  // A control the owner's page leaves empty (a form that asks for a new value without showing the current one): the
+  // value is then looked for in the owner's read itself, where the page shows it. The owner's read is a request of
+  // the owner's that does not carry the value: what it shows was stored where the owner reads.
+  const shown = typeof input.value === "string" && input.value.length >= 8 ? input.value : undefined;
+  if (shown && v0 === canonical("") && v1 === v0 && !shows(before.body, shown) && !shows(afterAnon.body, shown) && shows(after.body, shown)) return { verdict: "written", reason: `the owner's read leaves the control "${field}" empty and did not carry "${shown.slice(0, 80)}"; after the attacker's ${method} the owner's own re-read carries it, where an anonymous ${method} had left the read without it` };
   return { verdict: "denied", reason: `"${field}" is still ${v1 ?? "(absent)"} for the owner after the attacker's ${method}` };
+}
+
+/**
+ * What stood, in the owner's read before the write, where the value written now shows: found by the text around it,
+ * which must be at one place only in the read of before and must not cross a tag. The text is returned as a browser
+ * shows it (HTML entities decoded), since it is what goes back in a form. Undefined when it cannot be told: the
+ * caller then leaves the value as written and says so.
+ */
+export function stoodAt(before: string, after: string, value: string): string | undefined {
+  if (!value) return undefined;
+  const olds = new Set<string>();
+  for (const { at: i, as: w } of shownAt(after, value)) {
+    const pre = after.slice(Math.max(0, i - 24), i), post = after.slice(i + w.length, i + w.length + 12);
+    if (pre.length < 6 || post.length < 1) continue;
+    const s = before.indexOf(pre);
+    if (s < 0 || before.indexOf(pre, s + 1) >= 0) continue;
+    const from = s + pre.length, e = before.indexOf(post, from);
+    if (e < 0 || e - from > 300) continue;
+    const old = before.slice(from, e);
+    if (/[<>]/.test(old)) continue;
+    olds.add(unescHtml(old));
+  }
+  return olds.size === 1 ? [...olds][0] : undefined;
 }

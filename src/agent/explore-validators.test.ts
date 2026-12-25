@@ -1983,6 +1983,87 @@ test("priv-escalation: a page application refuses by redirect; the flip after a 
   }
 });
 
+test("priv-escalation: a write that ends the session, or rights read at login, is judged under a new login, and the gate must close again", async () => {
+  // "ends": the application logs an account out when its rights change. "at-login": the right is copied into the
+  // session when it opens. "enforced": the form ignores the field. "stale": the account was made an administrator
+  // before this claim and its session does not know it yet; the write of the claim changes nothing.
+  // "sticky": the right is given at once and never taken back, and the write that asks to take it back ends the session.
+  const prevPw = process.env.CRENEL_T_PE_PW;
+  process.env.CRENEL_T_PE_PW = "pw-of-a-51Kq";
+  try {
+    for (const mode of ["ends", "at-login", "enforced", "stale", "sticky"] as const) {
+      let admin = mode === "stale", logins = 0;
+      const sessions = new Map<string, { admin: boolean }>();
+      const srv = createServer((req, res) => {
+        const u = new URL(req.url!, "http://x");
+        const sid = /(?:^|;\s*)sid=(\w+)/.exec(req.headers.cookie ?? "")?.[1];
+        const sess = sid ? sessions.get(sid) : undefined;
+        const send = (st: number, b: string, h: Record<string, string> = {}) => { res.writeHead(st, { "content-type": "text/html", ...h }); res.end(b); };
+        let raw = "";
+        req.on("data", (c) => (raw += c)).on("end", () => {
+          const f = new URLSearchParams(raw);
+          if (u.pathname === "/login" && req.method === "POST") {
+            if (f.get("email") !== "a@x.io" || f.get("password") !== process.env.CRENEL_T_PE_PW) return send(200, "Invalid credentials");
+            const id = `s${++logins}x`;
+            // In "stale", the session opened before the claim still says the account is an ordinary one.
+            sessions.set(id, { admin: mode === "stale" && logins === 1 ? false : admin });
+            return send(302, "", { location: "/", "set-cookie": `sid=${id}; Path=/` });
+          }
+          if (u.pathname === "/login") return send(200, "<form method=post><input name=email><input name=password></form>");
+          if (u.pathname === "/") return send(200, "home");
+          if (u.pathname === "/profile" && req.method === "GET") return sess ? send(200, `<form method="post"><input name="nickname" value="A"></form>`) : send(302, "", { location: "/login" });
+          if (u.pathname === "/profile" && req.method === "POST") {
+            if (!sess) return send(302, "", { location: "/login" });
+            const v = f.get("isAdmin");
+            if (v !== null && mode === "sticky") { if (v === "1") admin = true; else sessions.delete(sid!); }
+            if (v !== null && (mode === "ends" || mode === "at-login")) {
+              const changed = (v === "1") !== admin;
+              admin = v === "1";
+              if (mode === "ends" && changed) sessions.delete(sid!);
+            }
+            return send(302, "", { location: "/profile" });
+          }
+          if (u.pathname === "/admin") {
+            if (!sess) return send(302, "", { location: "/login" });
+            return (mode === "ends" || mode === "sticky" ? admin : sess.admin) ? send(200, "<h1>All accounts</h1>") : send(403, "forbidden");
+          }
+          send(404, "nope");
+        });
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      const dir = mkdtempSync(join(tmpdir(), "crenel-pe-relog-"));
+      try {
+        const login = { url: "/login", username: "a@x.io", passwordEnv: "CRENEL_T_PE_PW", usernameField: "email", passwordField: "password", format: "form" as const };
+        const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { login } } } } };
+        const v = await validateClaim(claim("explore.priv-escalation", { updateUrl: "/profile", method: "POST", bodyType: "form", update: { nickname: "A" }, field: "isAdmin", value: "1", gateUrl: "/admin", as: "a" }), env);
+        if (mode === "ends" || mode === "at-login") {
+          assert.equal(v.state, "proven", `${mode}: ${v.reason}`);
+          assert.match(v.reason, /logged in again with its own password/, mode);
+          assert.match(v.reason, /restored to 0/, mode);
+          assert.equal(admin, false, `${mode}: the account is not left an administrator`);
+        } else if (mode === "sticky") {
+          // Proven on the session that wrote; the dead session after the write-back is not taken for a restore.
+          assert.equal(v.state, "proven", v.reason);
+          assert.match(v.reason, /WARNING: "isAdmin" was written back to 0 but the gate still answers the account/);
+          assert.doesNotMatch(v.reason, /restored to 0/);
+        } else {
+          assert.equal(v.state, "unproven", `${mode}: ${v.reason}`);
+          // A new login alone opened the gate: the write is not what did it, and putting the field back shows it.
+          assert.match(v.reason, mode === "stale" ? /was not shown to refuse it again/ : /still denies the account/, `${mode}: ${v.reason}`);
+        }
+        if (mode === "enforced") {
+          // The form took the write and the gate refuses as before: tested and held. The same write sent as JSON is
+          // redirected without being read: nothing was tested, and it is not called refuted.
+          assert.equal(v.refuted, true, v.reason);
+          const j = await validateClaim(claim("explore.priv-escalation", { updateUrl: "/profile", method: "POST", bodyType: "json", update: { nickname: "A" }, field: "isAdmin", value: "1", gateUrl: "/admin", as: "a" }), env);
+          assert.equal(j.state, "unproven"); assert.notEqual(j.refuted, true, j.reason);
+        }
+      } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  } finally { if (prevPw === undefined) delete process.env.CRENEL_T_PE_PW; else process.env.CRENEL_T_PE_PW = prevPw; }
+});
+
 test("priv-escalation: a refused write proves nothing, and a privilege that cannot be taken back is said so", async () => {
   // "refused": the profile write is answered 403, and the gate opens by itself after three reads (a timed grant).
   // "sticky": the write is stored, but the server never lets the flag go back to false.
