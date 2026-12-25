@@ -694,18 +694,17 @@ const exploreReplayValidator: Validator = {
     // the marker of an account other than the requester in the body is that account's data.
     const foreign = (["a", "b", "c"] as const).filter((k) => k !== actor).map((k) => [k, actorMarker(env.options, k)] as const).find(([, m]) => m && includes.some((x) => x.includes(m)) && res.body.includes(m));
     const fact = `${actor === "anon" ? "without credentials" : `as account ${actor.toUpperCase()}`}, ${method} ${pathOnly(url)} returns ${includes.map((s) => `"${s.slice(0, 40)}"`).join(", ")}; ${controls.map((c) => c.label).join(" and ")} do not`;
-    if (!foreign) {
+    // Read without credentials, a marker the application leads any visitor to is published: finding it here too is
+    // a fact, not a flaw. The same rule as the cross-actor class, so that the claim's class does not change the verdict.
+    // Such a marker proves nothing, and the body is then judged as if it carried none.
+    const published = foreign && actor === "anon" ? publishedNote(foreign[0], await shownToVisitors(foreign[1]!, env)) : undefined;
+    if (!foreign || published) {
       // Another account's password (clear or unsalted digest) in the body is that account's credential: a proof on its own.
       let sentText = sent; try { sentText = `${url} ${decodeURIComponent(url)} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`; } catch { sentText = `${url} ${JSON.stringify(req.headers ?? {})} ${req.body ?? ""}`; }
       const cred = foreignCredential(env.options, actor, res.body, sentText);
       if (cred) return { claimId: claim.id, state: "proven", validator: this.name, reason: `${fact}; the body carries account ${cred.account.toUpperCase()}'s password (${cred.form})`, evidence: { ...evidence, response: `HTTP ${res.status}\n(body withheld: it carries a credential)`, control: seen.join("; ") }, ceiling: "critical" };
-      return no(`replayed (${fact}), but nothing in it is another account's data: whether it is a flaw is the model's reading. Expect another account's marker, or use the secret class for a key`, { ...evidence, control: seen.join("; ") });
-    }
-    // Read without credentials, a marker the application leads any visitor to is published: finding it here too is
-    // a fact, not a flaw. The same rule as the cross-actor class, so that the claim's class does not change the verdict.
-    if (actor === "anon") {
-      const published = publishedNote(foreign[0], await shownToVisitors(foreign[1]!, env));
       if (published) return no(`replayed (${fact}), but ${published}`, { ...evidence, control: seen.join("; ") });
+      return no(`replayed (${fact}), but nothing in it is another account's data: whether it is a flaw is the model's reading. Expect another account's marker, or use the secret class for a key`, { ...evidence, control: seen.join("; ") });
     }
     return {
       claimId: claim.id, state: "proven", validator: this.name,

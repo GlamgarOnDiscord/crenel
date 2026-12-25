@@ -1279,6 +1279,7 @@ test("cross-actor: a marker the application shows to any visitor through its own
     if (u.pathname === "/wall/bob") return html("<p>post_of_bob_mk</p>");
     if (u.pathname === "/wall/ana") return html("<p>post_of_ana_mk</p>");
     if (u.pathname === "/api/wall/bob") return send(200, "application/json", JSON.stringify({ posts: [{ text: "post_of_bob_mk" }] }));
+    if (u.pathname === "/api/dump/bob") return send(200, "application/json", JSON.stringify({ posts: [{ text: "post_of_bob_mk" }], password: "Zq7-wall-pass-91xK" }));
     if (u.pathname === "/private/6") return send(200, "application/json", JSON.stringify({ id: 6, note: "secret_of_bob_mk" }));
     return send(404, "text/html", "no such page");
   });
@@ -1309,6 +1310,16 @@ test("cross-actor: a marker the application shows to any visitor through its own
     assert.equal(wallReplay.state, "unproven", wallReplay.reason);
     assert.match(wallReplay.reason, /^replayed \(without credentials, GET \/api\/wall\/bob returns "post_of_bob_mk".*\), but B's marker is shown to any visitor at \/wall\/bob/);
     const privReplay = await replay("/private/6", "secret_of_bob_mk");
+    // A published marker proves nothing, and hides nothing either: B's password next to it is still B's credential.
+    process.env.CRENEL_T_WALL_PW = "Zq7-wall-pass-91xK";
+    try {
+      const e = env("post_of_bob_mk");
+      ((e.options["authz-matrix"] as { accounts: Record<string, Record<string, unknown>> }).accounts.b!).login = { url: "/login", username: "bob", passwordEnv: "CRENEL_T_WALL_PW" };
+      const dump = await validateClaim(claim("explore.replay", { request: { url: "/api/dump/bob" }, expect: { status: 200, bodyIncludes: ["post_of_bob_mk"] }, id: "bob" }), e);
+      assert.equal(dump.state, "proven", dump.reason);
+      assert.match(dump.reason, /the body carries account B's password/);
+      assert.doesNotMatch(JSON.stringify(dump), /Zq7-wall-pass-91xK/, "the password is in no part of the verdict");
+    } finally { delete process.env.CRENEL_T_WALL_PW; }
     assert.equal(privReplay.state, "proven", privReplay.reason);
     assert.match(privReplay.reason, /without credentials.*the body carries account B's marker/);
     const priv = () => validateClaim(claim("explore.cross-actor", { url: "/private/6", attacker: "anon", owner: "b", id: "6" }), env("secret_of_bob_mk"));
