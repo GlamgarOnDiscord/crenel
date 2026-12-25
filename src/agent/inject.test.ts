@@ -262,6 +262,23 @@ test("volatileMarks: what a page changes by itself is found by asking twice, and
   assert.equal(steady(page("ccc333", "<li>x</li>"), marks), steady(page("ddd444", "<li>x</li>"), marks), "two answers that differ by the token alone compare equal");
   assert.notEqual(steady(page("ccc333", "<li>x</li>"), marks), steady(page("ddd444", ""), marks), "what the request changed still differs");
   assert.deepEqual(volatileMarks("same", "same"), []);
+  // One value written in every link of a page (a session identifier a server puts in its addresses) is one place,
+  // however many links there are; many places that each change to a value of their own are not.
+  const menu = (sid: string, extra = "") => `<nav>${Array.from({ length: 20 }, (_, i) => `<a href="/page${i}.jsp;jsessionid=${sid}">Page ${i}</a>`).join("")}</nav><p>Welcome${extra}</p>`;
+  const one = volatileMarks(menu("A1B2C3"), menu("D4E5F6"))!;
+  assert.equal(one.length, 1);
+  assert.equal(steady(menu("A1B2C3"), one), steady(menu("0Z9Y8X"), one), "a third identifier is set aside the same way");
+  assert.notEqual(steady(menu("A1B2C3"), one), steady(menu("A1B2C3", " back"), one), "the rest of the page is still compared");
+  // The identifier may end the path just before the query: the first parameter's name is not what changed.
+  const link = (sid: string, name = "id") => `<p>Your account</p><a href="/profile.jsp;jsessionid=${sid}?${name}=9">Profile</a>`;
+  const q = volatileMarks(link("A1B2C3"), link("D4E5F6"))!;
+  assert.equal(q.length, 1);
+  assert.equal(steady(link("A1B2C3"), q), `<p>Your account</p><a href="/profile.jsp;jsessionid=?id=9">Profile</a>`, "the identifier is set aside, the parameter's name is not");
+  assert.equal(steady(link("A1B2C3"), q), steady(link("0Z9Y8X"), q));
+  assert.notEqual(steady(link("A1B2C3"), q), steady(link("0Z9Y8X", "of"), q), "another name in a later answer is still a difference");
+  assert.equal(volatileMarks(link("A1B2C3", "id"), link("A1B2C3", "of")), null, "a parameter's name that changes is a change of shape");
+  const each = (seed: number) => Array.from({ length: 20 }, (_, i) => `<li class="row-item-${i}" data-stamp="${(seed * (i + 3)).toString(36)}">row</li>`).join("");
+  assert.equal(volatileMarks(each(7919), each(104729)), null);
   assert.equal(volatileMarks("<ul><li>a</li><li>b</li></ul>", "<ul><li>b</li></ul>"), null, "another shape is not a page that changes by itself");
   assert.equal(volatileMarks("x1 rest", "x2 rest"), null, "no text before the place to name it");
   assert.equal(volatileMarks('<p class="note"><div>found one</div></p>', '<p class="note"><span>found one</span></p>'), null, "another tag is another shape, not a value");
