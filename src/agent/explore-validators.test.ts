@@ -2827,16 +2827,22 @@ test("injection: on a route whose answer redirects, the probe families are packe
   const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
   const dir = mkdtempSync(join(tmpdir(), "crenel-hop-"));
   try {
-    const run = async (detail: Record<string, unknown>, room?: number) => {
-      const scope = new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base });
-      const v = await validateClaim(claim("explore.injection", { param: "q", where: "body", method: "POST", value: "tea", ...detail }), { scope, projectDir: dir, stagingUrl: base, checks: [], options: {}, ...(room === undefined ? {} : { injectionRoom: room }) });
-      return { v, sent: scope.requestsSent };
+    const fresh = () => new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base });
+    const run = async (detail: Record<string, unknown>, room?: number, opts: { scope?: Scope; held?: (typeof INJECTION_KINDS)[number][] } = {}) => {
+      const scope = opts.scope ?? fresh(), before = scope.requestsSent;
+      const v = await validateClaim(claim("explore.injection", { param: "q", where: "body", method: "POST", value: "tea", ...detail }), { scope, projectDir: dir, stagingUrl: base, checks: [], options: {}, ...(room === undefined ? {} : { injectionRoom: room }), ...(opts.held ? { injectionFamilies: opts.held } : {}) });
+      return { v, sent: scope.requestsSent - before };
     };
-    // 60 requests left, two a probe: 29 probes fit, which is xss, template and command, each whole. sql does not.
+    // 60 requests left, two a probe, four spent on the reference answer asked twice: 28 probes fit, which is xss,
+    // template and command, each whole. sql does not.
     const hop = await run({ url: "/hop" }, 60);
     assert.equal(hop.v.state, "unproven");
     assert.match(hop.v.reason, /Only the xss, template, command probes were sent: the request budget did not hold the others \(sql, nosql, code\): each request to \/hop costs 2 \(its answer redirects/);
     assert.ok(hop.sent <= 60, `the sweep stays within what was left (${hop.sent} sent)`);
+    // What the loop packed at one request a probe (sql, xss, template in 60) is packed again whole: command fits
+    // in the room sql leaves, and is sent.
+    const repacked = await run({ url: "/hop" }, 60, { held: ["sql", "xss", "template"] });
+    assert.match(repacked.v.reason, /Only the xss, template, command probes were sent/);
     // The same room on a route that answers in place: nothing is packed again, every family is sent as before.
     const direct = await run({ url: "/direct" }, 60);
     assert.doesNotMatch(direct.v.reason, /Only the/);
@@ -2845,10 +2851,21 @@ test("injection: on a route whose answer redirects, the probe families are packe
     assert.doesNotMatch((await run({ url: "/hop" })).v.reason, /Only the/);
     // A family asked for by name that no longer fits at that cost is refused with the count, and sends nothing more.
     const named = await run({ url: "/hop", kind: "sql" }, 60);
-    assert.match(named.v.reason, /request budget too low for the sql probes: each request to \/hop costs 2 .*they need 84 requests and 58 are left/);
-    assert.equal(named.sent, 2, "the one request that measured the cost, and its redirect");
-    // And one that fits is sent whole.
+    assert.match(named.v.reason, /request budget too low for the sql probes: each request to \/hop costs 2 .*they need 84 requests and 56 are left/);
+    assert.equal(named.sent, 4, "the reference answer asked twice, each with its redirect");
+    // And one that fits is sent whole: as many requests as the same family asked without a budget.
     const fits = await run({ url: "/hop", kind: "nosql" }, 60);
     assert.doesNotMatch(fits.v.reason, /budget too low/);
+    assert.equal(fits.sent, (await run({ url: "/hop", kind: "nosql" })).sent, "the family that fits is sent whole");
+    // A family that asks no reference answer knows the cost once the route was measured in the run, and only then.
+    const scope = fresh();
+    assert.doesNotMatch((await run({ url: "/hop", kind: "xss" }, 6, { scope })).v.reason, /budget too low/, "a route never measured is not refused");
+    await run({ url: "/hop", kind: "nosql" }, 200, { scope });
+    const known = await run({ url: "/hop", kind: "xss" }, 6, { scope });
+    assert.match(known.v.reason, /request budget too low for the xss probes: each request to \/hop costs 2 .*they need 8 requests and 6 are left/);
+    assert.equal(known.sent, 0, "refused before any request");
+    // The reflection probes alone, packed by the loop: the route is measured first, and they are sent only if they fit.
+    const few = await run({ url: "/hop" }, 20, { held: ["xss", "template"] });
+    assert.ok(few.sent <= 20, `packed families stay within what was left (${few.sent} sent)`);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
