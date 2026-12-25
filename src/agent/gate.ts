@@ -97,7 +97,7 @@ export interface GateDecision {
 export const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 // GET routes that commonly have side effects: never probed, even read-only.
-const RISKY_PATH = /\/(logout|log-out|signout|sign-out|delete|destroy|remove|reset|unsubscribe|revoke|deactivate|cancel|purge|drop)(\/|$|\?)/i;
+export const RISKY_PATH = /\/(log[-_]?out|sign[-_]?out|log[-_]?off|delete|destroy|remove|reset|unsubscribe|revoke|deactivate|cancel|purge|drop)(\/|$|\?)/i;
 
 function hostOf(url: string): string | null {
   try {

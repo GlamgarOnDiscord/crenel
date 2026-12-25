@@ -42,6 +42,9 @@ test("bypass removes the question, not the perimeter", () => {
   }
   // A GET that looks like a side effect.
   assert.equal(gateDeterministic({ tool: "scan.web", requests: [get("https://staging.acme.test/account/delete")] }, c).verdict, "deny");
+  // Signing out, in the spellings routes give it; a path that only contains the word is not one.
+  for (const p of ["/logout", "/users/sign_out", "/log-out", "/account/logoff", "/signout"]) assert.equal(gateDeterministic({ tool: "scan.web", requests: [get(`https://staging.acme.test${p}`)] }, c).verdict, "deny", p);
+  assert.notEqual(gateDeterministic({ tool: "scan.web", requests: [get("https://staging.acme.test/docs/logout-flow")] }, c).verdict, "deny");
   // Active probe with allowActiveTesting off in the config.
   assert.equal(gateDeterministic({ tool: "authz.matrix", requests: [get("https://staging.acme.test/x")] }, { ...c, scope: scope({ allowActiveTesting: false }) }).verdict, "deny");
   // Private IP literal, declared, but allowPrivate off.
