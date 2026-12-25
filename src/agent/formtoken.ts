@@ -109,13 +109,15 @@ export function withFormTokens(body: string | undefined, contentType: string | u
     const b = /boundary=("?)([^";]+)\1/i.exec(contentType ?? "")?.[2];
     if (!b || body === undefined) return null;
     let out = body;
-    // A part the body already holds under that name: its value, up to the next boundary.
-    // Its headers run to the blank line: a part may declare a type or an encoding after its name.
-    const part = (n: string) => new RegExp(`(name="${esc(n)}"[^\\r\\n]*(?:\\r\\n[^\\r\\n]+)*\\r\\n\\r\\n)([\\s\\S]*?)(?=\\r\\n--${esc(b)})`);
-    if (replace) for (const n of names) out = out.replace(part(n), (_m, head: string) => head + fields[n]!);
+    // A part the body already holds under that name: it opens at a boundary, its headers run to the blank line (a
+    // part may declare a type after its name), and its value runs to the next boundary. A file whose content merely
+    // looks like such a header is inside another part, and is never taken for one.
+    const head = "(?:(?!\\r\\n\\r\\n)[\\s\\S])*";
+    const part = (n: string) => new RegExp(`(--${esc(b)}\\r\\n${head}?name="${esc(n)}"${head}\\r\\n\\r\\n)([\\s\\S]*?)(?=\\r\\n--${esc(b)})`);
+    if (replace) for (const n of names) out = out.replace(part(n), (_m, opening: string) => opening + fields[n]!);
     const end = out.lastIndexOf(`--${b}--`);
     if (end < 0) return null;
-    const missing = names.filter((n) => !new RegExp(`name="${esc(n)}"`).test(out));
+    const missing = names.filter((n) => !part(n).test(out));
     if (missing.length) out = out.slice(0, end) + missing.map((n) => `--${b}\r\nContent-Disposition: form-data; name="${n}"\r\n\r\n${fields[n]}\r\n`).join("") + out.slice(end);
     return out === body ? null : out;
   }

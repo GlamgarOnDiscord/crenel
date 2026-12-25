@@ -59,6 +59,9 @@ test("withFormTokens: with replace, the page's token takes the place of the one 
   // A part that declares a type after its name is the same part.
   const typed = (v: string) => `--b1\r\nContent-Disposition: form-data; name="_tok"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${v}\r\n--b1--\r\n`;
   assert.equal(withFormTokens(typed("stale"), "multipart/form-data; boundary=b1", { _tok: TOK }, "POST", true), typed(TOK));
+  // A file whose content looks like a token part is a file: its bytes are not touched, and the token is added as missing.
+  const file = `--b1\r\nContent-Disposition: form-data; name="doc"; filename="notes.txt"\r\nContent-Type: text/plain\r\n\r\nContent-Disposition: form-data; name="_tok"\r\n\r\nnot a part\r\n--b1--\r\n`;
+  assert.equal(withFormTokens(file, "multipart/form-data; boundary=b1", { _tok: TOK }, "POST", true), file.replace("--b1--", `--b1\r\nContent-Disposition: form-data; name="_tok"\r\n\r\n${TOK}\r\n--b1--`));
 });
 
 // A server that wants the page's token back with a write, and how many requests it took.
