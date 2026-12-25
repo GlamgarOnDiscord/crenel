@@ -152,17 +152,51 @@ export async function login(ctx: CheckContext, spec: LoginSpec, env: NodeJS.Proc
   if (!password) throw new Error(`${spec.passwordEnv} is not set`);
   if (!username) throw new Error(spec.usernameEnv ? `${spec.usernameEnv} is not set` : "login needs `username` or `usernameEnv`");
   const a = await loginAttempt(ctx, spec, username, password, env);
-  if (a.session) return a.session;
+  // The redirects a browser answers with a read: a 307 or a 308 would have the form sent again, which is not a landing.
+  const to = a.status === 301 || a.status === 302 || a.status === 303 ? a.locationRaw : undefined;
   const at = new URL(loginUrl(ctx, spec)).pathname;
+  const settle = async (opened: Session): Promise<Session> => {
+    const s = await landed(ctx, spec, opened, to);
+    if (!s.token && !s.cookie) throw new Error(`login at ${at} opened a session that the page it leads to cleared`);
+    return s;
+  };
+  if (a.session) return settle(a.session);
   if (a.pageCookie) {
     // The answer set nothing of its own, and the form carried the cookie of its page: a server that opened the
     // session on that page keeps it there. What tells this from a refusal is the answer to a wrong password, sent
     // from a page of its own so that it does not touch the session just opened.
     const w = await loginAttempt(ctx, spec, username, `Cr-${randomBytes(12).toString("base64url")}`, env, undefined, "control");
-    if (w.status < 500 && loginShape(a) !== loginShape(w)) return { cookie: a.pageCookie };
+    if (w.status < 500 && loginShape(a) !== loginShape(w)) return settle({ cookie: a.pageCookie });
     throw new Error(`login at ${at} answered ${a.status} as it answers a wrong password, with no token or session cookie of its own`);
   }
   throw new Error(`login at ${at} answered ${a.status} with no token or session cookie`);
+}
+
+/**
+ * The session a browser holds once the login has taken it where it leads. A login that answers with a redirect is
+ * followed as a browser follows it (a read, on the login's own origin, two pages at most), and the cookies those pages
+ * set join the session: an application that sets a preference or a second identifier on the page after the login
+ * expects it on every later request. A login that answers without a redirect, or with a token alone, is left as it is.
+ * A page that clears every cookie on the way leaves no cookie session, as in a browser.
+ */
+async function landed(ctx: CheckContext, spec: LoginSpec, session: Session, to: string | undefined): Promise<Session> {
+  if (!session.cookie || !to) return session;
+  const origin = new URL(loginUrl(ctx, spec)).origin;
+  let cookie: string | undefined = session.cookie, from = loginUrl(ctx, spec), next: string | undefined = to;
+  for (let hop = 0; hop < 2 && next && cookie; hop++) {
+    let url: URL;
+    try { url = new URL(next, from); } catch { break; }
+    if (url.origin !== origin) break;
+    try {
+      const res = await safeFetch(url.toString(), ctx.scope, { method: "GET", headers: { cookie, accept: "text/html,*/*" }, followRedirects: false });
+      cookie = cookiesAfter(cookie, res.headers.getSetCookie(), url.toString());
+      from = url.toString();
+      next = res.status >= 300 && res.status < 400 ? res.headers.get("location") ?? undefined : undefined;
+    } catch { break; }
+  }
+  if (cookie === session.cookie) return session;
+  const { cookie: _gone, ...rest } = session;
+  return cookie ? { ...rest, cookie } : rest;
 }
 
 /** The absolute URL of a login flow. */
