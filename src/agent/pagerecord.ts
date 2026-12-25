@@ -56,11 +56,14 @@ export function htmlRecord(html: string, mine: string, other: string): string | 
   return undefined;
 }
 
-/** The text a record renders: its markup, scripts, styles and comments taken out, entities read. */
+/** A tag that does not break the line of text it is in (a comment renders nothing either). */
+const INLINE = /^<(?:!--|\/?(?:a|abbr|b|bdi|bdo|cite|code|em|font|i|kbd|label|mark|q|s|small|span|strong|sub|sup|time|u|var|wbr)\b)/i;
+/** The text a record renders: its markup, scripts, styles and comments taken out, entities read. An inline tag
+ *  leaves the text on both sides joined, as a browser renders it; any other tag separates it. */
 function textOf(html: string): string {
   const { unseen } = parse(html);
   let out = "", at = 0;
-  for (const [a, b] of unseen) { if (a >= at) { out += html.slice(at, a) + " "; at = b; } }
+  for (const [a, b] of unseen) { if (a >= at) { out += html.slice(at, a) + (INLINE.test(html.slice(a, b)) ? "" : " "); at = b; } }
   out += html.slice(at);
   return out.replace(/&(?:#39|#039|#x27|apos);/gi, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
@@ -85,7 +88,8 @@ export function showsWhole(record: string, value: string): boolean {
 export function createShownOracle(input: { field: string; injected: string; own?: string; controlRecord: string; injectedRecord: string }): { verdict: "set" | "lead" | "denied"; reason: string } {
   const { field, injected, own, controlRecord, injectedRecord } = input;
   if (injected.length < 4) return { verdict: "lead", reason: `"${injected}" is too short to be told from the rest of a page: give a value of four characters or more` };
-  if (shows(controlRecord, injected)) return { verdict: "lead", reason: `the record created ${own !== undefined ? `with the form's own "${field}"` : `without "${field}"`} already shows ${injected}: pick a value the page does not show by itself` };
+  // The control is held to the stricter reading: the value anywhere in its rendered text, even inside a longer word.
+  if (shows(controlRecord, injected) || textOf(controlRecord).includes(injected)) return { verdict: "lead", reason: `the record created ${own !== undefined ? `with the form's own "${field}"` : `without "${field}"`} already shows ${injected}: pick a value the page does not show by itself` };
   if (showsWhole(injectedRecord, injected)) {
     const control = own !== undefined ? (showsWhole(controlRecord, own) ? `the one created with the form's own value shows that value` : `the one created with the form's own value does not`) : `the one created without it does not`;
     return { verdict: "set", reason: `the record created with "${field}": ${injected} shows ${injected} in the listing, while ${control}: the server stored a field from the request body` };
