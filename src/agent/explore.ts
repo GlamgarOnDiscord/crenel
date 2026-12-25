@@ -19,7 +19,7 @@
 // Modes: off (nothing), assist (read tools, small budget), full (adds the
 // toolbox with free arguments and writes under the gate, larger budget).
 
-import { FOOTHOLD_CLASSES, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_TIMING_COST, type InjectionKind } from "./validators.js";
+import { FOOTHOLD_CLASSES, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_TIMING_COST, pagesCost, type InjectionKind } from "./validators.js";
 import { writeLikeBrowser } from "./formtoken.js";
 import { apiOperations, describeOperations, untested, type ApiOperation } from "./apidoc.js";
 import { createHash } from "node:crypto";
@@ -837,13 +837,16 @@ export class Explorer {
     const writes = ownWrite ?? foothold?.write ?? null;
     // A forged write is gated as a write whatever carries it; what the gate shows is the method really sent.
     const sentMethod = a.class === "csrf" && String(a.detail.method ?? "").toUpperCase() === "GET" ? "GET" : ownWrite ?? "GET";
-    let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks };
+    // The application's pages read before a read between accounts is proven: a twelfth of the request budget per account, nine at most.
+    const pagesPerAccount = Math.max(2, Math.min(9, Math.floor(this.d.budget.maxRequests / 12)));
+    let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks, pagesPerAccount };
     let verdict: ClaimVerdict;
     const actors = new Set<string>();
     const offline = new Scope({ allowedHosts: [], signal: this.ac.signal });
     if (urls === null) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "no request or file to replay in the detail" };
     else if (urls.some((u) => !this.scope.isHostAllowed(u))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "a URL of the claim is not on a declared host: nothing was sent" };
-    else if (urls.length && this.requests + claimCost(a.class, a.detail) + (foothold?.cost ?? 0) > this.d.budget.maxRequests) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "request budget too low to replay it" };
+    // A read between accounts also reads the application's pages, once per run: reserved until they are held.
+    else if (urls.length && this.requests + claimCost(a.class, a.detail) + (foothold?.cost ?? 0) + (a.class === "cross-actor" || a.class === "replay" ? pagesCost(this.scope, pagesPerAccount) : 0) > this.d.budget.maxRequests) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "request budget too low to replay it" };
     else if (writes && this.d.mode !== "full") verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state: only in "full" exploration` };
     else if (writes && !this.scope.allowActiveTesting) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state, and allowActiveTesting is off in the config` };
     // A proof that writes is approved as a write, with its real method, every time (never on a read's approval).
@@ -962,7 +965,7 @@ const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unkno
   // The time-based probes are sent with the SQL family, when the claim asks for them.
   return (kind ? INJECTION_KIND_COST[kind] : CLAIM_COST.injection!) + (detail.timing === true && (!kind || kind === "sql") ? INJECTION_TIMING_COST : 0);
 };
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 16, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 24, replay: 24, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12, "signup-privilege": 26, upload: 36 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 16, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12, "signup-privilege": 26, upload: 36 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 /** What the gate is shown for a claim's own addresses, in the order claimUrls lists them: the first is the write,

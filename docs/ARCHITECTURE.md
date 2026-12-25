@@ -167,17 +167,21 @@ common catalogue behind the login: the owner's marker is there, another account
 reads it, a visitor does not, and nothing is broken. What tells such a route from
 a broken one is in the application's own pages, not in what an id guessed by
 hand returns. Before `explore.cross-actor` proves a read by another account, and
-before `explore.replay` proves one by another account's marker, the page at the
-staging URL and the pages it links (eight at most, none that reads as an action)
-are read as the reader, once per run. If one of them links the very object
+before `explore.replay` proves one sent with GET by another account's marker, the page at the
+staging URL and the pages it links (eight at most, fewer when the request budget
+is small, none that reads as an action) are read as the reader, once per run. If one of them links the very object
 claimed, the application leads that account to it: the claim stays a lead that
 names the page. Otherwise the owner's pages are read the same way, and if an
 object of the same route (the same path but for the id, an id of the same kind)
 is linked for both accounts, the route shows an object to accounts that do not
-own it: a lead too. An application that keeps each account to its own objects
+own it: a lead too. The exploration reserves these reads (a twelfth of the request budget per
+account, nine at most) until the pages of two accounts are held, then nothing more. An application that keeps each account to its own objects
 links each account to its own, and no object to both, so its broken route is
 still proven. The decision is pure (`shownByDesign` in `src/agent/published.ts`).
-An entry that is no HTML page (an API) links nothing and changes nothing.
+Linked pages are asked with the cookies the entry page set, next to the account's
+session. A page that could not be asked, or that came back cut short, may link
+what was not seen: the claim then stays a lead that names it. An entry that is no
+HTML page (an API) links nothing and changes nothing.
 
 **Ownership without a marker.** `explore.cross-actor` with no marker rests on "the
 attacker gets the owner's own body". That proves a cross-account read only for a

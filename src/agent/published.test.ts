@@ -35,6 +35,10 @@ test("sameRouteObjects: the other objects of the route, by the segment or the pa
   assert.deepEqual(sameRouteObjects(`${o}/u/al1ce`, [`${o}/u/b0b`, `${o}/u/new`], "al1ce").map((x) => x.id), ["b0b"]);
   // A query parameter that carries the id.
   assert.deepEqual(sameRouteObjects(`${o}/view?id=7`, [`${o}/view?id=8`, `${o}/view?page=2`, `${o}/list?id=8`]).map((x) => x.id), ["8"]);
+  // The claim's id is in the query: a number elsewhere in the path is not the object, and stays as it is.
+  assert.deepEqual(sameRouteObjects(`${o}/users/7/orders?order=31`, [`${o}/users/8/orders?order=31`, `${o}/users/7/orders?order=32`, `${o}/users/9`], "31"), [{ url: `${o}/users/7/orders?order=32`, id: "32" }]);
+  // The claim's id is the first of two segments shaped like ids: the links that change that one are the route's objects.
+  assert.deepEqual(sameRouteObjects(`${o}/teams/7/files/3`, [`${o}/teams/8/files/3`, `${o}/teams/7/files/4`], "7").map((x) => x.id), ["8"]);
   // No id in the address: no route of objects.
   assert.deepEqual(sameRouteObjects(`${o}/account`, [`${o}/account`, `${o}/users/9`]), []);
 });
@@ -47,6 +51,12 @@ test("shownByDesign: the reader is led to the object itself, or both accounts to
   assert.equal(shownByDesign(`${o}/users/9`, undefined, [{ page: `${o}/users/9`, links: [`${o}/users/9`] }], []), undefined);
   // Not linked itself, but both accounts are linked to a same object of the route.
   assert.deepEqual(shownByDesign(`${o}/cards/9`, undefined, [{ page: `${o}/`, links: [`${o}/cards/1`, `${o}/cards/7`] }], [{ page: `${o}/`, links: [`${o}/cards/1`, `${o}/cards/9`] }]), { how: "route", object: `${o}/cards/1`, page: `${o}/` });
+  // The same with the claim's id, the first of two segments shaped like ids.
+  assert.equal(shownByDesign(`${o}/teams/9/files/3`, "9", [{ page: `${o}/`, links: [`${o}/teams/1/files/3`] }], [{ page: `${o}/`, links: [`${o}/teams/1/files/3`] }])?.how, "route");
+  assert.equal(shownByDesign(`${o}/teams/9/files/3`, "9", [{ page: `${o}/`, links: [`${o}/teams/9/files/4`] }], [{ page: `${o}/`, links: [`${o}/teams/9/files/4`] }]), undefined);
+  // The same object linked with another query for each account is still the same object.
+  assert.equal(shownByDesign(`${o}/cards/9`, undefined, [{ page: `${o}/`, links: [`${o}/cards/1?from=a`] }], [{ page: `${o}/`, links: [`${o}/cards/1?from=b`] }])?.how, "route");
+  assert.equal(shownByDesign(`${o}/users/9`, undefined, [{ page: `${o}/members`, links: [`${o}/users/9?tab=bio`] }], [])?.how, "itself");
   // Each account linked to its own object only: the route keeps accounts apart.
   assert.equal(shownByDesign(`${o}/notes/22`, undefined, [{ page: `${o}/`, links: [`${o}/notes/11`] }], [{ page: `${o}/`, links: [`${o}/notes/22`] }]), undefined);
   // A page both accounts share, on another route, says nothing about this one.
