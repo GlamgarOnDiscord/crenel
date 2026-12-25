@@ -1588,7 +1588,7 @@ const exploreDomXssValidator: Validator = {
     const r = await proveDomXss(tries, t, { executablePath: opts.domXssBrowser, playwrightPath: opts.domXssPlaywright, allowHost: (u) => env.scope.isHostAllowed(u), session });
     if (!r.available) return no(r.reason);
     if (r.executed) return { claimId: claim.id, state: "proven", validator: this.name, reason: `DOM XSS in ${d.param ?? "url"} at ${tmpl ? dUrl.slice(0, 80) : pathOnly(url0)}${who}: ${r.reason}`, evidence: { request: `GET ${loaded(r.url ?? tries[0]!)} (browser-executed${session ? `, as account ${actor!.toUpperCase()}` : ""})`, response: r.reason }, ceiling: "high" };
-    return no(`${r.reason}${who}, with ${domXssPayloads(t).length} payloads (markup, the inside of a select or a textarea, a javascript: address), each encoded as a component and as typed in the address bar`);
+    return no(`${r.reason}${who}, with ${domXssPayloads(t).length} payloads (markup, the inside of a select or a textarea, markup without a quote, a javascript: address), each encoded as a component and as typed in the address bar`);
   },
 };
 

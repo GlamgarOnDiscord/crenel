@@ -19,7 +19,9 @@ test("explore.dom-xss proves DOM XSS when the page reflects a param into a DOM s
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     const q = u.searchParams.get("q") ?? "";
-    const safe = u.pathname === "/safe";
+    const safe = u.pathname === "/safe" || u.pathname === "/strict/safe";
+    // A server that reads the value too and fails on a quote: its error page carries no script.
+    if (u.pathname.startsWith("/strict") && /['"]/.test(q)) { res.writeHead(500, { "content-type": "text/html" }); return res.end("<html><body>syntax error</body></html>"); }
     res.writeHead(200, { "content-type": "text/html" });
     // DOM sink: the page's own JS writes q into innerHTML (vulnerable) or textContent (safe).
     res.end(`<!doctype html><html><body><div id=o></div><script>
@@ -38,6 +40,12 @@ test("explore.dom-xss proves DOM XSS when the page reflects a param into a DOM s
     assert.equal(vuln.state, "proven", vuln.reason);
     const safe = await validateClaim(mk("/safe"), env);
     assert.equal(safe.state, "unproven", "a textContent sink must not be proven");
+    // The page is rendered only for a value without a quote: the quote-free payload reaches the sink.
+    const strict = await validateClaim(mk("/strict"), env);
+    assert.equal(strict.state, "proven", strict.reason);
+    assert.match(strict.evidence?.request ?? "", /source/, "proven by the payload that carries no quote");
+    assert.doesNotMatch(decodeURIComponent(strict.evidence?.request ?? ""), /['"]/);
+    assert.equal((await validateClaim(mk("/strict/safe"), env)).state, "unproven", "the same page with a textContent sink is not proven");
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -45,11 +53,15 @@ test("cookiePairs, domXssPayloads: the cookies of a header, and one payload per 
   assert.deepEqual(cookiePairs("sid=abc; theme=dark;  jwt=a.b=c ; ; novalue"), [["sid", "abc"], ["theme", "dark"], ["jwt", "a.b=c"]]);
   assert.deepEqual(cookiePairs(""), []);
   const p = domXssPayloads("n1");
-  assert.equal(p.length, 3);
-  assert.ok(p.every((x) => x.includes("alert('n1')")));
+  assert.equal(p.length, 4);
+  assert.ok(p.every((x) => x.includes("alert('n1')") || x.includes("alert(/n1/.source)")));
   assert.match(p[1]!, /^<\/option><\/select><\/textarea><\/title><img\//);
   assert.ok(p.every((x) => !/\s/.test(x)), "no payload carries a space: a query string would turn it into a plus sign");
-  assert.match(p[2]!, /^javascript:/);
+  assert.equal(p[2], "<img/src/onerror=alert(/n1/.source)>", "one payload carries no quote of either kind");
+  assert.match(p[3]!, /^javascript:/);
+  // A nonce that is not letters and digits has no spelling as a regular expression: the quote-free payload is left out.
+  assert.equal(domXssPayloads("a/b").length, 3);
+  assert.ok(domXssPayloads("a/b").every((x) => x.includes("alert('a/b')")));
   // As a component every reserved character is encoded; as typed, only what would end the value or the address.
   assert.equal(spellInAddress(`<a/b="c">&d#e+f`, "component"), "%3Ca%2Fb%3D%22c%22%3E%26d%23e%2Bf");
   assert.equal(spellInAddress(`<a/b="c">&d#e+f`, "typed"), "%3Ca/b=%22c%22%3E%26d%23e%2Bf");
@@ -101,7 +113,7 @@ test("explore.dom-xss loads a page behind a session as the account, and reaches 
     // A sink that writes text is not proven, whoever loads it.
     const safe = await validateClaim(mk("/safe?lang=en", "a"), env);
     assert.equal(safe.state, "unproven", safe.reason);
-    assert.match(safe.reason, /loaded as account A, with 3 payloads/);
+    assert.match(safe.reason, /loaded as account A, with 4 payloads/);
     const whole = await validateClaim(mk("/whole?lang=en", "a"), env);
     assert.equal(whole.state, "proven", whole.reason);
     // Proven by the spelling typed in the address bar: the slash and the equals sign went as they are.
