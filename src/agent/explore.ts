@@ -19,7 +19,7 @@
 // Modes: off (nothing), assist (read tools, small budget), full (adds the
 // toolbox with free arguments and writes under the gate, larger budget).
 
-import { FOOTHOLD_CLASSES, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_TIMING_COST, pagesCost, type InjectionKind } from "./validators.js";
+import { FOOTHOLD_CLASSES, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_TIMING_COST, pagesHeld, type InjectionKind } from "./validators.js";
 import { writeLikeBrowser } from "./formtoken.js";
 import { apiOperations, describeOperations, untested, type ApiOperation } from "./apidoc.js";
 import { createHash } from "node:crypto";
@@ -521,6 +521,19 @@ export class Explorer {
     return ok;
   }
 
+  /** What a read between accounts may still spend on the application's pages: the reader's, and one owner's (the
+   *  one the claim names, or for a replay any other configured account), each only while not yet held. */
+  private pagesReserve(cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unknown>, perAccount: number): number {
+    if (cls !== "cross-actor" && cls !== "replay") return 0;
+    const actor = (x: unknown, or: string) => (x === "a" || x === "b" || x === "c" || x === "anon" ? x : or);
+    const reader = cls === "cross-actor" ? actor(detail.attacker, "a") : actor((detail.request as { as?: unknown } | undefined)?.as, "anon");
+    if (reader === "anon") return 0;
+    const accounts = ((this.options["authz-matrix"] ?? {}) as { accounts?: Record<string, unknown> }).accounts ?? {};
+    const owners = cls === "cross-actor" ? [actor(detail.owner, "b")] : Object.keys(accounts).filter((k) => k !== reader);
+    const held = (k: string) => pagesHeld(this.scope, k, this.d.config.scope.stagingUrl);
+    return ((held(reader) ? 0 : 1) + (owners.some((k) => k !== "anon" && !held(k)) ? 1 : 0)) * perAccount;
+  }
+
   private budgetLeft(n = 1): string | null {
     if (this.requests + n > this.d.budget.maxRequests) { this.halt(`request budget (${this.d.budget.maxRequests}) spent`); return `budget de requêtes épuisé (${this.d.budget.maxRequests})`; }
     return null;
@@ -845,8 +858,9 @@ export class Explorer {
     const offline = new Scope({ allowedHosts: [], signal: this.ac.signal });
     if (urls === null) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "no request or file to replay in the detail" };
     else if (urls.some((u) => !this.scope.isHostAllowed(u))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "a URL of the claim is not on a declared host: nothing was sent" };
-    // A read between accounts also reads the application's pages, once per run: reserved until they are held.
-    else if (urls.length && this.requests + claimCost(a.class, a.detail) + (foothold?.cost ?? 0) + (a.class === "cross-actor" || a.class === "replay" ? pagesCost(this.scope, pagesPerAccount) : 0) > this.d.budget.maxRequests) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "request budget too low to replay it" };
+    // A read between accounts also reads the application's pages, once per account and per run: reserved for the
+    // reader and for one owner until theirs are held.
+    else if (urls.length && this.requests + claimCost(a.class, a.detail) + (foothold?.cost ?? 0) + this.pagesReserve(a.class, a.detail, pagesPerAccount) > this.d.budget.maxRequests) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "request budget too low to replay it" };
     else if (writes && this.d.mode !== "full") verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state: only in "full" exploration` };
     else if (writes && !this.scope.allowActiveTesting) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state, and allowActiveTesting is off in the config` };
     // A proof that writes is approved as a write, with its real method, every time (never on a read's approval).
@@ -965,7 +979,7 @@ const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unkno
   // The time-based probes are sent with the SQL family, when the claim asks for them.
   return (kind ? INJECTION_KIND_COST[kind] : CLAIM_COST.injection!) + (detail.timing === true && (!kind || kind === "sql") ? INJECTION_TIMING_COST : 0);
 };
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 16, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12, "signup-privilege": 26, upload: 36 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 16, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 10, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12, "signup-privilege": 26, upload: 36 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 /** What the gate is shown for a claim's own addresses, in the order claimUrls lists them: the first is the write,

@@ -1033,15 +1033,16 @@ async function shownToVisitors(marker: string, env: Pick<ValidatorEnv, "scope" |
 const pagesSeen = new WeakMap<object, Map<string, Promise<{ pages: Linked[]; failed?: string; unread?: string }>>>();
 /** Pages read for one account at most: the entry page and the pages it links. */
 const PAGES_PER_ACCOUNT = 9;
-/** What a read between accounts may still spend on the application's pages in this run: nothing once two accounts' pages are held. */
-export const pagesCost = (scope: object, perAccount = PAGES_PER_ACCOUNT): number => Math.max(0, 2 - (pagesSeen.get(scope)?.size ?? 0)) * perAccount;
-/** The pages of one account, read once per run (its scope is the key): every later claim reuses them. A read that failed is asked again. */
+/** Whether the pages of `actor` are already held for this run: a later read between accounts spends nothing on them. */
+export const pagesHeld = (scope: object, actor: string, stagingUrl: string | undefined): boolean => pagesSeen.get(scope)?.has(`${actor} ${stagingUrl ?? ""}`) ?? false;
+/** The pages of one account, read once per run (its scope is the key): every later claim reuses them, a page that
+ * came back cut short included (it would come back the same). Only an entry page that could not be asked is asked again. */
 function pagesFor(actor: Actor, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor" | "pagesPerAccount">): Promise<{ pages: Linked[]; failed?: string; unread?: string }> {
   const run = pagesSeen.get(env.scope) ?? new Map<string, Promise<{ pages: Linked[]; failed?: string; unread?: string }>>();
   pagesSeen.set(env.scope, run);
   const key = `${actor} ${env.stagingUrl ?? ""}`, known = run.get(key);
   if (known) return known;
-  const read = readPages(actor, env).then((r) => { if (r.failed || r.unread) run.delete(key); return r; });
+  const read = readPages(actor, env).then((r) => { if (r.failed) run.delete(key); return r; });
   run.set(key, read);
   return read;
 }

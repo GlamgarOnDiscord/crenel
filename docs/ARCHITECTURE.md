@@ -175,7 +175,8 @@ names the page. Otherwise the owner's pages are read the same way, and if an
 object of the same route (the same path but for the id, an id of the same kind)
 is linked for both accounts, the route shows an object to accounts that do not
 own it: a lead too. The exploration reserves these reads (a twelfth of the request budget per
-account, nine at most) until the pages of two accounts are held, then nothing more. An application that keeps each account to its own objects
+account, nine at most) for the reader and for the owner, each until its pages
+are held, then nothing more. An application that keeps each account to its own objects
 links each account to its own, and no object to both, so its broken route is
 still proven. The decision is pure (`shownByDesign` in `src/agent/published.ts`).
 Linked pages are asked with the cookies the entry page set, next to the account's
