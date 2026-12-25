@@ -239,7 +239,11 @@ of no other form, read afresh by the browser that sends the write: it walks from
 the entry page to the form's page, one redirect hop at a time, and the cookies set
 on the way go with the write where a browser would send them (host or Domain, Path,
 Secure, a deletion honoured). A form two links away from the entry page, or built by a script, is not
-found. A field the request
+found. When no form read posts to the route, the first of those pages that gives
+scripts a token in a `meta` tag gives that one: it is no one form's, a script sends
+it with whatever it writes, so it goes in its header and no form's field with it.
+A link whose address reads as an action (signing out, deleting) is not followed:
+read as a signed-in account, it would be carried out. A field the request
 already sets is kept on the first attempt. On the refusal, the token just read from
 the page takes its place: a token copied from a page read earlier is stale, and a
 browser sends the one its form holds now. The fields go into a form-encoded or

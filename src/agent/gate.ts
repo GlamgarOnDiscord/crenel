@@ -97,7 +97,16 @@ export interface GateDecision {
 export const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 // GET routes that commonly have side effects: never probed, even read-only.
-const RISKY_PATH = /\/(logout|log-out|signout|sign-out|delete|destroy|remove|reset|unsubscribe|revoke|deactivate|cancel|purge|drop)(\/|$|\?)/i;
+const RISKY_PATH = /\/(log[-_]?out|sign[-_]?out|log[-_]?off|delete|destroy|remove|reset|unsubscribe|revoke|deactivate|cancel|purge|drop)(\/|$|\?)/i;
+/** Whether an address reads as one of those routes. The path is judged decoded, as a router reads it, one escape at
+ *  a time: an escape that is no character (a probe meant for the server's decoder) is left as it is and the rest is
+ *  still judged. A backslash separates segments as a slash does, since some servers read it so. What is no address
+ *  at all is taken for one. */
+export function actingPath(url: string): boolean {
+  let path: string;
+  try { path = new URL(url).pathname; } catch { return true; }
+  return RISKY_PATH.test(path.replace(/%([0-7][0-9a-f])/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))).replace(/\\/g, "/"));
+}
 
 function hostOf(url: string): string | null {
   try {
@@ -132,7 +141,7 @@ export function gateDeterministic(call: ToolCall, ctx: GateContext): GateDecisio
     if (!ctx.scope.isHostAllowed(r.url)) reasons.push(`${host} is not in allowedHosts`);
     const literal = host.replace(/^\[|\]$/g, "");
     if (/^[\d.]+$|:/.test(literal) && isPrivateIp(literal) && !ctx.scope.allowPrivate) reasons.push(`${host} is a private address and allowPrivate is off`);
-    if (RISKY_PATH.test(new URL(r.url).pathname)) reasons.push(`${new URL(r.url).pathname} looks like a side effect, never probed`);
+    if (actingPath(r.url)) reasons.push(`${new URL(r.url).pathname} looks like a side effect, never probed`);
     hosts.add(host);
   }
   if (spec.active && !ctx.scope.allowActiveTesting) reasons.push(`${call.tool} sends crafted requests and allowActiveTesting is off in the config`);

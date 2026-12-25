@@ -4,6 +4,7 @@
 // generic, by the shape of the value (a hidden field holding a long opaque token), never by a framework's name.
 
 import { linkedPages } from "./published.js";
+import { actingPath } from "./gate.js";
 import { cookieFor } from "./csrf.js";
 
 const attr = (tag: string, name: string): string | undefined => {
@@ -164,7 +165,7 @@ interface Page extends Answer { /** The Set-Cookie lines of the answer (or bare 
  *  `entry` is the page it starts from. Readers that see the same pages share a name: the pages are read once for all. */
 export interface Site { who: string; entry: string }
 // Where each session found the site's forms, starting from its entry page: the page of a form, by the place it posts to.
-const formsSeen = new WeakMap<object, Map<string, Promise<Map<string, string>>>>();
+const formsSeen = new WeakMap<object, Map<string, Promise<Forms>>>();
 const sameOrigin = (a: string, b: string): boolean => { try { return new URL(a).origin === new URL(b).origin; } catch { return false; } };
 
 /** What a browser was told on its way: each Set-Cookie line, and the address that answered with it. */
@@ -186,7 +187,8 @@ export function cookiesTo(told: Told, to: string, now = Date.now()): string {
 type Read = (url: string, cookie?: string, manual?: boolean) => Promise<Page>;
 /** A page of the site as a browser reaches it: the site's own redirects followed one hop at a time (three at most),
  *  what each answer set kept and sent on where it applies. `left` is how many reads may still be made: each one
- *  counts, a redirect hop included. A redirect to another origin is not followed. */
+ *  counts, a redirect hop included. A redirect to another origin is not followed, nor is one to an address that
+ *  reads as an action (signing out, deleting): read as a signed-in account, it would be carried out. */
 async function walk(page: Read, origin: string, url: string, told: Told, left: { n: number }): Promise<{ body: string; at: string; told: Told } | undefined> {
   try {
     told = [...told];
@@ -194,31 +196,39 @@ async function walk(page: Read, origin: string, url: string, told: Told, left: {
       left.n--;
       const p = await page(at, cookiesTo(told, at) || undefined, true), where = p.url && sameOrigin(p.url, origin) ? p.url : at;
       for (const line of p.cookies ?? []) told.push({ line, from: where });
-      if (p.status >= 300 && p.status < 400 && p.to) { const next = new URL(p.to, where).toString(); if (!sameOrigin(next, origin)) return undefined; at = next; continue; }
+      if (p.status >= 300 && p.status < 400 && p.to) { const next = new URL(p.to, where).toString(); if (!sameOrigin(next, origin) || actingPath(next)) return undefined; at = next; continue; }
       return p.status >= 400 || (p.url !== undefined && !sameOrigin(p.url, origin)) ? undefined : { body: p.body, at: where, told };
     }
   } catch { /* unread */ }
   return undefined;
 }
 
+/** Where the forms of a site post, each under the page that serves it, and the first page read that gives scripts a
+ *  token in a meta tag, by the address its read started from: the redirects that lead to the page are walked again,
+ *  and what they set goes with the token. */
+interface Forms { places: Map<string, string>; meta?: string }
 /** A form is often served on one page and posted to another address, which has no page of its own (a sign-in form
  *  that posts to a sessions route). A browser gets there from the entry page: that page and the pages it links to
  *  (one link away, no further) are read once per kind of reader, sixteen reads at most with their redirects, and
- *  each token-carrying form is filed under the place it posts to. */
-function formPages(run: object, site: Site, page: Read): Promise<Map<string, string>> {
+ *  each token-carrying form is filed under the place it posts to. A link whose address reads as an action (signing
+ *  out, deleting) is not followed: read as a signed-in account, it would be carried out. */
+function formPages(run: object, site: Site, page: Read): Promise<Forms> {
   let per = formsSeen.get(run);
   if (!per) formsSeen.set(run, (per = new Map()));
   let origin: string;
-  try { origin = new URL(site.entry).origin; } catch { return Promise.resolve(new Map()); }
+  try { origin = new URL(site.entry).origin; } catch { return Promise.resolve({ places: new Map() }); }
   const k = `${site.who}|${origin}`;
   let seen = per.get(k);
   if (!seen) per.set(k, (seen = (async () => {
-    const found = new Map<string, string>(), left = { n: 16 };
-    const file = (p: { body: string; at: string }) => { for (const place of formPlaces(p.body, p.at)) if (!found.has(place)) found.set(place, p.at); };
+    const found: Forms = { places: new Map() }, left = { n: 16 };
+    const file = (p: { body: string; at: string }, from: string) => {
+      for (const place of formPlaces(p.body, p.at)) if (!found.places.has(place)) found.places.set(place, p.at);
+      if (found.meta === undefined && formTokens(p.body).meta !== undefined) found.meta = from;
+    };
     const entry = await walk(page, origin, site.entry, [], left);
     if (!entry) return found;
-    file(entry);
-    for (const u of linkedPages(entry.body, entry.at)) { if (left.n <= 0) break; const p = await walk(page, origin, u, entry.told, left); if (p) file(p); }
+    file(entry, site.entry);
+    for (const u of linkedPages(entry.body, entry.at)) { if (left.n <= 0) break; if (actingPath(u)) continue; const p = await walk(page, origin, u, entry.told, left); if (p) file(p, u); }
     return found;
   })()));
   return seen;
@@ -233,7 +243,8 @@ const sameTokens = (a: FormTokens, b: FormTokens) => JSON.stringify([a.fields, a
 /** Send a write the way a browser would. `send` sends the request with the given body, extra headers and extra
  *  cookies; `page` reads a page with the same session. Once a route's tokens are known they go with every write to it.
  *  On a refusal they are read from the route's own page, then from the page the request names as its referer, then,
- *  when `site` is given, from the page of the site whose form posts to this route (found from the entry page), and
+ *  when `site` is given, from the page of the site whose form posts to this route (found from the entry page) or,
+ *  when no form read posts there, from a page that gives scripts a token in a meta tag, and
  *  the write is sent once more, the fresh tokens taking the place of any the request carried under the same name.
  *  A route whose refusals outlive fresh tokens refuses for its own reasons: it is left alone. */
 export async function sendWithFormTokens<R extends Answer>(o: {
@@ -269,12 +280,21 @@ export async function sendWithFormTokens<R extends Answer>(o: {
     if (!o.site || !sameOrigin(o.site.entry, o.url)) return null;
     try {
       const origin = new URL(o.url).origin, want = placeOf(o.url);
-      const from = (await formPages(o.run, o.site, o.page)).get(want);
+      const forms = await formPages(o.run, o.site, o.page), own = forms.places.get(want), from = own ?? forms.meta;
       if (!from) return null;
       const left = { n: 6 }, entry = await walk(o.page, origin, o.site.entry, [], left);
-      const p = entry && entry.at === from ? entry : await walk(o.page, origin, from, entry?.told ?? [], left);
-      if (!p || !formPlaces(p.body, p.at).includes(want)) return null;
-      const t = formTokens(p.body, { page: p.at, to: o.url, only: true });
+      const p = entry && (entry.at === from || (own === undefined && from === o.site.entry)) ? entry : await walk(o.page, origin, from, entry?.told ?? [], left);
+      if (!p) return null;
+      let t: FormTokens;
+      if (own !== undefined) {
+        if (!formPlaces(p.body, p.at).includes(want)) return null;
+        t = formTokens(p.body, { page: p.at, to: o.url, only: true });
+      } else {
+        // No form read posts here. A token a page gives its scripts in a meta tag is no one form's: a script sends
+        // it with whatever it writes, to any route of the site. It goes in its header, and no form's field with it.
+        const m = formTokens(p.body);
+        t = { fields: {}, ...(m.meta ? { meta: m.meta, header: m.header } : {}) };
+      }
       if (!Object.keys(t.fields).length && !t.meta) return null;
       const cookie = cookiesTo(p.told, o.url);
       return { ...t, ...(cookie ? { cookie } : {}) };
