@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, familiesWithin, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
+import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, familiesWithin, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_TIMING_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -2764,6 +2764,32 @@ test("familiesWithin: each family whole or not at all, in the validator's order,
   assert.deepEqual(familiesWithin(INJECTION_KIND_COST.sql + INJECTION_KIND_COST.xss), ["sql", "xss"]);
   // The time-based probes go with the SQL family: asked for, they are reserved with it or the family is left out.
   assert.deepEqual(familiesWithin(INJECTION_KIND_COST.sql, true), ["xss", "template", "command", "nosql"]);
-  for (let left = 0; left <= 120; left++) assert.ok(sum(familiesWithin(left)) <= left, `never more than the ${left} left`);
+  for (let left = 0; left <= 140; left++) {
+    assert.ok(sum(familiesWithin(left)) <= left, `never more than the ${left} left`);
+    const timed = familiesWithin(left, true);
+    assert.ok(sum(timed) + (timed.includes("sql") ? INJECTION_TIMING_COST : 0) <= left, `never more than the ${left} left, the time-based probes counted`);
+  }
+  // A family the claim cannot use takes no room: what it would have taken goes to the next one that fits.
+  assert.deepEqual(familiesWithin(INJECTION_KIND_COST.template + INJECTION_KIND_COST.xss, false, ["xss"]), ["template"]);
+  assert.deepEqual(familiesWithin(INJECTION_KIND_COST.template + INJECTION_KIND_COST.command, false, ["xss"]), ["template", "command"]);
   assert.deepEqual(familiesWithin(1000).slice().sort(), [...INJECTION_KINDS].sort());
+});
+
+test("injection: a partial sweep says so on every way out, and never counts the reflection probes for a cookie", async () => {
+  let hits = 0;
+  const srv = createServer((_req, res) => { hits++; res.writeHead(404, { "content-type": "text/html" }); res.end("<p>not found</p>"); });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }), projectDir: ".", stagingUrl: base, checks: [], options: {}, injectionFamilies: ["xss", "template"] };
+    const gone = await validateClaim({ id: "c", class: "explore.injection", source: "llm", detail: { url: "/gone", param: "q" } }, env);
+    assert.match(gone.reason, /every probe was answered HTTP 404/);
+    assert.match(gone.reason, /Only the xss, template probes were sent: the request budget did not hold the others \(sql, nosql, command, code\)/);
+    hits = 0;
+    const cookie = await validateClaim({ id: "c", class: "explore.injection", source: "llm", detail: { url: "/gone", param: "lang", where: "cookie" } }, env);
+    assert.match(cookie.reason, /Only the template probes were sent: the request budget did not hold the others \(sql, nosql, xss, command, code\)/);
+    assert.ok(hits <= INJECTION_KIND_COST.template, `${hits} requests`);
+    // A named family is untouched by the run's selection.
+    assert.doesNotMatch((await validateClaim({ id: "c", class: "explore.injection", source: "llm", detail: { url: "/gone", param: "q", kind: "command" } }, env)).reason, /request budget did not hold/);
+  } finally { srv.close(); }
 });
