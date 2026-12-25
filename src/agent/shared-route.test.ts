@@ -8,7 +8,7 @@ import { validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 /* An application with pages. Its member directory links every account to every profile: a profile is shown to accounts
  * that do not own it, by design. Its notes are private, each account is linked to its own, and the route checks nothing.
  * Its cards: both accounts are linked to card 1, and each to its own. */
-type Opts = { directory?: boolean | "cookie"; long?: boolean };
+type Opts = { directory?: boolean | "cookie"; long?: boolean; /** The entry page also links a page that redirects to another site ("away"), or one whose answer never comes ("broken"). */ extra?: "away" | "broken" };
 function app(opts: Opts = {}) {
   const sent: string[] = [];
   const mk: Record<string, string> = { "1": "acct_a_mk", "2": "acct_b_mk" };
@@ -19,7 +19,9 @@ function app(opts: Opts = {}) {
     const html = (s: number, b: string) => { res.writeHead(s, { "content-type": "text/html" }); res.end(`<html><body>${b}</body></html>`); };
     if (!who) return html(401, "sign in");
     if (u.pathname === "/") res.setHeader("set-cookie", "menu=full; Path=/");
-    if (u.pathname === "/") return html(200, `<a href="/members">members</a> <a href="/logout">sign out</a> <a href="/notes/${who}${who}">my note</a> <a href="/cards/1">the common card</a> <a href="/cards/${who}0">my card</a>`);
+    if (u.pathname === "/") return html(200, `${opts.extra === "away" ? `<a href="/learn?url=https://elsewhere.example/course">a course</a> ` : opts.extra === "broken" ? `<a href="/slow">a report</a> ` : ""}<a href="/members">members</a> <a href="/logout">sign out</a> <a href="/notes/${who}${who}">my note</a> <a href="/cards/1">the common card</a> <a href="/cards/${who}0">my card</a>`);
+    if (u.pathname === "/learn") { res.writeHead(302, { location: u.searchParams.get("url") ?? "/" }); return void res.end(); }
+    if (u.pathname === "/slow") return void req.socket.destroy();
     // The directory may be shown only to a browser that came through the entry page, and may be longer than what is read.
     const listed = opts.directory === "cookie" ? /\bmenu=full\b/.test(req.headers.cookie ?? "") : opts.directory !== false;
     if (u.pathname === "/members") return html(200, (opts.long ? "<p>" + "x".repeat(600 * 1024) + "</p>" : "") + (listed ? `<a href="/profile/1">one</a> <a href="/profile/2">two</a>` : "nobody"));
@@ -80,6 +82,27 @@ test("cross-actor: a linked page cut short may link what was not seen, so nothin
     assert.equal(v.state, "unproven");
     assert.match(v.reason, /\/members, a page the application leads account A to, could not be read whole/);
   }, { long: true });
+});
+
+test("cross-actor: a link the application sends to another site is not one of its pages, and withholds nothing", async () => {
+  await withApp(async (env) => {
+    const v = await validateClaim(claim("explore.cross-actor", { url: `${env.stagingUrl}/notes/22` }), env);
+    assert.equal(v.state, "proven", v.reason);
+  }, { extra: "away" });
+  // The same link does not hide a page that shows the object: the directory is still read, and still decides.
+  await withApp(async (env) => {
+    const v = await validateClaim(claim("explore.cross-actor", { url: `${env.stagingUrl}/profile/2` }), env);
+    assert.equal(v.state, "unproven");
+    assert.match(v.reason, /own page \/members links account A to this very object/);
+  }, { extra: "away" });
+});
+
+test("cross-actor: a linked page that could not be asked for another reason is still named, and nothing is proven", async () => {
+  await withApp(async (env) => {
+    const v = await validateClaim(claim("explore.cross-actor", { url: `${env.stagingUrl}/notes/22` }), env);
+    assert.equal(v.state, "unproven");
+    assert.match(v.reason, /\/slow, a page the application leads account A to, could not be read whole/);
+  }, { extra: "broken" });
 });
 
 test("cross-actor: a private note each account is linked to alone stays proven", async () => {

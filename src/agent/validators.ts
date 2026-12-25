@@ -1057,6 +1057,15 @@ async function readPages(actor: Actor, env: Pick<ValidatorEnv, "scope" | "option
     const r = await sendAs({ url, ...(cookies && Object.keys(cookies).length ? { cookies } : {}) }, actor, env, url), at = r.url || url;
     return ok2xx(r.status) && new URL(at).origin === origin && looksHtml(r.body, r.headers.get("content-type")) ? { page: at, links: linkedPages(r.body, at, 400), whole: !r.truncated && !r.short, set: r.headers.getSetCookie() } : undefined;
   };
+  // A link the application itself sends to another site (a redirect out of the declared perimeter, which the scoped
+  // client refuses to follow) is not one of its pages: nothing of the application was left unread behind it. Asked
+  // once more without following: only a redirect seen to point at another origin says so.
+  const leaves = async (url: string): Promise<boolean> => {
+    try {
+      const r = await sendAs({ url }, actor, env, url, undefined, false), to = r.headers.get("location");
+      return r.status >= 300 && r.status < 400 && !!to && new URL(to, url).origin !== origin;
+    } catch { return false; }
+  };
   let entry: Awaited<ReturnType<typeof read>>;
   try { entry = await read(env.stagingUrl); } catch (e) { return { pages: [], failed: (e as Error).message }; }
   if (!entry) return { pages: [] };
@@ -1068,7 +1077,7 @@ async function readPages(actor: Actor, env: Pick<ValidatorEnv, "scope" | "option
       // As the account's browser would ask it: with the cookies the entry page set for it, next to its session.
       const p = await read(u, Object.fromEntries([...heldCookies(entry.set, entry.page, [u]).values()].map((c) => [c.name, c.value])));
       if (p) { pages.push({ page: p.page, links: p.links }); if (!p.whole) unread ??= pathOnly(u); }
-    } catch { unread ??= pathOnly(u); }
+    } catch { if (!(await leaves(u))) unread ??= pathOnly(u); }
   }
   return { pages, ...(unread ? { unread } : {}) };
 }
