@@ -48,6 +48,11 @@ export function userEnumOracle(input: {
   if ([existing, absent1, absent2].some((r) => r.status === 429 || (r.status === 503 && r.retryAfter === true))) {
     return { verdict: "lead", reason: "a probe was answered by a rate limiter (HTTP 429, or 503 with Retry-After), not by the endpoint: nothing can be concluded, replay it later" };
   }
+  // Three server errors are three failures of the request, not three answers to a name: an error page shows the
+  // request it was sent, and differs by that. The form was not sent as the endpoint reads it.
+  if ([existing, absent1, absent2].every((r) => r.status >= 500)) {
+    return { verdict: "lead", reason: `every probe was answered by a server error (HTTP ${existing.status}, ${absent1.status}, ${absent2.status}): the endpoint did not process the request, nothing can be concluded. Check detail.field, detail.where and the fields the form sends with the name` };
+  }
   let nE = normalize(existing.body, input.existingName);
   let nA1 = normalize(absent1.body, input.absentName1);
   let nA2 = normalize(absent2.body, input.absentName2);
