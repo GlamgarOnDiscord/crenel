@@ -25,6 +25,13 @@ test("readings: a value is read by the codings that write it back unchanged", ()
   const r = readings(enc).find((x) => x.coding === "URL-encoded, base64")!;
   assert.equal(r.text, json + "!");
   assert.equal(r.write(json + "!"), enc);
+  // A value of several fields: a field that is base64 on its own is read alone and written back among the others.
+  const multi = readings(`${b64("ana@example.org")}&5f2c9a1e&0`).filter((x) => x.coding !== "plain");
+  assert.deepEqual(multi.map((x) => [x.coding, x.text]), [['field 1 of 3 split on "&", base64', "ana@example.org"], ['field 1 of 3 split on "&", base64url', "ana@example.org"]]);
+  assert.equal(multi[0]!.write("bob@example.org"), `${b64("bob@example.org")}&5f2c9a1e&0`);
+  const wrapped = readings(encodeURIComponent(`7|${b64("ana!")}`)).find((x) => x.coding === 'URL-encoded, field 2 of 2 split on "|", base64')!;
+  assert.equal(wrapped.text, "ana!");
+  assert.equal(wrapped.write("bob!"), encodeURIComponent(`7|${b64("bob!")}`));
   // A random identifier is not text in any coding.
   assert.deepEqual(readings("9f8a7c6b5d4e3f2a1b0c9d8e7f6a5b4c").map((x) => x.coding), ["plain"]);
 });
@@ -44,6 +51,8 @@ test("forgeCookie: the one cookie that carries the name is rewritten, the others
   assert.equal(forgeCookie("sid=9f8a7c6b5d4e3f2a", "ana", "bob"), null);
   // Two cookies of one name: only the one that is rewritten changes, by its place.
   assert.deepEqual(forgeCookies("u=ana; u=ana", "ana", "bob").map((x) => x.header), ["u=bob; u=ana", "u=ana; u=bob"]);
+  // The name in one field of several: that field alone changes.
+  assert.deepEqual(forgeCookies("fs=YW5h&9f8a7c6b5d4e3f2a&0; theme=dark", "ana", "bob").map((x) => [x.coding, x.header]), [['field 1 of 3 split on "&", base64', "fs=Ym9i&9f8a7c6b5d4e3f2a&0; theme=dark"]]);
   // A quoted value is read without its quotes and written back with them.
   assert.equal(forgeCookie('u="YW5h"', "ana", "bob")?.header, 'u="Ym9i"');
   // Both alphabets are offered when they would write differently, once when they write the same.

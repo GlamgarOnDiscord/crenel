@@ -1387,6 +1387,12 @@ test("session-forge: a cookie that names its account unsigned is proven by the o
     if (u.pathname === "/hello") { const who = sids[jar.sid ?? ""]; return who ? html(`<p>hello ${jar.user ?? who}</p>`) : login(); }
     // The session is a random identifier; a second cookie only says what name to print.
     if (u.pathname === "/display/me") { const who = sids[jar.sid ?? ""]; return who ? html(`<p>${jar.user ?? who} (you)</p><p>${notes[who]}</p>`) : login(); }
+    // A cookie of three fields, "<name in base64>&<session identifier>&<role>": the identifier must be a live one,
+    // and the name is believed (/fields) or must be the identifier's own (/bound).
+    if (u.pathname === "/fields/me" || u.pathname === "/bound/me") {
+      const [name64 = "", sid = ""] = (jar.fs ?? "").split("&"), name = Buffer.from(name64, "base64").toString("utf8");
+      return sids[sid] && (u.pathname === "/fields/me" || sids[sid] === name) ? html(mine(name)) : login();
+    }
     res.writeHead(404); res.end("nope");
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -1433,6 +1439,16 @@ test("session-forge: a cookie that names its account unsigned is proven by the o
     const display = await forge("/display/me", env((name) => `user=${name}; sid=${name === "ana" ? "sid-a-91c2" : "sid-b-44e7"}`));
     assert.equal(display.state, "unproven", display.reason);
     assert.match(display.reason, /served neither the victim's page nor its marker/);
+    // The name in base64 in one field of a cookie that holds several: that field alone is rewritten, the session
+    // identifier beside it is sent as it was. Proven when the server believes the name, not when it checks it
+    // against the identifier.
+    const fields = env((name) => `fs=${b64(name)}&${name === "ana" ? "sid-a-91c2" : "sid-b-44e7"}&0`);
+    const field = await forge("/fields/me", fields);
+    assert.equal(field.state, "proven", field.reason);
+    assert.match(field.reason, /The cookie "fs" names its account.*field 1 of 3 split on "&", base64/);
+    const bound = await forge("/bound/me", fields);
+    assert.equal(bound.state, "unproven", bound.reason);
+    assert.match(bound.reason, /served neither the victim's page nor its marker/);
     // A session that is only a random identifier gives nothing to rewrite.
     const opaque = await forge("/display/me", env((name) => `sid=${name === "ana" ? "sid-a-91c2" : "sid-b-44e7"}`));
     assert.equal(opaque.state, "unproven", opaque.reason);

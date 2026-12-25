@@ -1,7 +1,8 @@
 // Forged session cookie oracle for the exploration layer (explore.session-forge).
 //
-// A session cookie that carries the account's name where the client can read it (plain, URL-encoded, base64) and
-// that the server follows without a signature lets any account write another's name in its own cookie. The proof
+// A session cookie that carries the account's name where the client can read it (plain, URL-encoded, base64, or
+// base64 in one field of a value of several) and that the server follows without a signature lets any account
+// write another's name in its own cookie. The proof
 // swaps the name and reads a page: it must then be the other account's page, while the same cookie with a name
 // that cannot exist is not. Everything here is pure; the validator sends the reads.
 
@@ -10,21 +11,39 @@ export interface ForgedCookie { header: string; cookie: string; coding: string; 
 const printable = (s: string): boolean => s.length > 0 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(s);
 const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const BASE64 = [["base64", /^[A-Za-z0-9+/]+={0,2}$/], ["base64url", /^[A-Za-z0-9_-]+={0,2}$/]] as const;
+// What separates the fields of a value that holds several (a name, an identifier, a role).
+const FIELD_SEPARATORS = ["&", "|", ":", ".", ","];
+
+/** The text `v` is the base64 of, by each alphabet that writes that text back to the very same `v` (a random identifier is not text), with how to write another. Pure. */
+function decoded(v: string): { kind: string; text: string; write: (t: string) => string }[] {
+  const out: { kind: string; text: string; write: (t: string) => string }[] = [];
+  for (const [kind, alphabet] of BASE64) {
+    if (v.length < 4 || !alphabet.test(v)) continue;
+    const text = Buffer.from(v, kind).toString("utf8"), raw = (t: string) => Buffer.from(t, "utf8").toString(kind);
+    // The padding is kept as the value has it: whole, stripped, or added.
+    const shape = [(b: string) => b, (b: string) => b.replace(/=+$/, ""), (b: string) => b.padEnd(Math.ceil(b.length / 4) * 4, "=")].find((f) => f(raw(text)) === v);
+    if (printable(text) && shape) out.push({ kind, text, write: (t) => shape(raw(t)) });
+  }
+  return out;
+}
+
 /**
  * The texts a cookie value carries, by each coding that reads it: as it is, as base64 or base64url when that coding
- * writes the text back to the very same value (a random identifier is not text), and the same again under URL
- * encoding. A value both base64 alphabets read is given in both: they write a new text differently. Pure.
+ * writes the text back to the very same value, each field of a value of several that is base64 on its own (the
+ * other fields are written back as they were), and the same again under URL encoding. A value both base64
+ * alphabets read is given in both: they write a new text differently. Pure.
  */
 export function readings(value: string): { coding: string; text: string; write: (t: string) => string }[] {
   const out: { coding: string; text: string; write: (t: string) => string }[] = [];
   const layer = (v: string, name: string, wrap: (s: string) => string) => {
+    const say = (what: string) => (name ? `${name}, ${what}` : what);
     out.push({ coding: name || "plain", text: v, write: wrap });
-    for (const [kind, alphabet] of [["base64", /^[A-Za-z0-9+/]+={0,2}$/], ["base64url", /^[A-Za-z0-9_-]+={0,2}$/]] as const) {
-      if (v.length < 4 || !alphabet.test(v)) continue;
-      const text = Buffer.from(v, kind).toString("utf8"), raw = (t: string) => Buffer.from(t, "utf8").toString(kind);
-      // The padding is kept as the value has it: whole, stripped, or added.
-      const shape = [(b: string) => b, (b: string) => b.replace(/=+$/, ""), (b: string) => b.padEnd(Math.ceil(b.length / 4) * 4, "=")].find((f) => f(raw(text)) === v);
-      if (printable(text) && shape) out.push({ coding: name ? `${name}, ${kind}` : kind, text, write: (t) => wrap(shape(raw(t))) });
+    for (const d of decoded(v)) out.push({ coding: say(d.kind), text: d.text, write: (t) => wrap(d.write(t)) });
+    for (const sep of FIELD_SEPARATORS) {
+      const fields = v.split(sep);
+      if (fields.length < 2 || fields.length > 8) continue;
+      fields.forEach((field, i) => { for (const d of decoded(field)) out.push({ coding: say(`field ${i + 1} of ${fields.length} split on "${sep}", ${d.kind}`), text: d.text, write: (t) => wrap(fields.map((f, k) => (k === i ? d.write(t) : f)).join(sep)) }); });
     }
   };
   layer(value, "", (s) => s);

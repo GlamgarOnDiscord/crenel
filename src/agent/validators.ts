@@ -2836,7 +2836,7 @@ const exploreSessionForgeValidator: Validator = {
     const pairs = [...from.flatMap((f, i) => (to[i] !== undefined ? [[f, to[i]!] as const] : [])), ...from.flatMap((f, i) => to.filter((_, k) => k !== i).map((t) => [f, t] as const))].filter(([f, t]) => f !== t);
     const ways: { forged: ForgedCookie; from: string; to: string }[] = [];
     for (const [f, t] of pairs) for (const forged of forgeCookies(own, f, t)) if (!ways.some((w) => w.forged.header === forged.header)) ways.push({ forged, from: f, to: t });
-    if (!ways.length) return no(`no cookie of account ${A} carries its name or id readable (as it is, URL-encoded or base64): there is nothing to rewrite. A cookie that is only a random identifier is not forged this way`);
+    if (!ways.length) return no(`no cookie of account ${A} carries its name or id readable (as it is, URL-encoded, base64, or base64 in one field of a value of several): there is nothing to rewrite. A cookie that is only a random identifier is not forged this way`);
     const page = (r: SafeResponse) => `${r.status} ${r.headers.get("location") ?? ""}\n${r.body}`;
     const withCookie = (cookie?: string) => sendAs({ url }, "anon", env, url, cookie ? { cookie } : undefined, false);
     const attackerRes = await sendAs({ url }, attacker, env, url, undefined, false), victimRes = await sendAs({ url }, victim, env, url, undefined, false);
