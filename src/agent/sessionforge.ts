@@ -83,6 +83,17 @@ export function forgeCookies(header: string, from: string, to: string): ForgedCo
   return out;
 }
 /**
+ * The cookies two accounts hold under one name whose value is a small number for each, and not the same number:
+ * what an application that numbers its accounts hands each of them. A random identifier is not a small number, and
+ * a cookie the two hold alike (a preference) names nobody. Pure.
+ */
+export function counterCookies(mine: string, theirs: string): { name: string; from: string; to: string }[] {
+  const jar = (h: string) => new Map(h.split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="); return (i > 0 ? [c.slice(0, i), c.slice(i + 1)] : [c, ""]) as [string, string]; }));
+  const small = (v: string | undefined): v is string => v !== undefined && /^\d{1,10}$/.test(v);
+  const other = jar(theirs);
+  return [...jar(mine)].flatMap(([name, from]) => { const to = other.get(name); return small(from) && small(to) && from !== to ? [{ name, from, to }] : []; });
+}
+/**
  * The same ways, one per place (a cookie, a field of it, a layer of encoding) before a second way to write the same
  * place: a caller that tries only the first few then covers every place before a second alphabet or a second name
  * of one. `ways` are in the order found, and keep it within a turn. Pure.

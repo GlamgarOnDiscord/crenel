@@ -51,7 +51,7 @@ import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } fro
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { writeLikeBrowser } from "./formtoken.js";
 import { linkedPages, shownOn } from "./published.js";
-import { byPlace, forgeCookies, forgeOracle, type ForgedCookie } from "./sessionforge.js";
+import { byPlace, counterCookies, forgeCookies, forgeOracle, type ForgedCookie } from "./sessionforge.js";
 import { looksHtml } from "./pageview.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
@@ -438,6 +438,24 @@ export interface ExploreRequest {
   as?: Actor;
   headers?: Record<string, string>;
   body?: string;
+  /** Cookies the request sets itself in the jar it is sent with: each replaces the account's own of that name, the rest of the session goes as it is. */
+  cookies?: Record<string, string>;
+}
+
+/**
+ * A Cookie header with `set` written into it: each named cookie replaces its namesake where it stands, a new one is
+ * added at the end. A value is sent as it is, but for what would end the cookie or break the header (";", a control
+ * character, anything outside Latin-1), which goes percent-encoded. Pure.
+ */
+export function withCookies(header: string | undefined, set: Record<string, string>): string {
+  const safe = (v: string) => v.replace(/[;\u0000-\u001f\u007f]|[^\u0000-\u00ff]/g, (c) => encodeURIComponent(c));
+  const pairs = (header ?? "").split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="); return (i > 0 ? [c.slice(0, i), c.slice(i + 1)] : [c, ""]) as [string, string]; });
+  for (const [name, value] of Object.entries(set)) {
+    if (!/^[^\s;=,]+$/.test(name)) continue;
+    const at = pairs.findIndex(([n]) => n === name);
+    if (at >= 0) pairs[at] = [name, safe(value)]; else pairs.push([name, safe(value)]);
+  }
+  return pairs.map(([n, v]) => `${n}=${v}`).join("; ");
 }
 
 /** Absolute http(s) URL for `url`, a path being resolved against `base`; null when it is neither. */
@@ -542,7 +560,9 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   // A login that set a cookie next to its bearer needs both: the same session carries them together.
   const cookie = actor && actor !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor], Date.now(), url, env.stagingUrl) : undefined;
   // `own` are headers a validator sets itself (never the model's): they skip the filter the model's headers go through.
-  const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
+  // A cookie the request sets itself goes into the account's jar, in place of its namesake.
+  const jar = req.cookies && Object.keys(req.cookies).length ? withCookies(cookie, req.cookies) : cookie;
+  const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(jar ? { cookie: jar } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
   // A write goes as a browser would send it: with the anti-forgery token of its form when the server asks for one.
   const res = await writeLikeBrowser({ run: env.scope, who: actor ?? "anon", url, method, headers, body: req.body, ...(env.stagingUrl ? { site: { who: actor ?? "anon", entry: env.stagingUrl } } : {}), fetchIt: (m, u, h, b, manual) => safeFetch(u, env.scope, { method: m, headers: h, body: b, maxBytes: 512 * 1024, ...(followRedirects && !manual ? {} : { followRedirects: false }) }) });
@@ -1003,7 +1023,9 @@ const publishedNote = (owner: string, seen: { at?: string; unread?: string }): s
 
 /** Put `value` into `param` of a request, in the query string, the form body, or a
  * JSON body (so JSON REST endpoints receive the candidate too). Pure, tested. */
-export function injectParam(base: ExploreRequest, param: string, value: string, where: "query" | "body" | "json" | "path"): ExploreRequest {
+export function injectParam(base: ExploreRequest, param: string, value: string, where: "query" | "body" | "json" | "path" | "cookie"): ExploreRequest {
+  // cookie: the value is the cookie of that name, in the jar of the account the request is sent as.
+  if (where === "cookie") return { ...base, method: base.method ?? "GET", cookies: { ...(base.cookies ?? {}), [param]: value } };
   // path: the value replaces the literal __INJECT__ in the URL path, percent-encoded as one segment.
   if (where === "path") return { ...base, url: base.url.replace(/__INJECT__/g, encodeURIComponent(value)), method: base.method ?? "GET" };
   if (where === "json") {
@@ -1088,11 +1110,18 @@ const exploreInjectionValidator: Validator = {
     // So does one whose query carries it with no parameter named: the value goes at that place, which may be the
     // NAME of a parameter ("sort[__INJECT__]=1") and not its value.
     const inPath = !gql && (d.url.split("?")[0]!.includes("__INJECT__") || (!hasParam && !template && sentUrl.includes("__INJECT__")));
-    const where: "query" | "body" | "json" | "path" = inPath ? "path" : d.where === "body" ? "body" : d.where === "json" ? "json" : "query";
-    const baseVal = typeof d.value === "string" && d.value ? d.value : "1";
+    const where: "query" | "body" | "json" | "path" | "cookie" = inPath ? "path" : d.where === "body" ? "body" : d.where === "json" ? "json" : d.where === "cookie" && hasParam && !gql ? "cookie" : "query";
+    // The reference value of a cookie is the one the account holds under that name, when it holds one.
+    const heldCookie = (): string | undefined => {
+      const a = parseActor(d.as);
+      const h = a && a !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[a], Date.now(), url0, env.stagingUrl) : undefined;
+      return h?.split(";").map((c) => c.trim()).find((c) => c.startsWith(`${d.param as string}=`))?.slice((d.param as string).length + 1) || undefined;
+    };
+    if (where === "cookie") { const a = parseActor(d.as); if (a && a !== "anon") await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl); }
+    const baseVal = typeof d.value === "string" && d.value ? d.value : (where === "cookie" ? heldCookie() : undefined) ?? "1";
     const pname = hasParam ? d.param as string : gql ? "gql-arg" : inPath ? (d.url.split("?")[0]!.includes("__INJECT__") ? "path-segment" : "the placeholder in the query") : (/"([^"]{1,60})"\s*:\s*"__INJECT__"/.exec(template ?? "")?.[1] ?? "__INJECT__");
     const actor = parseActor(d.as);
-    const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "query" || where === "path" ? "GET" : "POST"), as: actor, body: where !== "query" && where !== "path" && typeof d.body === "string" ? d.body : undefined };
+    const base: ExploreRequest = { url: d.url, method: typeof d.method === "string" ? d.method : (where === "query" || where === "path" || where === "cookie" ? "GET" : "POST"), as: actor, body: where !== "query" && where !== "path" && typeof d.body === "string" ? d.body : undefined };
     const breaker = probeBreaker(pname);
     const send: typeof sendAs = (...args) => breaker.run(() => sendAs(...args));
     const imp0 = `crenel-${nonce(pname)}`;
@@ -1121,7 +1150,9 @@ const exploreInjectionValidator: Validator = {
     // detail.kind names one family of probes: only its probes are sent, for a fraction of the requests. The oracles
     // decide as they do without it; a wrong kind proves nothing, it never proves more.
     const kind = typeof d.kind === "string" && (INJECTION_KINDS as readonly string[]).includes(d.kind) ? d.kind as InjectionKind : null;
-    const want = (...k: InjectionKind[]) => !kind || k.includes(kind);
+    // A value in a cookie of the client's own is one only that client sends: markup it brings back runs in the
+    // browser that sent it and in no other, so the reflection probes are not sent there.
+    const want = (...k: InjectionKind[]) => (!kind || k.includes(kind)) && !(where === "cookie" && k.length === 1 && k[0] === "xss");
 
     // A page that changes by itself (a form token issued at every response, a clock) never answers twice the same:
     // before any family that compares answers, the baseline is asked twice, and what differs between the two without
@@ -2952,7 +2983,8 @@ const exploreSessionForgeValidator: Validator = {
     await ensureSessions(accounts, env.scope, env.stagingUrl);
     const own = sessionCookie(accounts?.[attacker], Date.now(), url, env.stagingUrl);
     if (!own) return no(`account ${A}'s session is not a cookie: there is none to rewrite (a signed token is explore.jwt-forge's)`);
-    if (!sessionCookie(accounts?.[victim], Date.now(), url, env.stagingUrl)) return no(`account ${B}'s session is not a cookie: its own page cannot be read to compare`);
+    const theirs = sessionCookie(accounts?.[victim], Date.now(), url, env.stagingUrl);
+    if (!theirs) return no(`account ${B}'s session is not a cookie: its own page cannot be read to compare`);
     // What each account is known by: its login name, then its ids. A name is first tried against the one in the
     // same place (login name for login name), then against the others; each way to write it is tried, four at most.
     const names = (x: Actor): string[] => { const spec = accounts?.[x]?.login, u = spec?.usernameEnv ? process.env[spec.usernameEnv] : spec?.username; return [...new Set([...(u ? [u] : []), ...actorIds(env.options, x)])]; };
@@ -2960,6 +2992,9 @@ const exploreSessionForgeValidator: Validator = {
     const pairs = [...from.flatMap((f, i) => (to[i] !== undefined ? [[f, to[i]!] as const] : [])), ...from.flatMap((f, i) => to.filter((_, k) => k !== i).map((t) => [f, t] as const))].filter(([f, t]) => f !== t);
     const ways: { forged: ForgedCookie; from: string; to: string }[] = [];
     for (const [f, t] of pairs) for (const forged of forgeCookies(own, f, t)) if (!ways.some((w) => w.forged.header === forged.header)) ways.push({ forged, from: f, to: t });
+    // A cookie both accounts hold under one name, a small number for each and not the same: the number the
+    // application gave each account, whatever the config says of their ids. It is rewritten in that cookie only.
+    for (const c of counterCookies(own, theirs)) for (const forged of forgeCookies(own, c.from, c.to)) if (forged.cookie === c.name && forged.coding === "plain" && !ways.some((w) => w.forged.header === forged.header)) ways.push({ forged, from: c.from, to: c.to });
     if (!ways.length) return no(`no cookie of account ${A} carries its name or id readable (as it is, URL-encoded, base64, or base64 in one field of a value of several): there is nothing to rewrite. A cookie that is only a random identifier is not forged this way`);
     const page = (r: SafeResponse) => `${r.status} ${r.headers.get("location") ?? ""}\n${r.body}`;
     const withCookie = (cookie?: string) => sendAs({ url }, "anon", env, url, cookie ? { cookie } : undefined, false);

@@ -306,7 +306,7 @@ test("login: a form refused without the anti-forgery token of its page is sent a
     const dj = await login(ctx(), { url: "/dj/login", username: "ana", passwordEnv: "T_PW", format: "form" }, env);
     assert.match(dj.cookie ?? "", /sessionid=dj-ana/);
     assert.match(dj.cookie ?? "", /csrftoken=rotated/);
-    assert.deepEqual(hits.splice(0), ["POST /dj/login", "GET /dj/login", "POST /dj/login"], "one refusal, one read of the page, one more form");
+    assert.deepEqual(hits.splice(0), ["POST /dj/login", "GET /dj/login", "POST /dj/login", "GET /dj/home"], "one refusal, one read of the page, one more form, then the page the login leads to");
     // A wrong password is no session: the page answers 200 with nothing but the cookie the form carried, and a
     // wrong password sent from another page is answered the same.
     const c = ctx(), bad = await loginAttempt(c, { url: "/dj/login", username: "ana", passwordEnv: "T_BAD", format: "form" }, "ana", "wrong");
@@ -349,16 +349,54 @@ test("login: a form served on another page than the address it posts to is found
   try {
     const c = ctx(), ana = await login(c, { ...spec, username: "ana" }, env);
     assert.match(ana.cookie ?? "", /auth=rs-ana/);
-    assert.deepEqual(hits, ["POST /rs/sessions", "GET /rs/sessions", "GET /", "GET /dj/login", "GET /rs/login", "GET /", "GET /rs/login", "POST /rs/sessions"], "the refusal, the route's own page, the site read from its entry page, the way to the form walked afresh, the form again");
+    assert.deepEqual(hits, ["POST /rs/sessions", "GET /rs/sessions", "GET /", "GET /dj/login", "GET /rs/login", "GET /", "GET /rs/login", "POST /rs/sessions", "GET /rs/home"], "the refusal, the route's own page, the site read from its entry page, the way to the form walked afresh, the form again, then the page the login leads to");
     // The second account walks to the form for itself, from the entry page, and the other pages of the site are not
     // read again. Its token and its session are its own.
     hits.splice(0);
     const bob = await login(c, { ...spec, username: "bob", passwordEnv: "T_PW_B" }, env);
     assert.match(bob.cookie ?? "", /auth=rs-bob/);
-    assert.deepEqual(hits, ["POST /rs/sessions", "GET /rs/sessions", "GET /", "GET /rs/login", "POST /rs/sessions"]);
+    assert.deepEqual(hits, ["POST /rs/sessions", "GET /rs/sessions", "GET /", "GET /rs/login", "POST /rs/sessions", "GET /rs/home"]);
     const csrf = (cookie: string | undefined) => /rs_csrf=(rs\d+z2+)/.exec(cookie ?? "")?.[1];
     assert.ok(csrf(ana.cookie) && csrf(bob.cookie) && csrf(ana.cookie) !== csrf(bob.cookie), "each account sent the token of its own read of the form");
     // A wrong password is still no session.
     await assert.rejects(login(ctx(), { ...spec, username: "ana", passwordEnv: "T_BAD" }, env));
   } finally { srv.close(); }
+});
+
+test("login: the cookies of the page a login leads to join the session, as in a browser", async () => {
+  const gets: string[] = [];
+  const server: Server = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x"), cookie = req.headers.cookie ?? "";
+    let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => {
+      if (req.method === "POST") {
+        const f = new URLSearchParams(raw), ok = f.get("password") === "pw-ana";
+        if (u.pathname === "/login") { res.writeHead(ok ? 302 : 200, ok ? { location: "/welcome", "set-cookie": "sid=s-ana-0123456789abcdef; Path=/; HttpOnly" } : {}); return res.end(ok ? "" : "wrong"); }
+        if (u.pathname === "/api/login") { res.writeHead(ok ? 200 : 401, { "content-type": "application/json", ...(ok ? { "set-cookie": "sid=s-ana-0123456789abcdef; Path=/" } : {}) }); return res.end("{}"); }
+        if (u.pathname === "/sso/login") { res.writeHead(ok ? 302 : 200, ok ? { location: "http://elsewhere.invalid/landing", "set-cookie": "sid=s-ana-0123456789abcdef; Path=/" } : {}); return res.end(""); }
+      }
+      gets.push(`${u.pathname} ${cookie}`);
+      // The page after the login sends the browser on, and each page sets something the application later expects.
+      if (u.pathname === "/welcome") { res.writeHead(302, { location: "/home", "set-cookie": "seen=1; Path=/" }); return res.end(); }
+      if (u.pathname === "/home") { res.writeHead(200, { "set-cookie": ["lang=fr; Path=/", "sid=s-ana-rotated-0123456789; Path=/", "promo=x; Max-Age=0"] }); return res.end("<h1>home</h1>"); }
+      res.writeHead(404); res.end();
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const ctx = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: "/tmp", stagingUrl: base, options: {}, log: () => {} } as unknown as CheckContext;
+  const spec = (url: string) => ({ url, username: "ana", passwordEnv: "T_PW", format: "form" as const });
+  try {
+    const s = await login(ctx, spec("/login"), { T_PW: "pw-ana" });
+    const jar = new Map((s.cookie ?? "").split("; ").map((c) => c.split("=") as [string, string]));
+    assert.deepEqual([...jar.keys()].sort(), ["lang", "seen", "sid"], s.cookie);
+    assert.equal(jar.get("sid"), "s-ana-rotated-0123456789", "a session the landing page renews is the one kept");
+    assert.deepEqual(gets.map((g) => g.split(" ")[0]), ["/welcome", "/home"], "the redirect is followed, two pages at most, each read once");
+    assert.match(gets[1]!, /sid=s-ana-0123456789abcdef/); assert.match(gets[1]!, /seen=1/);
+    // A login that answers without a redirect is left as it is: nothing more is read.
+    gets.length = 0;
+    assert.equal((await login(ctx, spec("/api/login"), { T_PW: "pw-ana" })).cookie, "sid=s-ana-0123456789abcdef");
+    // A redirect to another origin is not followed.
+    assert.equal((await login(ctx, spec("/sso/login"), { T_PW: "pw-ana" })).cookie, "sid=s-ana-0123456789abcdef");
+    assert.deepEqual(gets, []);
+  } finally { await new Promise<void>((r) => server.close(() => r())); }
 });
