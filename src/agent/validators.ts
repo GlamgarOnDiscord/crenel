@@ -41,7 +41,7 @@ import { signupControls, signupPrivOracle } from "./signup.js";
 import { bflaOracle } from "./bfla.js";
 import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, typedLike, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
-import { stackTrace, traceOracle } from "./trace.js";
+import { ownIdentifier, stackTrace, traceOracle } from "./trace.js";
 import { ADDRESS_HEADERS, bypassOracle, throttled, type ThrottleResp } from "./throttle.js";
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
@@ -2763,11 +2763,14 @@ const exploreErrorDisclosureValidator: Validator = {
     const parent = (x: URL) => x.origin + x.pathname.replace(/\/+$/, "").replace(/\/[^/]*$/, "/");
     // The same request with another body is the same route by construction.
     let sameRoute = sameBodyRoute || (!withBody && typeof d.control === "string" && U.origin === Cn.origin && U.pathname === Cn.pathname && U.search !== Cn.search);
-    if (!sameRoute && !withBody && probe.status < 400 && typeof d.control === "string" && parent(U) === parent(Cn) && parent(U) !== U.origin + "/") {
-      const own = parent(U) + `crenel-${nonce("t")}` + (U.pathname.endsWith("/") ? "/" : "") + U.search;
-      try { sameRoute = !!stackTrace((await read(own)).body); } catch { /* stays unproven */ }
+    let asked: { id: string; status: number } | undefined;
+    if (!sameRoute && !withBody && probe.status < 400 && typeof d.control === "string" && parent(U) === parent(Cn) && parent(U) !== U.origin + "/" && stackTrace(probe.body)) {
+      // Written as the identifier that failed is (ownIdentifier): a route that reads only such ones answers the rest 404.
+      const last = U.pathname.replace(/\/+$/, "").split("/").pop() ?? "";
+      const id = ownIdentifier((() => { try { return decodeURIComponent(last); } catch { return last; } })(), nonce("t"));
+      try { const r = await read(parent(U) + id + (U.pathname.endsWith("/") ? "/" : "") + U.search); sameRoute = !!stackTrace(r.body); if (!sameRoute) asked = { id, status: r.status }; } catch { /* stays unproven */ }
     }
-    const v = traceOracle({ probe, control: ctl, sent: `${method} ${url}\n${(() => { try { return decodeURIComponent(url); } catch { return ""; } })()}${withBody ? `\n${d.body as string}` : ""}`, sameRoute });
+    const v = traceOracle({ probe, control: ctl, sent: `${method} ${url}\n${(() => { try { return decodeURIComponent(url); } catch { return ""; } })()}${withBody ? `\n${d.body as string}` : ""}`, sameRoute, ...(asked ? { own: asked } : {}) });
     if (v.verdict !== "proven") return no(v.reason);
     return { claimId: claim.id, state: "proven", validator: this.name, reason: `${v.hit?.diagnostic ? "Error detail" : "Stack trace"} disclosed at ${pathOnly(url)}: ${v.reason}`, evidence: { request: `${method} ${pathOnly(url)}${withBody ? ` (${excerpt(d.body as string, 120)})` : ""}`, response: `HTTP ${probe.status}\n${excerpt(probe.body)}`, sha256: sha(probe.body), control: `${sameBodyRoute ? `${method} ${pathOnly(url)} with a well-formed body` : `GET ${pathOnly(control)}`} -> HTTP ${ctl!.status}, no trace; frame: ${v.hit!.sample}` }, ceiling: "low" };
   },

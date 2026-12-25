@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { stackTrace, traceOracle } from "./trace.js";
+import { ownIdentifier, stackTrace, traceOracle } from "./trace.js";
 
 const PY = `Traceback (most recent call last):\n  File "/srv/app/shop/views.py", line 32, in detail\n    item = Item.objects.get(sku=sku)\n  File "/usr/lib/python3/site-packages/orm/query.py", line 380, in get\n    raise self.model.DoesNotExist\nshop.models.DoesNotExist: Item matching query does not exist.`;
 const JAVA = `java.lang.NullPointerException: name\n\tat com.acme.billing.InvoiceService.find(InvoiceService.java:88)\n\tat com.acme.web.InvoiceController.get(InvoiceController.java:41)\n\tat sun.reflect.NativeMethodAccessorImpl.invoke0(Native Method)`;
@@ -68,3 +68,23 @@ test("trace: a PHP diagnostic is named as one, not as a stack trace", () => {
   assert.doesNotMatch(v.reason, /stack trace/);
 });
 
+
+test("the identifier of the validator's own is written as the one that failed is, and keeps its random part", () => {
+  assert.equal(ownIdentifier("zz", "cr0a1b2c3d4e"), "crenelcr0a1b2c3d4e");
+  assert.equal(ownIdentifier("no-such-item", "cr0a1b2c3d4e"), "crenel-cr0a1b2c3d4e");
+  assert.equal(ownIdentifier("A", "cr0a1b2c3d4e"), "CRENELCR0A1B2C3D4E", "capitals alone: a route that reads only capitals");
+  assert.equal(ownIdentifier("978-X", "cr0a1b2c3d4e"), "CRENEL-CR0A1B2C3D4E");
+  assert.equal(ownIdentifier("Ab1", "cr0a1b2c3d4e"), "crenelcr0a1b2c3d4e", "mixed case is left as it is");
+  const n = ownIdentifier("999999", "cr0a1b2c3d4e");
+  assert.match(n, /^[1-9][0-9]{8,}$/, "digits alone: a number, never shorter than nine digits");
+  assert.notEqual(n, ownIdentifier("999999", "cr9f8e7d6c5b"), "two random parts give two numbers");
+});
+
+test("a trace served with a success status on a route that does not fail on the validator's own identifier says so", () => {
+  const body = `Traceback (most recent call last):\n  File "/srv/app/views.py", line 3, in show\n    raise KeyError(k)\nKeyError: 'k'`;
+  const v = traceOracle({ probe: { status: 200, body }, control: { status: 200, body: "ok" }, sent: "GET /kb/tracing", sameRoute: false, own: { id: "crenelcr0a1b2c3d4e", status: 404 } });
+  assert.equal(v.verdict, "denied");
+  assert.match(v.reason, /"crenelcr0a1b2c3d4e"\), the route answers HTTP 404 without a trace/);
+  assert.doesNotMatch(v.reason, /give detail\.control/, "the control was given: asking for it again sends the same claim back");
+  assert.match(traceOracle({ probe: { status: 200, body }, control: { status: 200, body: "ok" }, sent: "GET /kb/tracing", sameRoute: false }).reason, /give detail\.control/);
+});

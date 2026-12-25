@@ -990,7 +990,7 @@ const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unkno
 };
 // The whole injection sweep sends 54 to 59 requests on a page that proves nothing (measured on query, form and JSON
 // parameters, on pages that echo the value and pages that do not).
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 60, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 16, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 10, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12, "signup-privilege": 26, upload: 36 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 60, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 16, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 10, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 3, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12, "signup-privilege": 26, upload: 36 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 /** What the gate is shown for a claim's own addresses, in the order claimUrls lists them: the first is the write,
