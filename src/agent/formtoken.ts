@@ -66,6 +66,34 @@ export function formPlaces(html: string, page: string): string[] {
   return out;
 }
 
+/** Where the value of each member of a JSON object stands in its text (the object's own members, not those of an
+ *  object inside it). The text is known to parse as an object. Pure. */
+function topMembers(text: string): { key: string; from: number; to: number }[] {
+  const out: { key: string; from: number; to: number }[] = [];
+  const str = (i: number): number => { for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++; return i + 1; };
+  const ws = (i: number): number => { while (/\s/.test(text[i] ?? "")) i++; return i; };
+  let i = ws(0) + 1;
+  for (;;) {
+    i = ws(i);
+    if (text[i] !== '"') return out;
+    const k = i; i = str(i);
+    let key: string;
+    try { key = JSON.parse(text.slice(k, i)) as string; } catch { return out; }
+    i = ws(ws(i) + 1);
+    const from = i;
+    for (let depth = 0; i < text.length; i++) {
+      const c = text[i]!;
+      if (c === '"') { i = str(i) - 1; continue; }
+      if (c === "{" || c === "[") depth++;
+      else if (c === "}" || c === "]") { if (!depth) break; depth--; }
+      else if (c === "," && !depth) break;
+    }
+    out.push({ key, from, to: from + text.slice(from, i).trimEnd().length });
+    if (text[i] !== ",") return out;
+    i++;
+  }
+}
+
 /** The body with the token fields it does not already set. With `replace`, a field the body sets to another value
  *  takes the page's: a token copied from a page read earlier is stale, and a browser sends the one its form holds
  *  now. Form-encoded and multipart bodies, and a JSON body that is an object (the field goes next to its other
@@ -82,7 +110,8 @@ export function withFormTokens(body: string | undefined, contentType: string | u
     if (!b || body === undefined) return null;
     let out = body;
     // A part the body already holds under that name: its value, up to the next boundary.
-    const part = (n: string) => new RegExp(`(name="${esc(n)}"\\r\\n\\r\\n)([\\s\\S]*?)(?=\\r\\n--${esc(b)})`);
+    // Its headers run to the blank line: a part may declare a type or an encoding after its name.
+    const part = (n: string) => new RegExp(`(name="${esc(n)}"[^\\r\\n]*(?:\\r\\n[^\\r\\n]+)*\\r\\n\\r\\n)([\\s\\S]*?)(?=\\r\\n--${esc(b)})`);
     if (replace) for (const n of names) out = out.replace(part(n), (_m, head: string) => head + fields[n]!);
     const end = out.lastIndexOf(`--${b}--`);
     if (end < 0) return null;
@@ -98,9 +127,13 @@ export function withFormTokens(body: string | undefined, contentType: string | u
     const stale = replace ? names.filter((n) => Object.hasOwn(rec, n) && rec[n] !== fields[n]) : [];
     const missing = names.filter((n) => !Object.hasOwn(rec, n));
     if (!stale.length && !missing.length) return null;
-    // A member to add goes before the closing brace: what the request wrote (its numbers, its key order) stays as sent.
-    // Only a stale value makes the object be written again.
-    const text = stale.length ? JSON.stringify({ ...rec, ...Object.fromEntries(stale.map((n) => [n, fields[n]])) }) : (body ?? "").trimEnd();
+    // What the request wrote (its numbers, its key order, a key written twice) stays as sent: a stale value is
+    // replaced where it stands, and a member to add goes before the closing brace.
+    let text = (body ?? "").trimEnd();
+    if (stale.length) {
+      const spans = topMembers(text).filter((m) => stale.includes(m.key)).sort((x, y) => y.from - x.from);
+      for (const m of spans) text = text.slice(0, m.from) + JSON.stringify(fields[m.key]) + text.slice(m.to);
+    }
     if (!missing.length) return text;
     const add = missing.map((n) => `${JSON.stringify(n)}:${JSON.stringify(fields[n])}`).join(",");
     return `${text.slice(0, -1).trimEnd()}${Object.keys(rec).length ? "," : ""}${add}}`;
@@ -211,7 +244,7 @@ export async function sendWithFormTokens<R extends Answer>(o: {
 }): Promise<R> {
   let map = learned.get(o.run);
   if (!map) learned.set(o.run, (map = new Map()));
-  // `fresh`: the tokens were just read from the page, so they replace one the request carries under the same name.
+  // `fresh`: the request was refused and the tokens were read again, so they replace one it carries under the same name.
   const dress = (t: FormTokens | null | undefined, fresh = false) => {
     const body = t ? withFormTokens(o.body, o.contentType, t.fields, o.method, fresh) ?? o.body : o.body;
     // A body this added to a request that declared no type is a form: say so, or the server does not read it.
@@ -249,9 +282,12 @@ export async function sendWithFormTokens<R extends Answer>(o: {
   if (st && (st.tokens === null || st.strikes >= 2)) { const d = dress(st.tokens); return o.send(d.body, d.headers, d.cookie); }
   // Tokens that change at every read are read before the write, not after its refusal.
   if (st?.rotating) { const t = await read(); if (t) st.tokens = { ...t, cookie: t.cookie ?? st.tokens?.cookie }; }
-  const first = dress(st?.tokens, !!st?.rotating);
+  const first = dress(st?.tokens);
   const res = await o.send(first.body, first.headers, first.cookie);
-  if (!forgeryRefusal(res.status) || st?.rotating) return res;
+  if (!forgeryRefusal(res.status)) return res;
+  // Tokens read just before this write were the freshest there are: a refusal is not theirs to lift, unless the
+  // request carried its own under the same name and that one went instead.
+  if (st?.rotating && dress(st.tokens, true).body === first.body) return res;
   const fresh = await read();
   if (!fresh) { if (!st) map.set(o.key, { tokens: null, strikes: 0 }); return res; }
   const next = dress(fresh, true);

@@ -455,6 +455,7 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
     if (req.method === "GET" && u.pathname === "/guarded") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<form method="post" action="/guarded"><input type="hidden" name="_tok" value="kJ8s2LmQ9xVbN4tR7wYz1AcE"><textarea name="text"></textarea></form>`); return; }
     if (req.method === "POST" && u.pathname === "/guarded") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); if (p.get("_tok") !== "kJ8s2LmQ9xVbN4tR7wYz1AcE") { res.writeHead(419); res.end("expired"); return; } stored=p.get("text")??""; res.writeHead(200); res.end("saved"); }); return; }
     if (req.method === "POST" && u.pathname === "/closed") { req.resume(); res.writeHead(403); res.end("no"); return; }
+    if (req.method === "POST" && u.pathname === "/failing") { req.resume(); res.writeHead(500); res.end("error"); return; }
     if (u.pathname === "/wall") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored}</div>`); return; }       // unescaped
     if (u.pathname === "/wall-safe") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored.replace(/</g,"&lt;")}</div>`); return; } // escaped
     res.writeHead(404); res.end();
@@ -485,8 +486,12 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
     stored = "";
     const closed = await validateClaim({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/closed", storeParam: "text", storeWhere: "body", retrieveUrl: "/wall" } }, env);
     assert.equal(closed.state, "unproven");
-    assert.match(closed.reason, /^the store request was refused \(HTTP 403\) and its marker is not at \/wall: nothing was stored/);
+    assert.match(closed.reason, /^the server refused the store request \(HTTP 403\) and its marker is not at \/wall: the page was not tested/);
     assert.doesNotMatch(closed.reason, /stays in the record/);
+    // A server error is not a refusal: the record may have been written before it failed, so the probe is still named.
+    const failed = await validateClaim({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/failing", storeParam: "text", storeWhere: "body", retrieveUrl: "/wall" } }, env);
+    assert.equal(failed.state, "unproven");
+    assert.match(failed.reason, /stays in the record/);
     stored = "";
     const q = (extra: Record<string, unknown>): Claim => ({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/product-q", storeParam: "description", storeWhere: "query", storeMethod: "GET", retrieveUrl: "/wall", ...extra } });
     assert.equal((await validateClaim(q({}), env)).state, "unproven");
