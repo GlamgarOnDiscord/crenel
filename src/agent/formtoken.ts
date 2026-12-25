@@ -4,6 +4,7 @@
 // generic, by the shape of the value (a hidden field holding a long opaque token), never by a framework's name.
 
 import { linkedPages } from "./published.js";
+import { cookieFor } from "./csrf.js";
 
 const attr = (tag: string, name: string): string | undefined => {
   const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i").exec(tag);
@@ -96,7 +97,7 @@ export function withFormTokens(body: string | undefined, contentType: string | u
 export const forgeryRefusal = (status: number): boolean => status === 403 || status === 419 || status === 422;
 
 interface Answer { status: number; body: string }
-interface Page extends Answer { /** The name=value pairs of the cookies the page set. */ cookies?: string[]; /** Where the answer came from, once redirects were followed. */ url?: string; /** Where an unfollowed redirect points. */ to?: string }
+interface Page extends Answer { /** The Set-Cookie lines of the answer (or bare name=value pairs). */ cookies?: string[]; /** Where the answer came from, once redirects were followed. */ url?: string; /** Where an unfollowed redirect points. */ to?: string }
 /** The site a write belongs to, as one kind of reader browses it: `who` names the reader (a visitor, an account),
  *  `entry` is the page it starts from. Readers that see the same pages share a name: the pages are read once for all. */
 export interface Site { who: string; entry: string }
@@ -104,23 +105,35 @@ export interface Site { who: string; entry: string }
 const formsSeen = new WeakMap<object, Map<string, Promise<Map<string, string>>>>();
 const sameOrigin = (a: string, b: string): boolean => { try { return new URL(a).origin === new URL(b).origin; } catch { return false; } };
 
-const pairs = (set: string[] | undefined): string[] => (set ?? []).map((c) => c.split(";")[0]!.trim()).filter((c) => /^[^=\s]+=/.test(c));
-/** The cookies a browser holds after an answer: those it held, each replaced by the answer's own of that name. */
-const held = (jar: string, set: string[] | undefined): string => {
-  const m = new Map<string, string>();
-  for (const c of [...jar.split(";").map((x) => x.trim()).filter(Boolean), ...pairs(set)]) { const i = c.indexOf("="); if (i > 0) m.set(c.slice(0, i), c.slice(i + 1)); }
-  return [...m].map(([k, v]) => `${k}=${v}`).join("; ");
-};
-/** A page of the site as a browser reaches it: the site's own redirects followed (three at most), the cookies set on
- *  the way kept and sent on. `left` is how many reads may still be made: each one counts, a redirect hop included. */
-async function walk(page: (url: string, cookie?: string) => Promise<Page>, origin: string, url: string, jar: string, left: { n: number }): Promise<{ body: string; at: string; jar: string } | undefined> {
+/** What a browser was told on its way: each Set-Cookie line, and the address that answered with it. */
+export type Told = { line: string; from: string }[];
+/** The Cookie header a browser that was told this sends to `to`: each cookie where it applies (its host or Domain,
+ *  its Path, Secure), the last line of a name, host and path standing, a line that deletes taking it away. Pure. */
+export function cookiesTo(told: Told, to: string, now = Date.now()): string {
+  const jar = new Map<string, { name: string; value: string; path: string }>();
+  let dst: URL;
+  try { dst = new URL(to); } catch { return ""; }
+  for (const t of told) {
+    let c: ReturnType<typeof cookieFor>;
+    try { c = cookieFor(t.line, new URL(t.from), dst, now); } catch { continue; }
+    if (!c || c.dropped) continue;
+    if (c.gone) jar.delete(c.slot); else if (!c.off) jar.set(c.slot, { name: c.name, value: c.value, path: c.path });
+  }
+  return [...jar.values()].sort((a, b) => b.path.length - a.path.length).map((c) => `${c.name}=${c.value}`).join("; ");
+}
+type Read = (url: string, cookie?: string, manual?: boolean) => Promise<Page>;
+/** A page of the site as a browser reaches it: the site's own redirects followed one hop at a time (three at most),
+ *  what each answer set kept and sent on where it applies. `left` is how many reads may still be made: each one
+ *  counts, a redirect hop included. A redirect to another origin is not followed. */
+async function walk(page: Read, origin: string, url: string, told: Told, left: { n: number }): Promise<{ body: string; at: string; told: Told } | undefined> {
   try {
+    told = [...told];
     for (let hop = 0, at = url; hop < 4 && left.n > 0; hop++) {
       left.n--;
-      const p = await page(at, jar || undefined), where = p.url && sameOrigin(p.url, origin) ? p.url : at;
-      jar = held(jar, p.cookies);
+      const p = await page(at, cookiesTo(told, at) || undefined, true), where = p.url && sameOrigin(p.url, origin) ? p.url : at;
+      for (const line of p.cookies ?? []) told.push({ line, from: where });
       if (p.status >= 300 && p.status < 400 && p.to) { const next = new URL(p.to, where).toString(); if (!sameOrigin(next, origin)) return undefined; at = next; continue; }
-      return p.status >= 400 || (p.url !== undefined && !sameOrigin(p.url, origin)) ? undefined : { body: p.body, at: where, jar };
+      return p.status >= 400 || (p.url !== undefined && !sameOrigin(p.url, origin)) ? undefined : { body: p.body, at: where, told };
     }
   } catch { /* unread */ }
   return undefined;
@@ -130,7 +143,7 @@ async function walk(page: (url: string, cookie?: string) => Promise<Page>, origi
  *  that posts to a sessions route). A browser gets there from the entry page: that page and the pages it links to
  *  (one link away, no further) are read once per kind of reader, sixteen reads at most with their redirects, and
  *  each token-carrying form is filed under the place it posts to. */
-function formPages(run: object, site: Site, page: (url: string, cookie?: string) => Promise<Page>): Promise<Map<string, string>> {
+function formPages(run: object, site: Site, page: Read): Promise<Map<string, string>> {
   let per = formsSeen.get(run);
   if (!per) formsSeen.set(run, (per = new Map()));
   let origin: string;
@@ -140,10 +153,10 @@ function formPages(run: object, site: Site, page: (url: string, cookie?: string)
   if (!seen) per.set(k, (seen = (async () => {
     const found = new Map<string, string>(), left = { n: 16 };
     const file = (p: { body: string; at: string }) => { for (const place of formPlaces(p.body, p.at)) if (!found.has(place)) found.set(place, p.at); };
-    const entry = await walk(page, origin, site.entry, "", left);
+    const entry = await walk(page, origin, site.entry, [], left);
     if (!entry) return found;
     file(entry);
-    for (const u of linkedPages(entry.body, entry.at)) { if (left.n <= 0) break; const p = await walk(page, origin, u, entry.jar, left); if (p) file(p); }
+    for (const u of linkedPages(entry.body, entry.at)) { if (left.n <= 0) break; const p = await walk(page, origin, u, entry.told, left); if (p) file(p); }
     return found;
   })()));
   return seen;
@@ -163,8 +176,9 @@ const sameTokens = (a: FormTokens, b: FormTokens) => JSON.stringify([a.fields, a
 export async function sendWithFormTokens<R extends Answer>(o: {
   run: object; key: string; url: string; method?: string; referer?: string; body: string | undefined; contentType: string | undefined;
   send: (body: string | undefined, headers: Record<string, string>, cookie: string | undefined) => Promise<R>;
-  /** Reads a page with the same session, and with `cookie` when given: what a browser picked up on its way there. */
-  page: (url: string, cookie?: string) => Promise<Page>;
+  /** Reads a page with the same session, and with `cookie` when given: what a browser picked up on its way there.
+   *  With `manual`, a redirect is answered as it is (its status, and where it points), not followed. */
+  page: Read;
   site?: Site;
 }): Promise<R> {
   let map = learned.get(o.run);
@@ -193,12 +207,13 @@ export async function sendWithFormTokens<R extends Answer>(o: {
       const origin = new URL(o.url).origin, want = placeOf(o.url);
       const from = (await formPages(o.run, o.site, o.page)).get(want);
       if (!from) return null;
-      const left = { n: 6 }, entry = await walk(o.page, origin, o.site.entry, "", left);
-      const p = entry && entry.at === from ? entry : await walk(o.page, origin, from, entry?.jar ?? "", left);
+      const left = { n: 6 }, entry = await walk(o.page, origin, o.site.entry, [], left);
+      const p = entry && entry.at === from ? entry : await walk(o.page, origin, from, entry?.told ?? [], left);
       if (!p || !formPlaces(p.body, p.at).includes(want)) return null;
       const t = formTokens(p.body, { page: p.at, to: o.url, only: true });
       if (!Object.keys(t.fields).length && !t.meta) return null;
-      return { ...t, ...(p.jar ? { cookie: p.jar } : {}) };
+      const cookie = cookiesTo(p.told, o.url);
+      return { ...t, ...(cookie ? { cookie } : {}) };
     } catch { return null; }
   };
   const st = map.get(o.key);
@@ -226,10 +241,11 @@ const header = (h: Record<string, string>, name: string): string | undefined => 
 
 /** The same, for a request about to go through a fetch: `fetchIt` sends it with the given headers and body. Reads are
  *  sent as they are. The referer counts only on the request's own origin. With `site`, a form served on another page
- *  than the one it posts to is found from the site's entry page. */
+ *  than the one it posts to is found from the site's entry page. `fetchIt` is asked with `manual` for the reads of
+ *  that walk: it then answers a redirect as it is, without following it. */
 export async function writeLikeBrowser<R extends Answer & { headers: Headers; url?: string }>(o: {
   run: object; who: string; url: string; method: string; headers: Record<string, string>; body: string | undefined; site?: Site;
-  fetchIt: (method: string, url: string, headers: Record<string, string>, body: string | undefined) => Promise<R>;
+  fetchIt: (method: string, url: string, headers: Record<string, string>, body: string | undefined, manual?: boolean) => Promise<R>;
 }): Promise<R> {
   const method = o.method.toUpperCase();
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") return o.fetchIt(method, o.url, o.headers, o.body);
@@ -250,7 +266,7 @@ export async function writeLikeBrowser<R extends Answer & { headers: Headers; ur
   return sendWithFormTokens<R>({
     run: o.run, key: `${o.who}|${u.origin}${u.pathname}`, url: o.url, method, referer, body: o.body, contentType: header(o.headers, "content-type"),
     send: (body, headers, cookie) => o.fetchIt(method, o.url, cookie ? { ...sent, ...headers, ...cookieOf(cookie) } : { ...o.headers, ...headers }, body),
-    page: async (url, cookie) => { const r = await o.fetchIt("GET", url, cookie ? { ...Object.fromEntries(Object.entries(reading).filter(([k]) => k.toLowerCase() !== "cookie")), ...cookieOf(cookie) } : reading, undefined); return { status: r.status, body: r.body, cookies: r.headers.getSetCookie?.() ?? [], ...(r.url ? { url: r.url } : {}), ...(r.headers.get("location") ? { to: r.headers.get("location")! } : {}) }; },
+    page: async (url, cookie, manual) => { const r = await o.fetchIt("GET", url, cookie ? { ...Object.fromEntries(Object.entries(reading).filter(([k]) => k.toLowerCase() !== "cookie")), ...cookieOf(cookie) } : reading, undefined, manual); return { status: r.status, body: r.body, cookies: r.headers.getSetCookie?.() ?? [], ...(r.url ? { url: r.url } : {}), ...(r.headers.get("location") ? { to: r.headers.get("location")! } : {}) }; },
     ...(o.site?.entry ? { site: o.site } : {}),
   });
 }

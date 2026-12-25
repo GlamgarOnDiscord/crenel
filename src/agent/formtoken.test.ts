@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formTokens, formPlaces, withFormTokens, sendWithFormTokens, writeLikeBrowser } from "./formtoken.js";
+import { formTokens, formPlaces, cookiesTo, withFormTokens, sendWithFormTokens, writeLikeBrowser } from "./formtoken.js";
 
 const TOK = "kJ8s2LmQ9xVbN4tR7wYz1AcE";
 const page = (tok: string) => `<form method="post"><input type="hidden" name="_tok" value="${tok}"><input type='hidden' name='blog' value='blog1.txt'><input name="q" value="abcdefghijklmnopqrstuvwx1"></form>`;
@@ -117,8 +117,27 @@ test("formPlaces: where the token-carrying forms of a page post, resolved agains
   assert.deepEqual(formTokens(html, { page: "http://x/login/", to: "http://x/plain", only: true }).fields, {}, "only the form that posts there");
 });
 
+test("cookiesTo: what a browser sends to an address after what it was told on its way", () => {
+  const told = [
+    { line: "a=1; Path=/", from: "http://x/" },
+    { line: "b=2", from: "http://x/login/form" },
+    { line: "c=3; Path=/sessions", from: "http://x/login/" },
+    { line: "d=4; Domain=other.example", from: "http://x/" },
+    { line: "e=5; Path=/; Secure", from: "http://x/" },
+    { line: "a=9; Path=/", from: "http://x/login/" },
+    { line: "f=6; Path=/", from: "http://x/" },
+    { line: "f=; Path=/; Max-Age=0", from: "http://x/login/" },
+  ];
+  // The longer path first; the last value of a name and path; no cookie of another path, of a Domain the site is
+  // not under, Secure over plain http, or deleted on the way.
+  assert.equal(cookiesTo(told, "http://x/sessions/"), "c=3; a=9");
+  assert.equal(cookiesTo(told, "http://x/login/"), "b=2; a=9");
+  assert.equal(cookiesTo(told, "https://x/sessions/"), "c=3; a=9; e=5");
+  assert.equal(cookiesTo(told, "http://y/sessions/"), "");
+});
+
 // A site whose form is served on one page and posted to another, which has no page of its own.
-function elsewhere(o: { entry: "redirects" | "links" | "nothing" | "far" | "loops"; otherForm?: boolean; cookieAt?: "entry"; meta?: boolean }) {
+function elsewhere(o: { entry: "redirects" | "links" | "nothing" | "far" | "loops"; otherForm?: boolean; cookieAt?: "entry"; meta?: boolean; hopCookie?: boolean; narrowCookie?: boolean }) {
   const seen: string[] = [];
   let n = 0;
   const form = (action: string, t: string) => `<form method="post" action="${action}"><input type="hidden" name="_tok" value="${t}"><input name="email"></form>`;
@@ -127,7 +146,8 @@ function elsewhere(o: { entry: "redirects" | "links" | "nothing" | "far" | "loop
     seen.push(`${method} ${u.pathname}`);
     const page = (b: string, status = 200, hs: Record<string, string> = {}) => ({ status, body: b, url, headers: new Headers({ "content-type": "text/html", ...hs }) });
     if (method === "GET" && u.pathname === "/") {
-      if (o.entry === "redirects") return page("", 302, { location: "/login/" });
+      // The redirect itself may set a cookie the site then expects.
+      if (o.entry === "redirects") return page("", 302, { location: "/login/", ...(o.hopCookie ? { "set-cookie": "way=in; Path=/" } : {}) });
       if (o.entry === "far") return page(`<a href="/about">About</a>`);
       if (o.entry === "loops") return page(Array.from({ length: 12 }, (_, i) => `<a href="/r${i}">r</a>`).join(""));
       if (o.entry === "nothing") return page("<p>welcome</p>");
@@ -140,10 +160,11 @@ function elsewhere(o: { entry: "redirects" | "links" | "nothing" | "far" | "loop
       // The form's token is the cookie the browser came with, when the entry page is the one that sets it.
       if (o.cookieAt === "entry") return page(form("/sessions/", /csrf=([^;]+)/.exec(cookie)?.[1] ?? `${TOK}nocookie`));
       const t = `${TOK}${++n}`;
-      return page(o.meta ? `<meta name="csrf-token" content="${t}"><form method="post" action="/sessions/"><input name="email"></form>` : form("/sessions/", t), 200, { "set-cookie": `csrf=${t}; Path=/` });
+      // A cookie with no Path belongs to the directory of the page that set it: a browser does not send it elsewhere.
+      return page(o.meta ? `<meta name="csrf-token" content="${t}"><form method="post" action="/sessions/"><input name="email"></form>` : form("/sessions/", t), 200, { "set-cookie": o.narrowCookie ? `csrf=${t}` : `csrf=${t}; Path=/` });
     }
     if (method === "GET" && u.pathname === "/sessions/") return page("Sessions Index");
-    if (method === "POST" && u.pathname === "/sessions/") { const t = o.meta ? h("x-csrf-token") : new URLSearchParams(body ?? "").get("_tok"); return t && cookie.includes(`csrf=${t}`) ? page("", 302, { location: "/home" }) : page("forgery", 403); }
+    if (method === "POST" && u.pathname === "/sessions/") { const t = o.meta ? h("x-csrf-token") : new URLSearchParams(body ?? "").get("_tok"); return t && cookie.includes(`csrf=${t}`) && (!o.hopCookie || cookie.includes("way=in")) ? page("", 302, { location: "/home" }) : page("forgery", 403); }
     if (method === "POST") return page("forbidden", 403);
     return page("not found", 404);
   };
@@ -178,6 +199,12 @@ test("writeLikeBrowser: a form served on another page than the one it posts to i
   // A page that gives scripts its token in a meta tag, over a form with no hidden field: the token goes in its header.
   const m = elsewhere({ entry: "links", meta: true });
   assert.equal((await post(m, {})).status, 302);
+  // A cookie set by the redirect that leads to the form is kept: the hop is read as it is, not followed blind.
+  const hc = elsewhere({ entry: "redirects", hopCookie: true });
+  assert.equal((await post(hc, {})).status, 302);
+  // A cookie the form's page keeps to its own directory is not sent to another address, as a browser would not.
+  const nc = elsewhere({ entry: "links", narrowCookie: true });
+  assert.equal((await post(nc, {})).status, 403);
 });
 
 test("writeLikeBrowser: a refusal no form of the site explains is left as it is, and the site is read once", async () => {

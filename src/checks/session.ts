@@ -217,9 +217,9 @@ export async function loginAttempt(ctx: CheckContext, spec: LoginSpec, username:
     // Every login starts as a visitor: where the site serves its forms is read once, each form's token by its own browser.
     ...(ctx.stagingUrl ? { site: { who: "anon", entry: ctx.stagingUrl } } : {}),
     headers: { "content-type": form ? "application/x-www-form-urlencoded" : "application/json", accept: "application/json, */*", ...(cookie ? { cookie } : {}) },
-    fetchIt: (method, url, headers, b) => {
+    fetchIt: (method, url, headers, b, manual) => {
       if (method === "POST") carried = Object.entries(headers).find(([k]) => k.toLowerCase() === "cookie")?.[1];
-      return safeFetch(url, ctx.scope, { method, body: b, headers, ...(method === "POST" ? { followRedirects: false } : {}) });
+      return safeFetch(url, ctx.scope, { method, body: b, headers, ...(method === "POST" || manual ? { followRedirects: false } : {}) });
     },
   });
   // Where the login sends the browser (path and query: /login?error=1 is not /login): on a form login, often all

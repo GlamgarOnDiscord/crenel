@@ -223,8 +223,9 @@ and once for each account whose own writes are refused. Each form that writes an
 holds a token, or stands on a page with a `meta` token, is filed under the place it
 posts to. A refused route is then given the tokens of the form that posts to it and
 of no other form, read afresh by the browser that sends the write: it walks from
-the entry page to the form's page, and the cookies set on the way go with the
-write. A form two links away from the entry page, or built by a script, is not
+the entry page to the form's page, one redirect hop at a time, and the cookies set
+on the way go with the write where a browser would send them (host or Domain, Path,
+Secure, a deletion honoured). A form two links away from the entry page, or built by a script, is not
 found. A field the request
 already sets is never replaced. Once known, a route's tokens go with every write to
 it; a token good for one write is read before each write; a route whose refusals
