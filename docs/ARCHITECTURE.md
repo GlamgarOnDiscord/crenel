@@ -184,8 +184,11 @@ The token is the declared path, else a JWT anywhere in the JSON answer, else a
 conventional key (`access_token`, `token`, ...); the cookie is what `Set-Cookie`
 sets (cleared cookies left out). A login that answers with a redirect a browser follows with a read (301, 302, 303) is
 followed the same way (on the login's own origin, two pages at most), and the
-cookies those pages set join the session; a page that clears them all leaves no session: an application that sets a preference or
-a second identifier on the page after the login expects it on every later request. The password is read from the named env var at
+cookies those pages set join the session: an application that sets a preference or
+a second identifier on the page after the login expects it on every later request. This is for a
+session that holds a cookie: a login that answers with a token alone is not followed, and a token
+the login returned is kept whatever the pages do to the cookies. A page that clears every cookie of
+a session that held nothing else leaves no session, and the login says so. The password is read from the named env var at
 call time. Logging in is a POST, so it needs `allowActiveTesting`, like the live
 probes. A session proves nothing: the proof is still `authzOracle` and the
 same-identity guard; a failed login only means fewer probes.

@@ -91,8 +91,12 @@ export function counterCookies(mine: string, theirs: string): { name: string; fr
   // Every cookie of a jar, namesakes included (a browser may hold two), each read without the quotes it may be sent in.
   const jar = (h: string) => h.split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="), v = i > 0 ? c.slice(i + 1) : ""; return [i > 0 ? c.slice(0, i) : c, v.length >= 2 && v.startsWith('"') && v.endsWith('"') ? v.slice(1, -1) : v] as const; });
   const small = (v: string) => /^\d{1,10}$/.test(v);
-  const out: { name: string; from: string; to: string }[] = [];
-  for (const [name, from] of jar(mine)) for (const [other, to] of jar(theirs)) if (other === name && small(from) && small(to) && from !== to && !out.some((o) => o.name === name && o.from === from && o.to === to)) out.push({ name, from, to });
+  const out: { name: string; from: string; to: string }[] = [], seen = new Set<string>();
+  const their = jar(theirs).filter(([, v]) => small(v));
+  for (const [name, from] of jar(mine)) if (small(from)) for (const [other, to] of their) {
+    const key = `${name}=${from}>${to}`;
+    if (other === name && from !== to && !seen.has(key)) { seen.add(key); out.push({ name, from, to }); }
+  }
   return out;
 }
 /**
