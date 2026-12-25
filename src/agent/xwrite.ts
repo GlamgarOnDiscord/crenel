@@ -21,8 +21,22 @@ const escHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").re
 /** The ways a page writes a value: as it is, or escaped for HTML (the apostrophe has three spellings). */
 const written = (value: string): string[] => [...new Set([value, ...["&#39;", "&#039;", "&#x27;", "&apos;"].map((q) => escHtml(value).replace(/'/g, q))])];
 const unescHtml = (s: string) => s.replace(/&(?:#39|#039|#x27|apos);/gi, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-/** A page shows a value: as it is, or escaped for HTML. */
-export const shows = (body: string, value: string): boolean => !!value && written(value).some((w) => body.includes(w));
+/** The place is in the text a page renders: not inside a tag (an attribute), a comment, a script or a style. */
+const inText = (html: string, i: number): boolean => {
+  if (html.lastIndexOf("<", i - 1) > html.lastIndexOf(">", i - 1)) return false;
+  const c = html.lastIndexOf("<!--", i);
+  if (c >= 0) { const e = html.indexOf("-->", c + 4); if (e < 0 || e >= i) return false; }
+  const low = html.toLowerCase();
+  for (const el of ["script", "style"]) { const o = low.lastIndexOf(`<${el}`, i); if (o >= 0) { const e = low.indexOf(`</${el}`, o); if (e < 0 || e >= i) return false; } }
+  return true;
+};
+/** Where a page renders a value as text: as it is, or escaped for HTML. An attribute, a script or a comment that carries it is not the page showing it. */
+const shownAt = (body: string, value: string): { at: number; as: string }[] => {
+  const out: { at: number; as: string }[] = [];
+  if (value) for (const w of written(value)) for (let i = body.indexOf(w); i >= 0; i = body.indexOf(w, i + w.length)) if (inText(body, i)) out.push({ at: i, as: w });
+  return out;
+};
+export const shows = (body: string, value: string): boolean => shownAt(body, value).length > 0;
 
 export function crossWriteOracle(input: {
   method: "DELETE" | "PUT" | "PATCH" | "POST";
@@ -76,7 +90,7 @@ export function crossWriteOracle(input: {
 export function stoodAt(before: string, after: string, value: string): string | undefined {
   if (!value) return undefined;
   const olds = new Set<string>();
-  for (const w of written(value)) for (let i = after.indexOf(w); i >= 0; i = after.indexOf(w, i + w.length)) {
+  for (const { at: i, as: w } of shownAt(after, value)) {
     const pre = after.slice(Math.max(0, i - 24), i), post = after.slice(i + w.length, i + w.length + 12);
     if (pre.length < 6 || post.length < 1) continue;
     const s = before.indexOf(pre);

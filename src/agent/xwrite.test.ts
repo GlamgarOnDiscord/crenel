@@ -57,4 +57,10 @@ test("stoodAt: what the page showed where the written value now shows, or nothin
   assert.equal(stoodAt(page("Tom &amp; Co &lt;sales&gt;"), page("it&#039;s-probe"), "it's-probe"), "Tom & Co <sales>");
   assert.equal(shows("<li>it&#x27;s</li>", "it's"), true);
   assert.equal(shows("<li>its</li>", "it's"), false);
+  // Only the text a page renders shows a value: not an attribute, a script, a style or a comment.
+  for (const hidden of [`<a title="w-probe-1">x</a>`, `<script>var last = "w-probe-1";</script><p>x</p>`, `<!-- w-probe-1 > --><p>x</p>`, `<style>.a::after{content:"w-probe-1"}</style>`]) assert.equal(shows(hidden, "w-probe-1"), false, hidden);
+  assert.equal(shows(`<script>var a = 1;</script><p>w-probe-1</p><!-- c -->`, "w-probe-1"), true);
+  const own = { status: 200, body: `<li>City: Paris</li><form><input name="newCity" value=""></form>` };
+  const hid = crossWriteOracle({ method: "POST", field: "newCity", value: "w-probe-77c1", before: own, afterAnon: own, attacker: { status: 302, body: "" }, after: { status: 200, body: `${own.body}<script>var lastTried = "w-probe-77c1";</script>` } });
+  assert.notEqual(hid.verdict, "written", hid.reason);
 });

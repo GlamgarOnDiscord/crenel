@@ -1927,7 +1927,7 @@ const exploreTakeoverValidator: Validator = {
       const page = await sendAs({ url: src, method: "GET" }, victim, env, src);
       let v = ok2xx(page.status) && typeof idFrom!.field === "string" ? fieldRaw(page.body, idFrom!.field) : undefined;
       // No such field, or none named: the id the victim's own page puts in this very route (a link, a form's action).
-      if ((v === undefined || v === null || String(v) === "") && ok2xx(page.status) && inRoute) v = routeId(page.body, d.url as string, src);
+      if ((v === undefined || v === null || String(v) === "") && ok2xx(page.status) && inRoute) v = routeId(page.body, resolveExploreUrl(d.url as string, env.stagingUrl) ?? (d.url as string), src);
       if (v === undefined || v === null || String(v) === "") return no(`account ${victim.toUpperCase()} does not read ${typeof idFrom!.field === "string" ? `"${idFrom!.field.slice(0, 60)}"` : "this route with one id"} at ${pathOnly(src)} (HTTP ${page.status}): its id is not known`);
       id = String(v);
     }
@@ -2085,7 +2085,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
       // The value shows in the page and not in the control: what stood at that place before is written back, by the
       // owner, else through the write that changed it; and it is read again where it stood.
       const old = stoodAt(before.body, after.body, value);
-      const back = async (who: Actor) => { await write(who, old); const r = await reread(); return ok2xx(r.status) && fieldRaw(r.body, field) !== undefined && !shows(r.body, value) && shows(r.body, old as string); };
+      const back = async (who: Actor) => { await write(who, old); const r = await reread(); return ok2xx(r.status) && fieldRaw(r.body, field) !== undefined && !shows(r.body, value) && (old === "" || shows(r.body, old as string)); };
       try { left = old === undefined ? `${warn} (what the owner's read showed before could not be told from it)` : (await back(owner)) ? "; the owner put back what its read showed before" : (await back(attacker)) ? "; what the owner's read showed before was put back through the same write" : warn; } catch { left = warn; }
     }
     // Not put back, and the declared login is dead: the session the value opens is kept, as long as it lasts.
