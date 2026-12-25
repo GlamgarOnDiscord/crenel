@@ -26,9 +26,42 @@ test("withFormTokens: adds what the body lacks, to a form or a multipart body, a
   assert.equal(withFormTokens(undefined, undefined, { _tok: TOK }, "DELETE"), null, "a bare DELETE is not an empty form");
   assert.equal(withFormTokens("", "application/x-www-form-urlencoded", { _tok: TOK }, "PATCH"), `_tok=${TOK}`, "a body declared as a form is one");
   assert.equal(withFormTokens(`a=1&_tok=mine`, "application/x-www-form-urlencoded", { _tok: TOK }), null, "a field the request sets is kept");
-  assert.equal(withFormTokens('{"a":1}', "application/json", { _tok: TOK }), null);
+  assert.equal(withFormTokens("[1]", "application/json", { _tok: TOK }), null, "a JSON body that is not an object has no member to add");
+  assert.equal(withFormTokens("<a/>", "application/xml", { _tok: TOK }), null);
   const mp = '--b1\r\nContent-Disposition: form-data; name="file"; filename="t"\r\n\r\nx\r\n--b1--\r\n';
   assert.equal(withFormTokens(mp, "multipart/form-data; boundary=b1", { _tok: TOK }), `--b1\r\nContent-Disposition: form-data; name="file"; filename="t"\r\n\r\nx\r\n--b1\r\nContent-Disposition: form-data; name="_tok"\r\n\r\n${TOK}\r\n--b1--\r\n`);
+});
+
+test("withFormTokens: a JSON object takes the field as a member, and what the request wrote stays as it was sent", () => {
+  assert.equal(withFormTokens('{"a":1}', "application/json", { _tok: TOK }), `{"a":1,"_tok":"${TOK}"}`);
+  assert.equal(withFormTokens("{}", "application/json; charset=utf-8", { _tok: TOK }), `{"_tok":"${TOK}"}`);
+  // A number no JavaScript value holds, and a key written twice: neither is rewritten by adding a member.
+  assert.equal(withFormTokens('{"n":12345678901234567890, "k":1, "k":2 }\n', "application/vnd.api+json", { _tok: TOK }), `{"n":12345678901234567890, "k":1, "k":2,"_tok":"${TOK}"}`);
+  assert.equal(withFormTokens(`{"a":1,"_tok":"mine"}`, "application/json", { _tok: TOK }), null, "a member the request sets is kept");
+  assert.equal(withFormTokens(`{"a":1,"_tok":"mine"}`, "application/json", { _tok: TOK }, "POST", true), `{"a":1,"_tok":"${TOK}"}`);
+  // A stale member is replaced where it stands, and nothing else of the text moves: not the number, not the spacing,
+  // not a member of an object inside, not a string that looks like the member.
+  const stale = '{ "n":12345678901234567890, "_tok" : "mine" , "in":{"_tok":"inner","s":"\\"_tok\\":\\"x\\""}, "l":[1,{"_tok":2}] }';
+  assert.equal(withFormTokens(stale, "application/json", { _tok: TOK }, "POST", true), stale.replace('"_tok" : "mine"', `"_tok" : "${TOK}"`));
+  assert.equal(withFormTokens('{"_tok":1,"a":{"b":[1,2]},"_tok":"twice"}', "application/json", { _tok: TOK, _new: "Zq7pL0mNw3XeR8tYu2IoB5vC" }, "POST", true), `{"_tok":"${TOK}","a":{"b":[1,2]},"_tok":"${TOK}","_new":"Zq7pL0mNw3XeR8tYu2IoB5vC"}`, "a key written twice is replaced twice, and a missing one added");
+  assert.equal(withFormTokens("{not json", "application/json", { _tok: TOK }), null);
+});
+
+test("withFormTokens: with replace, the page's token takes the place of the one the request carries", () => {
+  const F = "application/x-www-form-urlencoded";
+  assert.equal(withFormTokens("a=1&_tok=stale&b=%7e+x", F, { _tok: TOK }, "POST", true), `a=1&_tok=${TOK}&b=%7e+x`, "the other pairs stay encoded as they were sent");
+  assert.equal(withFormTokens(`a=1&_tok=${TOK}`, F, { _tok: TOK }, "POST", true), null, "already the page's: nothing to change");
+  assert.equal(withFormTokens("a=1", F, { _tok: TOK }, "POST", true), `a=1&_tok=${TOK}`);
+  assert.equal(withFormTokens("user%5Btok%5D=stale", F, { "user[tok]": TOK }, "POST", true), `user%5Btok%5D=${TOK}`, "a name is matched as the server reads it");
+  const mp = (v: string) => `--b1\r\nContent-Disposition: form-data; name="_tok"\r\n\r\n${v}\r\n--b1\r\nContent-Disposition: form-data; name="file"; filename="t"\r\n\r\nx\r\n--b1--\r\n`;
+  assert.equal(withFormTokens(mp("stale$1"), "multipart/form-data; boundary=b1", { _tok: TOK }), null, "kept without replace");
+  assert.equal(withFormTokens(mp("stale$1"), "multipart/form-data; boundary=b1", { _tok: TOK }, "POST", true), mp(TOK));
+  // A part that declares a type after its name is the same part.
+  const typed = (v: string) => `--b1\r\nContent-Disposition: form-data; name="_tok"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${v}\r\n--b1--\r\n`;
+  assert.equal(withFormTokens(typed("stale"), "multipart/form-data; boundary=b1", { _tok: TOK }, "POST", true), typed(TOK));
+  // A file whose content looks like a token part is a file: its bytes are not touched, and the token is added as missing.
+  const file = `--b1\r\nContent-Disposition: form-data; name="doc"; filename="notes.txt"\r\nContent-Type: text/plain\r\n\r\nContent-Disposition: form-data; name="_tok"\r\n\r\nnot a part\r\n--b1--\r\n`;
+  assert.equal(withFormTokens(file, "multipart/form-data; boundary=b1", { _tok: TOK }, "POST", true), file.replace("--b1--", `--b1\r\nContent-Disposition: form-data; name="_tok"\r\n\r\n${TOK}\r\n--b1--`));
 });
 
 // A server that wants the page's token back with a write, and how many requests it took.
@@ -56,6 +89,40 @@ test("a refused write is sent again with its form's token, then the token goes w
   assert.deepEqual(s.counts(), { sends: 2, reads: 1 });
   assert.equal((await call(s, run, "2")).body, "ok 2");
   assert.deepEqual(s.counts(), { sends: 3, reads: 1 }, "the second write costs one request");
+});
+
+test("a token the request copied from an earlier page is replaced by the page's on the refusal, and the route is not given up", async () => {
+  const s = server({}), run = {};
+  const stale = (a: string) => sendWithFormTokens({ run, key: "a|/w", url: "http://x/w", body: `a=${a}&_tok=copiedFromAnOlderPage1`, contentType: "application/x-www-form-urlencoded", send: (b) => s.send(b), page: () => s.page() });
+  assert.equal((await stale("1")).body, "ok 1", "refused with the stale token, sent again with the page's");
+  assert.deepEqual(s.counts(), { sends: 2, reads: 1 });
+  // The route's token is known now: a write that carries none gets it at once.
+  assert.equal((await call(s, run, "2")).body, "ok 2");
+  assert.deepEqual(s.counts(), { sends: 3, reads: 1 });
+  // A later write that again carries the stale one is refused once more, and repaired once more: never given up.
+  assert.equal((await stale("3")).body, "ok 3");
+  assert.equal((await stale("4")).body, "ok 4");
+});
+
+test("a token good for one write: a request that carries its own is sent as written, then repaired on the refusal", async () => {
+  const s = server({ rotates: true }), run = {};
+  assert.equal((await call(s, run)).body, "ok 1");
+  assert.equal((await call(s, run, "2")).body, "ok 2", "the route is now known to give a new token at every page");
+  const before = s.counts().sends, seen: string[] = [];
+  const res = await sendWithFormTokens({ run, key: "a|/w", url: "http://x/w", body: "a=3&_tok=copiedFromAnOlderPage1", contentType: "application/x-www-form-urlencoded", send: (b) => { seen.push(b ?? ""); return s.send(b); }, page: () => s.page() });
+  assert.equal(res.body, "ok 3");
+  assert.equal(seen[0], "a=3&_tok=copiedFromAnOlderPage1", "the first attempt is the request as written");
+  assert.equal(s.counts().sends - before, 2);
+});
+
+test("a refused JSON write is sent again with the form's token as a member", async () => {
+  let sends = 0;
+  const send = async (body: string | undefined) => { sends++; const o = JSON.parse(body ?? "{}") as { _tok?: string; a?: number }; return o._tok === TOK ? { status: 200, body: `ok ${o.a}` } : { status: 419, body: "expired" }; };
+  const run = {}, json = (a: number) => sendWithFormTokens({ run, key: "a|/w", url: "http://x/w", body: JSON.stringify({ a }), contentType: "application/json", send, page: async () => ({ status: 200, body: page(TOK) }) });
+  assert.equal((await json(1)).body, "ok 1");
+  assert.equal(sends, 2);
+  assert.equal((await json(2)).body, "ok 2");
+  assert.equal(sends, 3, "then the token goes with every write");
 });
 
 test("a route that refuses for its own reasons is asked once, then left alone", async () => {

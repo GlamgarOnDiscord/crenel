@@ -1478,7 +1478,8 @@ const exploreStoredXssValidator: Validator = {
     }
     const sBase: ExploreRequest = { url: storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : (storeGql ? "POST" : "POST"), as: actor, body: storeBody };
     const sReq = storeGql ? { ...injectGraphql(d.storeUrl, storeGql, payload), as: actor } : injectParam(sBase, d.storeParam as string, payload, where);
-    try { await sendAs(sReq, actor, env, resolveExploreUrl(sReq.url, env.stagingUrl) ?? sUrl); } catch (e) { return no(`store request failed: ${(e as Error).message}`); }
+    let storeStatus: number;
+    try { storeStatus = (await sendAs(sReq, actor, env, resolveExploreUrl(sReq.url, env.stagingUrl) ?? sUrl)).status; } catch (e) { return no(`store request failed: ${(e as Error).message}`); }
     let body: string;
     let ctype = "";
     let csp: string | null = null;
@@ -1518,6 +1519,9 @@ const exploreStoredXssValidator: Validator = {
     // The probe stays stored: it is inert (onload=1 runs no code), and the result says where to delete it.
     const left = `; the inert probe "${payload}" stays in the record stored via ${pathOnly(sUrl)}: delete it, or point storeUrl at a disposable record`;
     if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stored XSS: markup stored via ${pathOnly(sUrl)} is served unescaped at ${pathOnly(rUrl)}${left}`, evidence: { request: `store ${pathOnly(sUrl)} → serve ${pathOnly(rUrl)}`, response: r.reason }, ceiling: "high" };
+    // A store the server refused (a 4xx: its own statement; a 5xx may have written before failing) whose marker is
+    // nowhere on the page did not test it: saying the marker "is not served unescaped" would read as a tested page.
+    if (r.verdict !== "lead" && storeStatus >= 400 && storeStatus < 500 && !body.includes(t)) return no(`the server refused the store request (HTTP ${storeStatus}) and its marker is not at ${pathOnly(rUrl)}: the page was not tested. Check detail.storeUrl, storeMethod and the fields of storeBody against the page's own form`);
     return no((r.verdict === "lead" ? `${r.reason} (stored but check escaping/context)` : "the stored marker is not served unescaped") + left);
   },
 };
