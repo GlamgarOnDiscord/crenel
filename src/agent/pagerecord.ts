@@ -56,8 +56,9 @@ export function htmlRecord(html: string, mine: string, other: string): string | 
   return undefined;
 }
 
-/** A tag that does not break the line of text it is in (a comment renders nothing either). */
-const INLINE = /^<(?:!--|\/?(?:a|abbr|b|bdi|bdo|cite|code|em|font|i|kbd|label|mark|q|s|small|span|strong|sub|sup|time|u|var|wbr)\b)/i;
+/** A tag that does not break the line of text it is in and draws nothing of its own (a comment renders nothing
+ *  either). Not "q", which draws quotation marks, nor "wbr", "sub" and "sup", which may break or shift the text. */
+const INLINE = /^<(?:!--|\/?(?:a|abbr|b|bdi|bdo|cite|code|em|font|i|kbd|label|mark|s|small|span|strong|time|u|var)\b)/i;
 /** The text a record renders: its markup, scripts, styles and comments taken out, entities read. An inline tag
  *  leaves the text on both sides joined, as a browser renders it; any other tag separates it. */
 function textOf(html: string): string {

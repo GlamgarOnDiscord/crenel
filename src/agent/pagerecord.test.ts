@@ -39,7 +39,7 @@ test("createShownOracle: set only when the injected record shows the value and t
   assert.equal(createShownOracle({ field: "author", injected: "ben@x.io", controlRecord: rec("ana@x.io"), injectedRecord: rec("reuben@x.io") }).verdict, "lead");
   assert.ok(showsWhole(`<p>by ben@x.io.</p>`, "ben@x.io") && showsWhole(`<p>O&#39;Neil</p>`, "O'Neil") && !showsWhole(`<p>ben@x.io2</p>`, "ben@x.io") && !showsWhole(`<p title="ben@x.io">x</p>`, "ben@x.io"));
   // Inline markup inside the value leaves it whole, as the browser renders it; a block boundary does not join two texts.
-  assert.ok(showsWhole(`<p>by <b>ben</b>@x.io</p>`, "ben@x.io") && showsWhole(`<p>by ben<!-- x -->@x.io</p>`, "ben@x.io") && !showsWhole(`<div>ben</div><div>@x.io</div>`, "ben@x.io") && !showsWhole(`<p>reu<span>ben@x.io</span></p>`, "ben@x.io"));
+  assert.ok(showsWhole(`<p>by <b>ben</b>@x.io</p>`, "ben@x.io") && showsWhole(`<p>by ben<!-- x -->@x.io</p>`, "ben@x.io") && !showsWhole(`<div>ben</div><div>@x.io</div>`, "ben@x.io") && !showsWhole(`<p>reu<span>ben@x.io</span></p>`, "ben@x.io") && !showsWhole(`<p>be<q>n</q>@x.io</p>`, "ben@x.io"));
   assert.equal(createShownOracle({ field: "author", injected: "ben@x.io", controlRecord: `<li><small>by <b>ben</b>@x.io</small></li>`, injectedRecord: rec("ben@x.io") }).verdict, "lead", "a control that renders the value across inline markup already shows it");
   // The form's own value is compared, never written in the reason.
   assert.doesNotMatch(createShownOracle({ field: "author", injected: "ben@x.io", own: "ana@x.io", controlRecord: rec("ana@x.io"), injectedRecord: rec("ben@x.io") }).reason, /ana@x\.io/);
