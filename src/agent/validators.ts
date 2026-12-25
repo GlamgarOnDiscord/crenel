@@ -1536,7 +1536,7 @@ const exploreStoredXssValidator: Validator = {
     const sUrl = resolveExploreUrl(d.storeUrl, env.stagingUrl), rUrl = resolveExploreUrl(d.retrieveUrl, env.stagingUrl);
     if (!sUrl || !rUrl) return no("not http(s) URLs");
     if (!env.scope.allowActiveTesting) return no("stored XSS writes a record: needs allowActiveTesting");
-    const actor = parseActor(d.as);
+    let actor = parseActor(d.as);
     const where: "query" | "body" | "json" = d.storeWhere === "query" ? "query" : d.storeWhere === "json" ? "json" : "body";
     // The other fields of the form or of the JSON object the store request needs (a form rarely stores one field alone).
     const storeBody = where === "query" ? undefined : typeof d.storeBody === "string" ? d.storeBody : d.storeBody && typeof d.storeBody === "object" && !Array.isArray(d.storeBody)
@@ -1550,22 +1550,33 @@ const exploreStoredXssValidator: Validator = {
       const u = extra ? resolveExploreUrl(d.storeUrl, env.stagingUrl) : null;
       if (u && extra) { const full = new URL(u); for (const [k, v] of extra) if (!full.searchParams.has(k)) full.searchParams.set(k, v); storeUrl = full.toString(); }
     }
-    const sBase: ExploreRequest = { url: storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : (storeGql ? "POST" : "POST"), as: actor, body: storeBody };
-    const sReq = storeGql ? { ...injectGraphql(d.storeUrl, storeGql, payload), as: actor } : injectParam(sBase, d.storeParam as string, payload, where);
-    let storeStatus: number;
-    try { storeStatus = (await sendAs(sReq, actor, env, resolveExploreUrl(sReq.url, env.stagingUrl) ?? sUrl)).status; } catch (e) { return no(`store request failed: ${(e as Error).message}`); }
-    let body: string;
-    let ctype = "";
-    let csp: string | null = null;
-    try {
-      const rReq: ExploreRequest = typeof d.retrieveGql === "string"
-        ? { url: d.retrieveUrl, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: d.retrieveGql }), as: actor }
-        : { url: d.retrieveUrl, method: "GET", as: actor };
-      const res = await sendAs(rReq, actor, env, rUrl);
-      body = res.body;
-      ctype = res.headers.get("content-type") ?? "";
-      csp = res.headers.get("content-security-policy");
-    } catch (e) { return no(`retrieve request failed: ${(e as Error).message}`); }
+    // One round: the store, then the read, as one caller.
+    const round = async (who: Actor | undefined): Promise<{ sBase: ExploreRequest; storeStatus: number; body: string; ctype: string; csp: string | null } | { failed: string }> => {
+      const sBase: ExploreRequest = { url: storeUrl, method: typeof d.storeMethod === "string" ? d.storeMethod : "POST", as: who, body: storeBody };
+      const sReq = storeGql ? { ...injectGraphql(d.storeUrl as string, storeGql, payload), as: who } : injectParam(sBase, d.storeParam as string, payload, where);
+      let storeStatus: number;
+      // The store's own answer, its redirect not followed: where a write is sent next is what tells a form that took it from a login.
+      try { storeStatus = (await sendAs(sReq, who, env, resolveExploreUrl(sReq.url, env.stagingUrl) ?? sUrl, undefined, false)).status; } catch (e) { return { failed: `store request failed: ${(e as Error).message}` }; }
+      try {
+        const rReq: ExploreRequest = typeof d.retrieveGql === "string"
+          ? { url: d.retrieveUrl as string, method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query: d.retrieveGql }), as: who }
+          : { url: d.retrieveUrl as string, method: "GET", as: who };
+        const res = await sendAs(rReq, who, env, rUrl);
+        return { sBase, storeStatus, body: res.body, ctype: res.headers.get("content-type") ?? "", csp: res.headers.get("content-security-policy") };
+      } catch (e) { return { failed: `retrieve request failed: ${(e as Error).message}` }; }
+    };
+    let got = await round(actor);
+    if ("failed" in got) return no(got.failed);
+    // A claim that names no account, or a visitor, is sent with no session. Where that stored nothing (the marker is nowhere on the
+    // page read) and the store was refused or sent elsewhere (401, 403, a redirect: a login), the form is one an
+    // account fills: it is sent once more as account A, and the result says so.
+    let fellBack = "";
+    if ((!actor || actor === "anon") && !got.body.includes(t) && (got.storeStatus === 401 || got.storeStatus === 403 || (got.storeStatus >= 300 && got.storeStatus < 400)) && actorCred(env.options, "a")) {
+      fellBack = ` (sent with no session the store was answered HTTP ${got.storeStatus} and stored nothing: sent as account A)`;
+      actor = "a"; got = await round(actor);
+      if ("failed" in got) return no(got.failed);
+    }
+    const { sBase, storeStatus, body, ctype, csp } = got;
     let r = xssOracle({ token: t, body, status: 200 });
     // As for reflected XSS: a policy that forbids inline script keeps the stored markup from running.
     if (r.verdict === "proven" && cspForbidsInline(csp)) r = { verdict: "lead", kind: "xss-csp", reason: "the stored markup is served unescaped, but the page's Content-Security-Policy forbids inline script: a browser would not run it" };
@@ -1592,11 +1603,13 @@ const exploreStoredXssValidator: Validator = {
     }
     // The probe stays stored: it is inert (onload=1 runs no code), and the result says where to delete it.
     const left = `; the inert probe "${payload}" stays in the record stored via ${pathOnly(sUrl)}: delete it, or point storeUrl at a disposable record`;
-    if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stored XSS: markup stored via ${pathOnly(sUrl)} is served unescaped at ${pathOnly(rUrl)}${left}`, evidence: { request: `store ${pathOnly(sUrl)} → serve ${pathOnly(rUrl)}`, response: r.reason }, ceiling: "high" };
+    if (r.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Stored XSS: markup stored via ${pathOnly(sUrl)} is served unescaped at ${pathOnly(rUrl)}${fellBack}${left}`, evidence: { request: `store ${pathOnly(sUrl)} → serve ${pathOnly(rUrl)}${actor && actor !== "anon" ? `, as ${actor.toUpperCase()}` : ""}`, response: r.reason }, ceiling: "high" };
     // A store the server refused (a 4xx: its own statement; a 5xx may have written before failing) whose marker is
     // nowhere on the page did not test it: saying the marker "is not served unescaped" would read as a tested page.
     if (r.verdict !== "lead" && storeStatus >= 400 && storeStatus < 500 && !body.includes(t)) return no(`the server refused the store request (HTTP ${storeStatus}) and its marker is not at ${pathOnly(rUrl)}: the page was not tested. Check detail.storeUrl, storeMethod and the fields of storeBody against the page's own form`);
-    return no((r.verdict === "lead" ? `${r.reason} (stored but check escaping/context)` : "the stored marker is not served unescaped") + left);
+    // Sent with no session, answered by a redirect, and the marker nowhere: nothing shows the store was taken.
+    if (r.verdict !== "lead" && (!actor || actor === "anon") && storeStatus >= 300 && storeStatus < 400 && !body.includes(t)) return no(`the store request was sent with no session and answered HTTP ${storeStatus}, and its marker is not at ${pathOnly(rUrl)}: the page was not tested. Set detail.as to the account that fills the form`);
+    return no((r.verdict === "lead" ? `${r.reason} (stored but check escaping/context)` : "the stored marker is not served unescaped") + fellBack + left);
   },
 };
 
@@ -2203,6 +2216,23 @@ const exploreCrossWriteValidator: Validator = {
 // model must point at a login or an availability check, not a mailer). A sign-up is
 // the exception that writes: an unknown name it accepts is an account created, so the
 // probe stops at the first one and reports it instead of proving. See userenum.test.ts.
+/**
+ * A name no account bears, in the shape of a known one: the same length, a digit where it has a digit, a capital where
+ * it has a capital, a letter where it has a letter, every other character kept where it stands. What follows the "@"
+ * of an e-mail is kept. Null when the name has nothing to vary. A name this short may be one an account bears: the two
+ * controls then answer differently, which the oracle reads as noise, never as a proof.
+ */
+export function absentName(known: string): string | null {
+  const at = known.indexOf("@"), local = at >= 0 ? known.slice(0, at) : known, rest = at >= 0 ? known.slice(at) : "";
+  if (!/[a-z0-9]/i.test(local)) return null;
+  const pick = (set: string, b: number) => set[b % set.length]!;
+  for (let tries = 0; tries < 8; tries++) {
+    const bytes = randomBytes(local.length);
+    const made = [...local].map((ch, k) => (/[0-9]/.test(ch) ? pick("0123456789", bytes[k]!) : /[A-Z]/.test(ch) ? pick("ABCDEFGHIJKLMNOPQRSTUVWXYZ", bytes[k]!) : /[a-z]/.test(ch) ? pick("abcdefghijklmnopqrstuvwxyz", bytes[k]!) : ch)).join("");
+    if (made !== local) return `${made}${rest}`;
+  }
+  return null;
+}
 const exploreUserEnumValidator: Validator = {
   class: "explore.user-enum",
   name: "user enumeration (existing vs non-existing username, two-absent control)",
@@ -2223,14 +2253,17 @@ const exploreUserEnumValidator: Validator = {
     // A POST login is an auth attempt (it can lock accounts, trip rate limits, log a failure): a write, not a read.
     if (method !== "GET" && method !== "HEAD" && !env.scope.allowActiveTesting) return no(`a ${method} login probe sends auth attempts: needs allowActiveTesting, or point at a GET availability check`);
     const existing = d.existing;
-    // Fresh usernames that cannot exist, keeping the existing one's shape (an e-mail stays an e-mail).
-    const mk = () => { const r = `crenel-none-${nonce("ue")}`; const at = existing.indexOf("@"); return at > 0 ? `${r}${existing.slice(at)}` : r; };
-    const a1 = mk(), a2 = mk();
+    // Two names no account bears, in the known one's shape and of its length: a page that shows anything of the
+    // request it was sent (its size, in an error page) would else differ by that alone.
+    const a1 = absentName(existing), a2 = absentName(existing);
+    if (!a1 || !a2 || a1 === a2) return no("detail.existing has too little to vary (no letter or digit, or a single character drawn twice alike): no control name of its shape can be made");
     const build = (user: string): ExploreRequest => {
       if (template) return { url: d.url as string, method, headers: { "content-type": "application/json" }, body: template.replace(/__USER__/g, user) };
       const pass = typeof d.password === "string" ? d.password : `crenel-wrong-${nonce("pw")}`;
       if (where === "query") { const u = new URL(url0); u.searchParams.set(field!, user); return { url: u.toString(), method }; }
-      if (where === "body") { const b = new URLSearchParams(); b.set(field!, user); if (typeof d.password === "string" || method !== "GET") b.set("password", pass); return { url: d.url as string, method, headers: { "content-type": "application/x-www-form-urlencoded" }, body: b.toString() }; }
+      // The password goes next to the name: beside "user[email]" it is "user[password]".
+      const nest = /^(.+)\[[^\[\]]+\]$/.exec(field ?? "");
+      if (where === "body") { const b = new URLSearchParams(); b.set(field!, user); if (typeof d.password === "string" || method !== "GET") b.set(nest ? `${nest[1]}[password]` : "password", pass); return { url: d.url as string, method, headers: { "content-type": "application/x-www-form-urlencoded" }, body: b.toString() }; }
       // A dotted field ("user.email") nests, and the password goes next to it.
       const dot = field!.lastIndexOf(".");
       return { url: d.url as string, method, headers: { "content-type": "application/json" }, body: JSON.stringify(setPath(setPath({}, field!, user), dot > 0 ? `${field!.slice(0, dot)}.password` : "password", pass)) };
