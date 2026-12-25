@@ -1196,26 +1196,54 @@ const exploreInjectionValidator: Validator = {
         const echoed = eT.n > 0 && eT.n === eF.n;
         const T = echoed ? { ...truthy, body: eT.body } : truthy, F = echoed ? { ...falsy, body: eF.body } : falsy;
         let r = sqliOracle({ baseline, truthy: T, falsy: F });
+        // What the page TRUE opens changes by itself, learned below; empty when it does not.
+        let own: Volatile[] = [];
+        const settled = <A extends { body: string }>(x: A): A => (own.length ? { ...x, body: steady(x.body, own) } : x);
         // TRUE and FALSE differ but TRUE is not the baseline: ask the same TRUE written differently.
         if (r.verdict === "lead") {
           const t2 = c.t.replace("1=1", "2=2").replace("'1'='1", "'2'='2").replace('"1"="1', '"2"="2');
           if (t2 !== c.t) {
             const second = still(await fetchWith(t2)), e2 = withoutEcho(second.body, t2, baseVal);
-            if (!echoed) r = sqliOracle({ baseline, truthy, falsy, truthy2: second });
-            else if (e2.n === eT.n) r = sqliOracle({ baseline, truthy: T, falsy: F, truthy2: { ...second, body: e2.body } });
+            const S = echoed ? { ...second, body: e2.body } : second;
+            if (!echoed || e2.n === eT.n) r = sqliOracle({ baseline, truthy: T, falsy: F, truthy2: S });
+            // The two TRUE forms differ, but so may the page they open from one request to the next (a session
+            // identifier written into its links, a token issued at every response) while FALSE is answered as the
+            // plain value is. The same TRUE asked again tells where that page changes by itself; the two forms are
+            // then compared with those places set aside, and so is every later answer of this context.
+            if (r.verdict === "lead" && (!echoed || e2.n === eT.n) && sameAnswer(F, baseline) && !sameAnswer(T, S)) {
+              const twin = still(await fetchWith(c.t)), eW = withoutEcho(twin.body, c.t, baseVal);
+              const marks2 = twin.status === truthy.status && (!echoed || eW.n === eT.n) ? volatileMarks(T.body, echoed ? eW.body : twin.body) : null;
+              if (marks2?.length) {
+                own = marks2;
+                const r2 = sqliOracle({ baseline: settled(baseline), truthy: settled(T), falsy: settled(F), truthy2: settled(S) });
+                if (r2.verdict === "proven" && sameAnswer(settled(F), settled(baseline))) r = { ...r2, reason: `${r2.reason}; the page TRUE opens changes by itself in ${own.length} place${own.length > 1 ? "s" : ""}, set aside in every answer, and FALSE is answered as the plain value is` };
+                else own = [];
+              }
+            }
           }
+        }
+        // The two TRUE forms answer alike where TRUE is not the baseline: a filter on their words (a rule on "OR 1=1"
+        // that answers with a page of its own) does that too. The same words without what closes the value are no
+        // condition for a query, which reads them as a value or fails on them; a filter on the words answers them
+        // as it answers TRUE, and then nothing was evaluated. A form with nothing to take away is not judged this way.
+        if (r.verdict === "proven" && r.kind === "sqli-boolean" && /two differently written TRUE/.test(r.reason)) {
+          const tail = c.t.slice(baseVal.length), bare = baseVal + tail.replace(/^[%'")]+/, "");
+          if (bare !== c.t) {
+            const words = still(await fetchWith(bare)), eB = withoutEcho(words.body, bare, baseVal);
+            if (sameAnswer(settled(echoed && eB.n === eT.n ? { ...words, body: eB.body } : words), settled(T))) { if (!decided) { leads.push("the two TRUE forms answer alike and FALSE differently, but the same words without the quote that closes the value are answered as TRUE: a filter on the words, not a condition a query evaluated"); decided = true; } continue; }
+          } else if (own.length) { if (!decided) { leads.push("TRUE and FALSE differ on a page that changes by itself, and this form has no closer to take away as a control: review by hand"); decided = true; } continue; }
         }
         // A boolean proof must be stable: TRUE asked again, after FALSE, answers as it first did. A limiter or a
         // state change that sets in between two probes reads as a differential.
         // A bypass answers with a fresh session each time: there, TRUE asked again must still be accepted.
         const again = r.verdict === "proven" && (r.kind === "sqli-boolean" || r.kind === "sqli-bypass") ? still(await fetchWith(c.t)) : null;
-        if (again && (r.kind === "sqli-boolean" ? !sameAnswer(truthy, again) : again.status !== truthy.status)) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
+        if (again && (r.kind === "sqli-boolean" ? !sameAnswer(settled(truthy), settled(again)) : again.status !== truthy.status)) { if (!decided) { leads.push("TRUE and FALSE differ, but TRUE asked again answers differently: the route is not stable enough for a differential"); decided = true; } continue; }
         // Read without its echo, a page that reacts to the length of what was typed (a counter, a cut) also answers
         // the two TRUE forms alike and FALSE differently. TRUE padded to FALSE's length must still answer as TRUE.
         if (echoed && r.verdict === "proven" && r.kind === "sqli-boolean" && c.f.length > c.t.length) {
           const pad = c.t.replace(/ (OR|AND|or|and) /, (m) => m + " ".repeat(c.f.length - c.t.length));
           const padded = pad.length === c.f.length ? still(await fetchWith(pad)) : null, eP = padded ? withoutEcho(padded.body, pad, baseVal) : null;
-          if (!padded || !eP || eP.n !== eT.n || !sameAnswer(T, { ...padded, body: eP.body })) { if (!decided) { leads.push("TRUE and FALSE differ once the echoed value is set aside, but TRUE written at FALSE's length answers differently: the page reacts to the length of the value"); decided = true; } continue; }
+          if (!padded || !eP || eP.n !== eT.n || !sameAnswer(settled(T), settled({ ...padded, body: eP.body }))) { if (!decided) { leads.push("TRUE and FALSE differ once the echoed value is set aside, but TRUE written at FALSE's length answers differently: the page reacts to the length of the value"); decided = true; } continue; }
         }
         // An error text of a database is no proof of this other language: its boolean answer or a bypass is.
         if (c.cs && r.verdict === "proven" && r.kind === "sqli-error") continue;

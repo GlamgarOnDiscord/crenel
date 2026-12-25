@@ -1029,6 +1029,56 @@ test("injection: a page that issues a new form token at every response is compar
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("injection: a login bypass that opens a page carrying a fresh session identifier is proven, a filter on the words is not", async () => {
+  let n = 0;
+  const sent: string[] = [];
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    let raw = "";
+    req.on("data", (c) => (raw += c)).on("end", () => {
+      const html = (code: number, b: string) => { res.writeHead(code, { "content-type": "text/html" }); res.end(b); };
+      const to = (loc: string) => { res.writeHead(302, { location: loc }); res.end(); };
+      const sid = () => `${(++n * 104729).toString(36)}Z${n}`;
+      const home = /^\/home;sid=(\w+)$/.exec(u.pathname);
+      // The member's page writes the session identifier into its own links, a new one at every login.
+      if (home) return html(200, `<h1>Welcome back</h1><a href="/profile;sid=${home[1]}">Profile</a> <a href="/orders;sid=${home[1]}">Orders</a> <a href="/logout;sid=${home[1]}">Log out</a>`);
+      if (u.pathname === "/signin" && req.method === "GET") return html(200, `<p>Unknown user or wrong password.</p><form method="post"><input name="user"><input name="pass" type="password"></form>`);
+      if (u.pathname === "/blocked") return html(200, `<h1>Request blocked</h1><p>Incident ${u.searchParams.get("id")}</p>`);
+      const v = new URLSearchParams(raw).get("user") ?? "";
+      if (req.method === "POST") sent.push(`${u.pathname} ${v}`);
+      const m = /^([^']*)' (OR|AND) '(\w)'='(\w)$/.exec(v);
+      // WHERE user = '<v>' AND pass = '…': a condition that holds opens the first account's session.
+      if (u.pathname === "/login" && req.method === "POST") return to(m && m[2] === "OR" && m[3] === m[4] ? `/home;sid=${sid()}` : "/signin");
+      // The value is compared as a value, behind a rule on the words of a tautology that answers with a page of its own.
+      if (u.pathname === "/guarded" && req.method === "POST") return to(/ OR '(\w)'='\1/.test(v) ? `/blocked?id=${sid()}` : "/signin");
+      // The same login, where the condition is numeric: this form has no closer to take away.
+      if (u.pathname === "/numeric" && req.method === "POST") return to(/^\w+ OR (\d)=\1$/.test(v) ? `/home;sid=${sid()}` : "/signin");
+      html(404, "");
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-sid-"));
+  try {
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base }), projectDir: dir, stagingUrl: base, checks: [], options: {} };
+    const at = (path: string) => validateClaim(claim("explore.injection", { url: path, param: "user", where: "body", method: "POST", body: "pass=x", value: "nobody", kind: "sql" }), env);
+    const v = await at("/login");
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /^SQL injection in user at \/login: two differently written TRUE conditions/);
+    assert.match(v.reason, /changes by itself in \d place/);
+    // Proven on the first form that fits: the plain value twice, TRUE, FALSE, TRUE written another way, TRUE twice
+    // more (where its page changes, then that it holds), and the words without their quote.
+    assert.ok(sent.filter((x) => x.startsWith("/login ")).length <= 9, sent.filter((x) => x.startsWith("/login ")).join(" | "));
+    assert.ok(sent.includes("/login nobody OR '1'='1"), "the words without the closing quote were sent as a control");
+    const g = await at("/guarded");
+    assert.equal(g.state, "unproven", g.reason);
+    assert.match(g.reason, /a filter on the words/);
+    const num = await at("/numeric");
+    assert.equal(num.state, "unproven", num.reason);
+    assert.match(num.reason, /no closer to take away/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a write behind a form's anti-forgery token is replayed with the token its page carries", async () => {
   const TOK = "q7Lm2ZxP9sVbN4tR8wYk1AcE";
   let refused = 0;
