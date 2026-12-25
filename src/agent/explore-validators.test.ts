@@ -1303,6 +1303,14 @@ test("cross-actor: a marker the application shows to any visitor through its own
       assert.equal(v.state, "proven", `${attacker}: ${v.reason}`);
       assert.match(v.reason, /no token at all/i);
     }
+    // The same read claimed as a replay gets the same verdict: published is published, whatever the class.
+    const replay = (url: string, marker: string) => validateClaim(claim("explore.replay", { request: { url }, expect: { status: 200, bodyIncludes: [marker] }, id: url.split("/").pop() }), env(marker));
+    const wallReplay = await replay("/api/wall/bob", "post_of_bob_mk");
+    assert.equal(wallReplay.state, "unproven", wallReplay.reason);
+    assert.match(wallReplay.reason, /^replayed \(without credentials, GET \/api\/wall\/bob returns "post_of_bob_mk".*\), but B's marker is shown to any visitor at \/wall\/bob/);
+    const privReplay = await replay("/private/6", "secret_of_bob_mk");
+    assert.equal(privReplay.state, "proven", privReplay.reason);
+    assert.match(privReplay.reason, /without credentials.*the body carries account B's marker/);
     const priv = () => validateClaim(claim("explore.cross-actor", { url: "/private/6", attacker: "anon", owner: "b", id: "6" }), env("secret_of_bob_mk"));
     // A linked page too long to be read whole may show the marker past the cut: nothing is proven on what was not read.
     mode = "long";

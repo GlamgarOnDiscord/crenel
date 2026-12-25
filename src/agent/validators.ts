@@ -701,6 +701,12 @@ const exploreReplayValidator: Validator = {
       if (cred) return { claimId: claim.id, state: "proven", validator: this.name, reason: `${fact}; the body carries account ${cred.account.toUpperCase()}'s password (${cred.form})`, evidence: { ...evidence, response: `HTTP ${res.status}\n(body withheld: it carries a credential)`, control: seen.join("; ") }, ceiling: "critical" };
       return no(`replayed (${fact}), but nothing in it is another account's data: whether it is a flaw is the model's reading. Expect another account's marker, or use the secret class for a key`, { ...evidence, control: seen.join("; ") });
     }
+    // Read without credentials, a marker the application leads any visitor to is published: finding it here too is
+    // a fact, not a flaw. The same rule as the cross-actor class, so that the claim's class does not change the verdict.
+    if (actor === "anon") {
+      const published = publishedNote(foreign[0], await shownToVisitors(foreign[1]!, env));
+      if (published) return no(`replayed (${fact}), but ${published}`, { ...evidence, control: seen.join("; ") });
+    }
     return {
       claimId: claim.id, state: "proven", validator: this.name,
       reason: `${fact}; the body carries account ${foreign[0].toUpperCase()}'s marker`,
