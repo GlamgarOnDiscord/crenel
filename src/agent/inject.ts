@@ -99,13 +99,14 @@ export function volatileMarks(a: string, b: string): Volatile[] | null {
   }
   return out;
 }
-/** A body with the value that follows each such place blanked, up to the next delimiter. Pure. */
+/** A body with the value that follows each such place blanked, up to the next delimiter or the "?" that opens a
+ *  query: the name of a parameter that follows is kept, and still compared. Pure. */
 export function steady(body: string, marks: Volatile[]): string {
   let out = body;
   for (const m of marks) {
     const parts = out.split(m.mark);
     const all = m.at === null || parts.length - 1 !== m.of;
-    out = parts.map((part, i) => (i === 0 || (!all && !m.at!.includes(i - 1)) ? part : part.replace(/^[^\s"'<>=&;,]*/, ""))).join(m.mark);
+    out = parts.map((part, i) => (i === 0 || (!all && !m.at!.includes(i - 1)) ? part : part.replace(/^[^\s"'<>=&;,?]*/, ""))).join(m.mark);
   }
   return out;
 }

@@ -1226,11 +1226,14 @@ const exploreInjectionValidator: Validator = {
         // that answers with a page of its own) does that too. The same words without what closes the value are no
         // condition for a query, which reads them as a value or fails on them; a filter on the words answers them
         // as it answers TRUE, and then nothing was evaluated. A form with nothing to take away is not judged this way.
-        if (r.verdict === "proven" && r.kind === "sqli-boolean" && /two differently written TRUE/.test(r.reason)) {
+        // A bypass (TRUE accepted where the plain value and FALSE are denied) is asked the same: there the words
+        // alone must not be accepted, each acceptance carrying a session of its own.
+        const twoForms = r.kind === "sqli-boolean" && /two differently written TRUE/.test(r.reason), bypass = r.kind === "sqli-bypass";
+        if (r.verdict === "proven" && (twoForms || bypass)) {
           const tail = c.t.slice(baseVal.length), bare = baseVal + tail.replace(/^[%'")]+/, "");
           if (bare !== c.t) {
             const words = still(await fetchWith(bare)), eB = withoutEcho(words.body, bare, baseVal);
-            if (sameAnswer(settled(echoed && eB.n === eT.n ? { ...words, body: eB.body } : words), settled(T))) { if (!decided) { leads.push("the two TRUE forms answer alike and FALSE differently, but the same words without the quote that closes the value are answered as TRUE: a filter on the words, not a condition a query evaluated"); decided = true; } continue; }
+            if (bypass ? ok2xx(words.status) : sameAnswer(settled(echoed && eB.n === eT.n ? { ...words, body: eB.body } : words), settled(T))) { if (!decided) { leads.push(`${bypass ? "the TRUE form is accepted where the plain value and FALSE are denied" : "the two TRUE forms answer alike and FALSE differently"}, but the same words without the quote that closes the value are ${bypass ? "accepted too" : "answered as TRUE"}: a filter on the words, not a condition a query evaluated`); decided = true; } continue; }
           } else if (own.length) { if (!decided) { leads.push("TRUE and FALSE differ on a page that changes by itself, and this form has no closer to take away as a control: review by hand"); decided = true; } continue; }
         }
         // A boolean proof must be stable: TRUE asked again, after FALSE, answers as it first did. A limiter or a

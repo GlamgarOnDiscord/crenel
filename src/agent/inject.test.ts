@@ -273,7 +273,9 @@ test("volatileMarks: what a page changes by itself is found by asking twice, and
   const link = (sid: string, name = "id") => `<p>Your account</p><a href="/profile.jsp;jsessionid=${sid}?${name}=9">Profile</a>`;
   const q = volatileMarks(link("A1B2C3"), link("D4E5F6"))!;
   assert.equal(q.length, 1);
+  assert.equal(steady(link("A1B2C3"), q), `<p>Your account</p><a href="/profile.jsp;jsessionid=?id=9">Profile</a>`, "the identifier is set aside, the parameter's name is not");
   assert.equal(steady(link("A1B2C3"), q), steady(link("0Z9Y8X"), q));
+  assert.notEqual(steady(link("A1B2C3"), q), steady(link("0Z9Y8X", "of"), q), "another name in a later answer is still a difference");
   assert.equal(volatileMarks(link("A1B2C3", "id"), link("A1B2C3", "of")), null, "a parameter's name that changes is a change of shape");
   const each = (seed: number) => Array.from({ length: 20 }, (_, i) => `<li class="row-item-${i}" data-stamp="${(seed * (i + 3)).toString(36)}">row</li>`).join("");
   assert.equal(volatileMarks(each(7919), each(104729)), null);

@@ -1051,6 +1051,10 @@ test("injection: a login bypass that opens a page carrying a fresh session ident
       if (u.pathname === "/login" && req.method === "POST") return to(m && m[2] === "OR" && m[3] === m[4] ? `/home;sid=${sid()}` : "/signin");
       // The value is compared as a value, behind a rule on the words of a tautology that answers with a page of its own.
       if (u.pathname === "/guarded" && req.method === "POST") return to(/ OR '(\w)'='\1/.test(v) ? `/blocked?id=${sid()}` : "/signin");
+      // An API login that refuses with a status, behind the same rule, which answers 200.
+      if (u.pathname === "/api/guarded" && req.method === "POST") return / OR '(\w)'='\1/.test(v) ? html(200, `<h1>Request held for review</h1><p>Incident ${sid()}</p>`) : html(401, "bad credentials");
+      // The same refusal, where a condition that holds returns the session.
+      if (u.pathname === "/api/login" && req.method === "POST") return m && m[2] === "OR" && m[3] === m[4] ? html(200, `{"session":"${sid()}"}`) : html(401, "bad credentials");
       // The same login, where the condition is numeric: this form has no closer to take away.
       if (u.pathname === "/numeric" && req.method === "POST") return to(/^\w+ OR (\d)=\1$/.test(v) ? `/home;sid=${sid()}` : "/signin");
       html(404, "");
@@ -1073,6 +1077,12 @@ test("injection: a login bypass that opens a page carrying a fresh session ident
     const g = await at("/guarded");
     assert.equal(g.state, "unproven", g.reason);
     assert.match(g.reason, /a filter on the words/);
+    const api = await at("/api/login");
+    assert.equal(api.state, "proven", api.reason);
+    assert.match(api.reason, /auth\/filter bypass/);
+    const held = await at("/api/guarded");
+    assert.equal(held.state, "unproven", held.reason);
+    assert.match(held.reason, /accepted too: a filter on the words/);
     const num = await at("/numeric");
     assert.equal(num.state, "unproven", num.reason);
     assert.match(num.reason, /no closer to take away/);
