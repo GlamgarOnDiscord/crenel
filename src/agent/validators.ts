@@ -114,6 +114,8 @@ export interface ValidatorEnv {
   onActor?: (actor: Actor) => void;
   /** Pages of the application one account may be read (the entry page and those it links) before a read between accounts is proven: what the run's request budget affords. Nine when not given. */
   pagesPerAccount?: number;
+  /** The probe families an injection claim that names none may send, when the request budget no longer holds them all (familiesWithin). */
+  injectionFamilies?: readonly InjectionKind[];
 }
 
 export interface Validator {
@@ -1173,6 +1175,24 @@ export function probeBreaker(name: string): { run<T>(send: () => Promise<T>): Pr
 export const INJECTION_KINDS = ["sql", "nosql", "xss", "template", "command", "code"] as const;
 export type InjectionKind = (typeof INJECTION_KINDS)[number];
 export const INJECTION_KIND_COST: Record<InjectionKind, number> = { sql: 42, nosql: 21, xss: 4, template: 5, command: 11, code: 20 };
+/**
+ * The probe families an injection claim that names none can still send with `left` requests: in the validator's own
+ * order (the strongest oracle first), each family whole or not at all, as long as the reserves add up. A family is
+ * never cut halfway, and the verdict names the ones that were not sent. Empty when none fits. Pure.
+ * A family is what detail.kind of that name sends (the command family also sends the code-evaluation forms), and
+ * its reserve is what it sends alone: families sent together share probes, so the sum is never under what they send.
+ * `skip` names the families the claim cannot use (the reflection probes of a value in a cookie): they take no room.
+ */
+export function familiesWithin(left: number, timing = false, skip: readonly InjectionKind[] = []): InjectionKind[] {
+  const out: InjectionKind[] = [];
+  let sum = 0;
+  for (const k of ["sql", "xss", "template", "command", "nosql", "code"] as const) {
+    if (skip.includes(k)) continue;
+    const cost = INJECTION_KIND_COST[k] + (k === "sql" && timing ? INJECTION_TIMING_COST : 0);
+    if (sum + cost <= left) { out.push(k); sum += cost; }
+  }
+  return out;
+}
 /** What detail.readUrl adds to an injection claim: one read of the page that renders the stored value after each probe of the family. */
 export const INJECTION_READ_COST: Partial<Record<InjectionKind, number>> = { template: 4, command: 10 };
 /** What the time-based probes add to an injection claim that asks for them (detail.timing): three forms, six samples each. */
@@ -1241,7 +1261,15 @@ const exploreInjectionValidator: Validator = {
     const kind = typeof d.kind === "string" && (INJECTION_KINDS as readonly string[]).includes(d.kind) ? d.kind as InjectionKind : null;
     // A value in a cookie of the client's own is one only that client sends: markup it brings back runs in the
     // browser that sent it and in no other, so the reflection probes are not sent there.
-    const want = (...k: InjectionKind[]) => (!kind || k.includes(kind)) && !(where === "cookie" && k.length === 1 && k[0] === "xss");
+    // A claim that names no family sends them all, or those the run says its request budget still holds.
+    const held = !kind && env.injectionFamilies ? env.injectionFamilies : null;
+    const want = (...k: InjectionKind[]) => (kind ? k.includes(kind) : !held || k.some((x) => held.includes(x))) && !(where === "cookie" && k.length === 1 && k[0] === "xss");
+    // What a partial sweep says of itself, on every way out: the families sent (the reflection probes are never
+    // sent for a cookie) and the ones the budget did not hold.
+    const sentFamilies = held?.filter((k) => !(where === "cookie" && k === "xss")) ?? [];
+    const only = kind ? ` Only the ${kind} probes were sent (detail.kind): submit it without kind to send every family.`
+      : held ? ` Only the ${sentFamilies.join(", ") || "no"} probes were sent: the request budget did not hold the others (${INJECTION_KINDS.filter((k) => !sentFamilies.includes(k)).join(", ")}), which says nothing about them.` : "";
+    const partial = held ? only : "";
 
     // Second order (detail.readUrl): the request stores the value and another page renders it. Only a computation
     // tied to a nonce is read there (a template the page evaluates, a command a later step runs): the nonce is
@@ -1521,11 +1549,11 @@ const exploreInjectionValidator: Validator = {
         } catch (e) { leads.push(`timing probe failed: ${(e as Error).message}`); }
       }
     }
-    if (breaker.halted()) return no(`not tested to the end: ${breaker.halted()}`, ev(leads.slice(0, 2).join(" | ")));
-    if (limited) return no(`a rate limiter answered (HTTP ${limited}) while the probes were sent: nothing can be concluded from them. Replay this claim later, once the limit has passed`);
-    const only = kind ? ` Only the ${kind} probes were sent (detail.kind): submit it without kind to send every family.` : "";
+    if (breaker.halted()) return no(`not tested to the end: ${breaker.halted()}.${partial}`, ev(leads.slice(0, 2).join(" | ")));
+    if (limited) return no(`a rate limiter answered (HTTP ${limited}) while the probes were sent: nothing can be concluded from them. Replay this claim later, once the limit has passed.${partial}`);
+
     // A route that is not there answers every probe alike, and its error page often prints the URL back.
-    if (statuses.size === 1 && statuses.has(404)) return no(`every probe was answered HTTP 404 at ${pathOnly(url0)}, the baseline value included: nothing can be read from it. If the route may be wrong, read the page that links to it and submit the claim with the URL and method its form really uses`);
+    if (statuses.size === 1 && statuses.has(404)) return no(`every probe was answered HTTP 404 at ${pathOnly(url0)}, the baseline value included: nothing can be read from it. If the route may be wrong, read the page that links to it and submit the claim with the URL and method its form really uses.${partial}`);
     return no((leads.length ? `not proven; leads: ${leads.slice(0, 3).join("; ")}` : "no injection proven (no differential, reflection or computation)") + only, ev(leads.slice(0, 2).join(" | ")));
   },
 };

@@ -605,3 +605,25 @@ test("triageLeads: a refuted claim and a repeat of a proven finding are not lead
   assert.equal(r.superseded, 2);
   assert.deepEqual(r.refuted.map((x) => x.location), ["GET /notes/2", "GET /files/9"]);
 });
+
+test("explore: an injection claim that names no family sends the families the request budget still holds", async () => {
+  const claim = { tool: "claim.submit", args: { class: "injection", title: "Plan injectable", severity: "medium", reasoning: "r", detail: { url: "/rpc/billing.getPlan?q=1", param: "q" } } };
+  // 30 requests: the reconnaissance takes one, the whole sweep reserves more than what is left.
+  const t = await setup({ options: { explore: { maxRequests: 30 } }, script: [turn([claim], true)] });
+  try {
+    await t.run.start();
+    const v = events(t.run, "verdict").map((e) => e.verdict as { state: string; reason: string })[0]!;
+    assert.equal(v.state, "unproven");
+    assert.match(v.reason, /Only the xss, template, command probes were sent: the request budget did not hold the others \(sql, nosql, code\), which says nothing about them/);
+    const sent = events(t.run, "net").filter((e) => String(e.url).includes("billing.getPlan")).length;
+    assert.ok(sent > 0 && sent <= 20, `${sent} probes for three families that reserve 20`);
+  } finally { t.close(); }
+  // Nothing fits: the refusal says what the proof reserves and what is left, and nothing is sent.
+  const u = await setup({ options: { explore: { maxRequests: 3 } }, script: [turn([claim], true)] });
+  try {
+    await u.run.start();
+    const v = events(u.run, "verdict").map((e) => e.verdict as { state: string; reason: string })[0]!;
+    assert.match(v.reason, /^request budget too low to replay it: this proof reserves \d+ requests and [0-3] are left$/);
+    assert.equal(events(u.run, "net").filter((e) => String(e.url).includes("billing.getPlan")).length, 0);
+  } finally { u.close(); }
+});
