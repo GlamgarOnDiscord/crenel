@@ -859,7 +859,7 @@ export class Explorer {
     const room = this.d.budget.maxRequests - this.requests - around;
     // The reflection probes are never sent for a value in a cookie: they take no room in what is packed.
     const families = a.class === "injection" && need > room && !(typeof a.detail.kind === "string" && (INJECTION_KINDS as readonly string[]).includes(a.detail.kind)) ? familiesWithin(room, a.detail.timing === true, a.detail.where === "cookie" ? ["xss"] : []) : [];
-    let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks, pagesPerAccount, ...(families.length ? { injectionFamilies: families } : {}) };
+    let env: ValidatorEnv = { scope: this.scope, projectDir: this.d.projectDir, options: this.options, stagingUrl: this.d.config.scope.stagingUrl, checks: this.d.checks, pagesPerAccount, ...(families.length ? { injectionFamilies: families } : {}), ...(a.class === "injection" ? { injectionRoom: room } : {}) };
     let verdict: ClaimVerdict;
     const actors = new Set<string>();
     const offline = new Scope({ allowedHosts: [], signal: this.ac.signal });

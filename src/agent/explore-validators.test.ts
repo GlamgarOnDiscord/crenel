@@ -2814,3 +2814,41 @@ test("injection: a partial sweep says so on every way out, and never counts the 
     assert.doesNotMatch((await validateClaim({ id: "c", class: "explore.injection", source: "llm", detail: { url: "/gone", param: "q", kind: "command" } }, env)).reason, /request budget did not hold/);
   } finally { srv.close(); }
 });
+
+test("injection: on a route whose answer redirects, the probe families are packed again at what a request really costs", async () => {
+  // A form that answers every POST with a redirect to the page that shows the result: two requests a probe.
+  // The same form on /direct answers in place: one request a probe.
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://x");
+    if (req.method === "POST" && u.pathname === "/hop") { req.resume(); req.on("end", () => { res.writeHead(302, { location: "/shown" }); res.end(); }); return; }
+    res.writeHead(200, { "content-type": "text/html" }); res.end("<html><body><p>nothing found</p></body></html>");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-hop-"));
+  try {
+    const run = async (detail: Record<string, unknown>, room?: number) => {
+      const scope = new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base });
+      const v = await validateClaim(claim("explore.injection", { param: "q", where: "body", method: "POST", value: "tea", ...detail }), { scope, projectDir: dir, stagingUrl: base, checks: [], options: {}, ...(room === undefined ? {} : { injectionRoom: room }) });
+      return { v, sent: scope.requestsSent };
+    };
+    // 60 requests left, two a probe: 29 probes fit, which is xss, template and command, each whole. sql does not.
+    const hop = await run({ url: "/hop" }, 60);
+    assert.equal(hop.v.state, "unproven");
+    assert.match(hop.v.reason, /Only the xss, template, command probes were sent: the request budget did not hold the others \(sql, nosql, code\): each request to \/hop costs 2 \(its answer redirects/);
+    assert.ok(hop.sent <= 60, `the sweep stays within what was left (${hop.sent} sent)`);
+    // The same room on a route that answers in place: nothing is packed again, every family is sent as before.
+    const direct = await run({ url: "/direct" }, 60);
+    assert.doesNotMatch(direct.v.reason, /Only the/);
+    assert.ok(direct.sent > hop.sent, "a full sweep sends more than the packed one");
+    // Without what the budget holds (a validator run alone), the route is swept whole whatever a probe costs.
+    assert.doesNotMatch((await run({ url: "/hop" })).v.reason, /Only the/);
+    // A family asked for by name that no longer fits at that cost is refused with the count, and sends nothing more.
+    const named = await run({ url: "/hop", kind: "sql" }, 60);
+    assert.match(named.v.reason, /request budget too low for the sql probes: each request to \/hop costs 2 .*they need 84 requests and 58 are left/);
+    assert.equal(named.sent, 2, "the one request that measured the cost, and its redirect");
+    // And one that fits is sent whole.
+    const fits = await run({ url: "/hop", kind: "nosql" }, 60);
+    assert.doesNotMatch(fits.v.reason, /budget too low/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
