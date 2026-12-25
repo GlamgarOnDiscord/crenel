@@ -364,20 +364,30 @@ test("login: a form served on another page than the address it posts to is found
 });
 
 test("login: the cookies of the page a login leads to join the session, as in a browser", async () => {
-  const gets: string[] = [];
+  const gets: string[] = [], elsewhere: string[] = [];
+  // Another origin the scope allows: only the origin of the login keeps the walk from going there.
+  const other: Server = createServer((req, res) => { elsewhere.push(req.url ?? ""); res.writeHead(200, { "set-cookie": "foreign=1; Path=/" }); res.end("elsewhere"); });
+  await new Promise<void>((r) => other.listen(0, "127.0.0.1", r));
+  const otherBase = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
   const server: Server = createServer((req, res) => {
     const u = new URL(req.url!, "http://x"), cookie = req.headers.cookie ?? "";
     let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => {
       if (req.method === "POST") {
         const f = new URLSearchParams(raw), ok = f.get("password") === "pw-ana";
-        if (u.pathname === "/login") { res.writeHead(ok ? 302 : 200, ok ? { location: "/welcome", "set-cookie": "sid=s-ana-0123456789abcdef; Path=/; HttpOnly" } : {}); return res.end(ok ? "" : "wrong"); }
-        if (u.pathname === "/api/login") { res.writeHead(ok ? 200 : 401, { "content-type": "application/json", ...(ok ? { "set-cookie": "sid=s-ana-0123456789abcdef; Path=/" } : {}) }); return res.end("{}"); }
-        if (u.pathname === "/sso/login") { res.writeHead(ok ? 302 : 200, ok ? { location: "http://elsewhere.invalid/landing", "set-cookie": "sid=s-ana-0123456789abcdef; Path=/" } : {}); return res.end(""); }
+        const opened = { "set-cookie": "sid=s-ana-0123456789abcdef; Path=/; HttpOnly" };
+        if (u.pathname === "/login") { res.writeHead(ok ? 302 : 200, ok ? { location: "/welcome", ...opened } : {}); return res.end(ok ? "" : "wrong"); }
+        if (u.pathname === "/api/login") { res.writeHead(ok ? 200 : 401, { "content-type": "application/json", ...(ok ? opened : {}) }); return res.end("{}"); }
+        if (u.pathname === "/sso/login") { res.writeHead(ok ? 302 : 200, ok ? { location: `${otherBase}/landing`, ...opened } : {}); return res.end(""); }
+        if (u.pathname === "/again/login") { res.writeHead(ok ? 307 : 200, ok ? { location: "/welcome", ...opened } : {}); return res.end(""); }
+        if (u.pathname === "/out/login") { res.writeHead(ok ? 303 : 200, ok ? { location: "/bye", ...opened } : {}); return res.end(""); }
       }
       gets.push(`${u.pathname} ${cookie}`);
       // The page after the login sends the browser on, and each page sets something the application later expects.
       if (u.pathname === "/welcome") { res.writeHead(302, { location: "/home", "set-cookie": "seen=1; Path=/" }); return res.end(); }
-      if (u.pathname === "/home") { res.writeHead(200, { "set-cookie": ["lang=fr; Path=/", "sid=s-ana-rotated-0123456789; Path=/", "promo=x; Max-Age=0"] }); return res.end("<h1>home</h1>"); }
+      if (u.pathname === "/home") { res.writeHead(302, { location: "/third", "set-cookie": ["lang=fr; Path=/", "sid=s-ana-rotated-0123456789; Path=/", "promo=x; Max-Age=0"] }); return res.end(); }
+      if (u.pathname === "/third") { res.writeHead(200, { "set-cookie": "third=1; Path=/" }); return res.end("<h1>third</h1>"); }
+      // A page that ends the session it was given.
+      if (u.pathname === "/bye") { res.writeHead(200, { "set-cookie": "sid=; Path=/; Max-Age=0" }); return res.end("bye"); }
       res.writeHead(404); res.end();
     });
   });
@@ -390,13 +400,17 @@ test("login: the cookies of the page a login leads to join the session, as in a 
     const jar = new Map((s.cookie ?? "").split("; ").map((c) => c.split("=") as [string, string]));
     assert.deepEqual([...jar.keys()].sort(), ["lang", "seen", "sid"], s.cookie);
     assert.equal(jar.get("sid"), "s-ana-rotated-0123456789", "a session the landing page renews is the one kept");
-    assert.deepEqual(gets.map((g) => g.split(" ")[0]), ["/welcome", "/home"], "the redirect is followed, two pages at most, each read once");
+    assert.deepEqual(gets.map((g) => g.split(" ")[0]), ["/welcome", "/home"], "the redirect is followed, two pages at most, each read once: the third page is not read");
     assert.match(gets[1]!, /sid=s-ana-0123456789abcdef/); assert.match(gets[1]!, /seen=1/);
     // A login that answers without a redirect is left as it is: nothing more is read.
     gets.length = 0;
     assert.equal((await login(ctx, spec("/api/login"), { T_PW: "pw-ana" })).cookie, "sid=s-ana-0123456789abcdef");
-    // A redirect to another origin is not followed.
+    // A redirect to another origin is not followed, though the scope would let the request through.
     assert.equal((await login(ctx, spec("/sso/login"), { T_PW: "pw-ana" })).cookie, "sid=s-ana-0123456789abcdef");
-    assert.deepEqual(gets, []);
-  } finally { await new Promise<void>((r) => server.close(() => r())); }
+    // A 307 would have a browser send the form again: it is not a page to land on.
+    assert.equal((await login(ctx, spec("/again/login"), { T_PW: "pw-ana" })).cookie, "sid=s-ana-0123456789abcdef");
+    assert.deepEqual(gets, []); assert.deepEqual(elsewhere, []);
+    // A landing page that clears the session leaves none, as in a browser.
+    await assert.rejects(login(ctx, spec("/out/login"), { T_PW: "pw-ana" }), /opened a session that the page it leads to cleared/);
+  } finally { await new Promise<void>((r) => server.close(() => r())); await new Promise<void>((r) => other.close(() => r())); }
 });

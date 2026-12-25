@@ -17,6 +17,9 @@ test("counterCookies: a small number for each account under one name, and not th
   assert.deepEqual(counterCookies("member=1", "account=2"), [], "another name is another cookie");
   assert.deepEqual(counterCookies("member=u1", "member=u2"), []);
   assert.deepEqual(counterCookies("", "member=2"), []);
+  // A value sent in quotes is read without them, and two cookies of one name are both read.
+  assert.deepEqual(counterCookies('sess=k9; member="1"', 'member="2"; sess=p0'), [{ name: "member", from: "1", to: "2" }]);
+  assert.deepEqual(counterCookies("member=1; member=7", "member=2"), [{ name: "member", from: "1", to: "2" }, { name: "member", from: "7", to: "2" }]);
 });
 
 test("session-forge: an account number in a cookie of its own is proven when the server follows it, and not when the session decides", async () => {

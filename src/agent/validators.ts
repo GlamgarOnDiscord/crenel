@@ -448,7 +448,8 @@ export interface ExploreRequest {
  * character, anything outside Latin-1), which goes percent-encoded. Pure.
  */
 export function withCookies(header: string | undefined, set: Record<string, string>): string {
-  const safe = (v: string) => v.replace(/[;\u0000-\u001f\u007f]|[^\u0000-\u00ff]/g, (c) => encodeURIComponent(c));
+  // By whole characters: one outside the plane a string holds in a single unit is encoded as one, and half of one as the replacement character.
+  const safe = (v: string) => v.replace(/[;\u0000-\u001f\u007f]|[^\u0000-\u00ff]/gu, (c) => { try { return encodeURIComponent(c); } catch { return "%EF%BF%BD"; } });
   const pairs = (header ?? "").split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="); return (i > 0 ? [c.slice(0, i), c.slice(i + 1)] : [c, ""]) as [string, string]; });
   for (const [name, value] of Object.entries(set)) {
     if (!/^[^\s;=,]+$/.test(name)) continue;
@@ -1115,9 +1116,10 @@ const exploreInjectionValidator: Validator = {
     const heldCookie = (): string | undefined => {
       const a = parseActor(d.as);
       const h = a && a !== "anon" ? sessionCookie(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[a], Date.now(), url0, env.stagingUrl) : undefined;
-      return h?.split(";").map((c) => c.trim()).find((c) => c.startsWith(`${d.param as string}=`))?.slice((d.param as string).length + 1) || undefined;
+      return h?.split(";").map((c) => c.trim()).find((c) => c.startsWith(`${d.param as string}=`))?.slice((d.param as string).length + 1);
     };
     if (where === "cookie") { const a = parseActor(d.as); if (a && a !== "anon") await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl); }
+    // An empty cookie the account holds is its reference too: the probes are compared with what the account sends.
     const baseVal = typeof d.value === "string" && d.value ? d.value : (where === "cookie" ? heldCookie() : undefined) ?? "1";
     const pname = hasParam ? d.param as string : gql ? "gql-arg" : inPath ? (d.url.split("?")[0]!.includes("__INJECT__") ? "path-segment" : "the placeholder in the query") : (/"([^"]{1,60})"\s*:\s*"__INJECT__"/.exec(template ?? "")?.[1] ?? "__INJECT__");
     const actor = parseActor(d.as);
@@ -2994,15 +2996,18 @@ const exploreSessionForgeValidator: Validator = {
     for (const [f, t] of pairs) for (const forged of forgeCookies(own, f, t)) if (!ways.some((w) => w.forged.header === forged.header)) ways.push({ forged, from: f, to: t });
     // A cookie both accounts hold under one name, a small number for each and not the same: the number the
     // application gave each account, whatever the config says of their ids. It is rewritten in that cookie only.
-    for (const c of counterCookies(own, theirs)) for (const forged of forgeCookies(own, c.from, c.to)) if (forged.cookie === c.name && forged.coding === "plain" && !ways.some((w) => w.forged.header === forged.header)) ways.push({ forged, from: c.from, to: c.to });
-    if (!ways.length) return no(`no cookie of account ${A} carries its name or id readable (as it is, URL-encoded, base64, or base64 in one field of a value of several): there is nothing to rewrite. A cookie that is only a random identifier is not forged this way`);
+    const counted: typeof ways = [];
+    for (const c of counterCookies(own, theirs)) for (const forged of forgeCookies(own, c.from, c.to)) if (forged.cookie === c.name && forged.coding === "plain" && ![...ways, ...counted].some((w) => w.forged.header === forged.header)) counted.push({ forged, from: c.from, to: c.to });
+    // Four ways are tried: the numbered cookies keep up to two of them, whatever the names found.
+    const tried = [...byPlace(ways).slice(0, 4 - Math.min(2, counted.length)), ...byPlace(counted)].slice(0, 4);
+    if (!tried.length) return no(`no cookie of account ${A} carries its name or id readable (as it is, URL-encoded, base64, or base64 in one field of a value of several): there is nothing to rewrite. A cookie that is only a random identifier is not forged this way`);
     const page = (r: SafeResponse) => `${r.status} ${r.headers.get("location") ?? ""}\n${r.body}`;
     const withCookie = (cookie?: string) => sendAs({ url }, "anon", env, url, cookie ? { cookie } : undefined, false);
     const attackerRes = await sendAs({ url }, attacker, env, url, undefined, false), victimRes = await sendAs({ url }, victim, env, url, undefined, false);
     const visitorRes = await withCookie(), victimAgain = await sendAs({ url }, victim, env, url, undefined, false);
     const how = (f: ForgedCookie) => (f.coding === "plain" ? "as it is" : `as ${f.coding}`);
     let first: ClaimVerdict | undefined;
-    for (const w of byPlace(ways).slice(0, 4)) {
+    for (const w of tried) {
       // The control is written the same way, in the same cookie, with a name that cannot exist.
       const nobody = forgeCookies(own, w.from, /^\d+$/.test(w.from) ? `9${randomBytes(4).readUInt32BE(0)}` : `crenel-nobody-${randomBytes(4).toString("hex")}`).find((n) => n.index === w.forged.index && n.coding === w.forged.coding);
       if (!nobody) continue;

@@ -88,10 +88,12 @@ export function forgeCookies(header: string, from: string, to: string): ForgedCo
  * a cookie the two hold alike (a preference) names nobody. Pure.
  */
 export function counterCookies(mine: string, theirs: string): { name: string; from: string; to: string }[] {
-  const jar = (h: string) => new Map(h.split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="); return (i > 0 ? [c.slice(0, i), c.slice(i + 1)] : [c, ""]) as [string, string]; }));
-  const small = (v: string | undefined): v is string => v !== undefined && /^\d{1,10}$/.test(v);
-  const other = jar(theirs);
-  return [...jar(mine)].flatMap(([name, from]) => { const to = other.get(name); return small(from) && small(to) && from !== to ? [{ name, from, to }] : []; });
+  // Every cookie of a jar, namesakes included (a browser may hold two), each read without the quotes it may be sent in.
+  const jar = (h: string) => h.split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="), v = i > 0 ? c.slice(i + 1) : ""; return [i > 0 ? c.slice(0, i) : c, v.length >= 2 && v.startsWith('"') && v.endsWith('"') ? v.slice(1, -1) : v] as const; });
+  const small = (v: string) => /^\d{1,10}$/.test(v);
+  const out: { name: string; from: string; to: string }[] = [];
+  for (const [name, from] of jar(mine)) for (const [other, to] of jar(theirs)) if (other === name && small(from) && small(to) && from !== to && !out.some((o) => o.name === name && o.from === from && o.to === to)) out.push({ name, from, to });
+  return out;
 }
 /**
  * The same ways, one per place (a cookie, a field of it, a layer of encoding) before a second way to write the same

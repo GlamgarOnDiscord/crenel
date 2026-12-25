@@ -16,6 +16,9 @@ test("withCookies: a named cookie replaces its namesake where it stands, a new o
   assert.equal(withCookies(undefined, { member: "7" }), "member=7");
   assert.equal(withCookies("sess=abc", { member: "1; drop\n\u00e9\u4e2d" }), "sess=abc; member=1%3B drop%0A\u00e9%E4%B8%AD");
   assert.equal(withCookies("sess=abc", { "bad name": "x", "a=b": "x" }), "sess=abc", "a name that is not a cookie name is not written");
+  // A character outside the basic plane is one character, and half of one never throws.
+  assert.equal(withCookies("", { v: "a\u{1F600}b" }), "v=a%F0%9F%98%80b");
+  assert.equal(withCookies("", { v: "a\ud83db" }), "v=a%EF%BF%BDb");
   assert.deepEqual(injectParam({ url: "/p", cookies: { theme: "dark" } }, "member", "9", "cookie"), { url: "/p", method: "GET", cookies: { theme: "dark", member: "9" } });
 });
 
@@ -59,6 +62,12 @@ test("injection in a cookie: a number the page trusts from the client's cookie i
     const echo = await validateClaim(mk({ url: "/echo", param: "theme", where: "cookie", as: "a", kind: "xss" }), env);
     assert.equal(echo.state, "unproven", echo.reason);
     assert.deepEqual(seen, [], "no probe sent");
-    assert.doesNotMatch((await validateClaim(mk({ url: "/echo", param: "theme", where: "cookie", as: "a" }), env)).reason, /XSS: /);
+    const every = await validateClaim(mk({ url: "/echo", param: "theme", where: "cookie", as: "a" }), env);
+    assert.equal(every.state, "unproven", every.reason);
+    assert.doesNotMatch(every.reason, /Reflected XSS/);
+    // An empty cookie the account holds is the reference: the first request sends it as the account does.
+    seen.length = 0;
+    await validateClaim(mk({ url: "/profile", param: "member", where: "cookie", as: "a", kind: "sql" }), { ...env, options: { "authz-matrix": { accounts: { a: { cookie: "sess=s-a-91c2d07e44; member=" } } } } });
+    assert.equal(seen[0], "/profile ");
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
