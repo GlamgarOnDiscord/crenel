@@ -19,7 +19,7 @@
 // Modes: off (nothing), assist (read tools, small budget), full (adds the
 // toolbox with free arguments and writes under the gate, larger budget).
 
-import { FOOTHOLD_CLASSES, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_READ_COST, INJECTION_TIMING_COST, familiesWithin, pagesHeld, type InjectionKind } from "./validators.js";
+import { FOOTHOLD_CLASSES, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_READ_COST, INJECTION_TIMING_COST, familiesWithin, LEAVES_ASKS, pagesHeld, type InjectionKind } from "./validators.js";
 import { writeLikeBrowser } from "./formtoken.js";
 import { apiOperations, describeOperations, untested, type ApiOperation } from "./apidoc.js";
 import { createHash } from "node:crypto";
@@ -531,7 +531,8 @@ export class Explorer {
     const accounts = ((this.options["authz-matrix"] ?? {}) as { accounts?: Record<string, unknown> }).accounts ?? {};
     const owners = cls === "cross-actor" ? [actor(detail.owner, "b")] : Object.keys(accounts).filter((k) => k !== reader);
     const held = (k: string) => pagesHeld(this.scope, k, this.d.config.scope.stagingUrl);
-    return ((held(reader) ? 0 : 1) + (owners.some((k) => k !== "anon" && !held(k)) ? 1 : 0)) * perAccount;
+    // Each account's pages, and the links of its entry page that may be asked once more without following.
+    return ((held(reader) ? 0 : 1) + (owners.some((k) => k !== "anon" && !held(k)) ? 1 : 0)) * (perAccount + LEAVES_ASKS);
   }
 
   private budgetLeft(n = 1): string | null {
