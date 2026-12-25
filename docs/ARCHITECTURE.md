@@ -213,7 +213,12 @@ page set, each replacing the session's own of that name
 second attempt is made only when that page carries a token the request did not
 send, and a refused write changed nothing. A request with no body is an empty form
 only as a POST. The page is read as the same client, with its own headers, then the
-page the request names as its referer, on the same origin only. A field the request
+page the request names as its referer, on the same origin only. When neither carries
+a token, the form may be served on another page than the address it posts to (a
+sign-in page that posts to a sessions route): the page at the staging URL and the
+pages of its origin it links to are read once per kind of reader (a visitor, each
+account), and a route is given the tokens of the form that posts to it, read fresh,
+never those of another form. A field the request
 already sets is never replaced. Once known, a route's tokens go with every write to
 it; a token good for one write is read before each write; a route whose refusals
 outlive fresh tokens refuses for its own reasons and is left alone. This applies to

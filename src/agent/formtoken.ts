@@ -3,6 +3,8 @@
 // nothing behind the form can be proven. This is what a browser sends, taken from the same session's own page:
 // generic, by the shape of the value (a hidden field holding a long opaque token), never by a framework's name.
 
+import { linkedPages } from "./published.js";
+
 const attr = (tag: string, name: string): string | undefined => {
   const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i").exec(tag);
   if (!m) return undefined;
@@ -49,6 +51,18 @@ export function formTokens(html: string, at?: { page: string; to: string }): For
   return { fields, ...(meta ? { meta, header } : {}) };
 }
 
+const placeOf = (u: string): string => { const x = new URL(u); return x.origin + x.pathname.replace(/\/$/, ""); };
+/** The places (origin and path) the forms of a page post a token to: a form that writes, and holds a token. Pure. */
+export function formPlaces(html: string, page: string): string[] {
+  const out: string[] = [];
+  for (const form of html.match(/<form\b[^>]*>[\s\S]*?<\/form>/gi) ?? []) {
+    const open = /^<form\b[^>]*>/i.exec(form)![0];
+    if ((attr(open, "method") ?? "get").toLowerCase() === "get" || !Object.keys(hiddenTokens(form)).length) continue;
+    try { const at = placeOf(new URL(attr(open, "action") || page, page).toString()); if (!out.includes(at)) out.push(at); } catch { /* not a URL */ }
+  }
+  return out;
+}
+
 /** The body with the token fields it does not already set. Form-encoded and multipart bodies only: null for another
  *  kind of body, or when there is nothing to add. A request with no body and no declared type is an empty form only
  *  as a POST, the one write a form sends: a bare DELETE or PATCH is left as it is. Pure. */
@@ -80,7 +94,46 @@ export function withFormTokens(body: string | undefined, contentType: string | u
 export const forgeryRefusal = (status: number): boolean => status === 403 || status === 419 || status === 422;
 
 interface Answer { status: number; body: string }
-interface Page extends Answer { /** The name=value pairs of the cookies the page set. */ cookies?: string[] }
+interface Page extends Answer { /** The name=value pairs of the cookies the page set. */ cookies?: string[]; /** Where the answer came from, once redirects were followed. */ url?: string; /** Where an unfollowed redirect points. */ to?: string }
+/** The site a write belongs to, as one kind of reader browses it: `who` names the reader (a visitor, an account),
+ *  `entry` is the page it starts from. Readers that see the same pages share a name: the pages are read once for all. */
+export interface Site { who: string; entry: string }
+// Where each session found the site's forms, starting from its entry page: the page of a form, by the place it posts to.
+const formsSeen = new WeakMap<object, Map<string, Promise<Map<string, string>>>>();
+const sameOrigin = (a: string, b: string): boolean => { try { return new URL(a).origin === new URL(b).origin; } catch { return false; } };
+
+/** A form is often served on one page and posted to another address, which has no page of its own (a login form
+ *  that posts to a sessions route). A browser gets there from the entry page: that page and the pages it links to
+ *  are read once per session, and each token-carrying form is filed under the place it posts to. */
+function formPages(run: object, site: Site, page: (url: string) => Promise<Page>): Promise<Map<string, string>> {
+  let per = formsSeen.get(run);
+  if (!per) formsSeen.set(run, (per = new Map()));
+  let origin: string;
+  try { origin = new URL(site.entry).origin; } catch { return Promise.resolve(new Map()); }
+  const k = `${site.who}|${origin}`;
+  let seen = per.get(k);
+  if (!seen) per.set(k, (seen = (async () => {
+    const found = new Map<string, string>();
+    // A page of the site, wherever a redirect of the site sends its reader (three hops at most).
+    const open = async (url: string): Promise<{ body: string; at: string } | undefined> => {
+      try {
+        for (let hop = 0, at = url; hop < 4; hop++) {
+          const p = await page(at), where = p.url && sameOrigin(p.url, origin) ? p.url : at;
+          if (p.status >= 300 && p.status < 400 && p.to) { const next = new URL(p.to, where).toString(); if (!sameOrigin(next, origin)) return undefined; at = next; continue; }
+          return p.status >= 400 || (p.url !== undefined && !sameOrigin(p.url, origin)) ? undefined : { body: p.body, at: where };
+        }
+      } catch { /* unread */ }
+      return undefined;
+    };
+    const file = (p: { body: string; at: string }) => { for (const place of formPlaces(p.body, p.at)) if (!found.has(place)) found.set(place, p.at); };
+    const entry = await open(site.entry);
+    if (!entry) return found;
+    file(entry);
+    for (const u of linkedPages(entry.body, entry.at)) { const p = await open(u); if (p) file(p); }
+    return found;
+  })()));
+  return seen;
+}
 // What each session learned, per run (the scope object) and per route: the tokens of its page (null: its page carries
 // none, or they do not lift the refusal), whether they change at every read, and how often a refusal outlived them.
 interface Learned { tokens: FormTokens | null; rotating?: boolean; strikes: number }
@@ -89,12 +142,14 @@ const sameTokens = (a: FormTokens, b: FormTokens) => JSON.stringify([a.fields, a
 
 /** Send a write the way a browser would. `send` sends the request with the given body, extra headers and extra
  *  cookies; `page` reads a page with the same session. Once a route's tokens are known they go with every write to it.
- *  On a refusal they are read from the route's own page, then from the page the request names as its referer, and the
- *  write is sent once more. A route whose refusals outlive fresh tokens refuses for its own reasons: it is left alone. */
+ *  On a refusal they are read from the route's own page, then from the page the request names as its referer, then,
+ *  when `site` is given, from the page of the site whose form posts to this route (found from the entry page), and
+ *  the write is sent once more. A route whose refusals outlive fresh tokens refuses for its own reasons: it is left alone. */
 export async function sendWithFormTokens<R extends Answer>(o: {
   run: object; key: string; url: string; method?: string; referer?: string; body: string | undefined; contentType: string | undefined;
   send: (body: string | undefined, headers: Record<string, string>, cookie: string | undefined) => Promise<R>;
   page: (url: string) => Promise<Page>;
+  site?: Site;
 }): Promise<R> {
   let map = learned.get(o.run);
   if (!map) learned.set(o.run, (map = new Map()));
@@ -115,7 +170,17 @@ export async function sendWithFormTokens<R extends Answer>(o: {
         return { ...t, ...(cookie ? { cookie } : {}) };
       } catch { /* the next page */ }
     }
-    return null;
+    // Neither carries one: the form may be served elsewhere. Only the form that posts here gives its tokens.
+    if (!o.site || !sameOrigin(o.site.entry, o.url)) return null;
+    try {
+      const from = (await formPages(o.run, o.site, o.page)).get(placeOf(o.url));
+      if (!from) return null;
+      const p = await o.page(from), at = p.url && sameOrigin(p.url, from) ? p.url : from;
+      if (p.status >= 400 || !formPlaces(p.body, at).includes(placeOf(o.url))) return null;
+      const t = formTokens(p.body, { page: at, to: o.url });
+      const cookie = (p.cookies ?? []).map((c) => c.split(";")[0]!.trim()).filter((c) => /^[^=\s]+=/.test(c)).join("; ");
+      return { ...t, ...(cookie ? { cookie } : {}) };
+    } catch { return null; }
   };
   const st = map.get(o.key);
   if (st && (st.tokens === null || st.strikes >= 2)) { const d = dress(st.tokens); return o.send(d.body, d.headers, d.cookie); }
@@ -141,9 +206,10 @@ export async function sendWithFormTokens<R extends Answer>(o: {
 const header = (h: Record<string, string>, name: string): string | undefined => { for (const k of Object.keys(h)) if (k.toLowerCase() === name) return h[k]; return undefined; };
 
 /** The same, for a request about to go through a fetch: `fetchIt` sends it with the given headers and body. Reads are
- *  sent as they are. The referer counts only on the request's own origin. */
-export async function writeLikeBrowser<R extends Answer & { headers: Headers }>(o: {
-  run: object; who: string; url: string; method: string; headers: Record<string, string>; body: string | undefined;
+ *  sent as they are. The referer counts only on the request's own origin. With `site`, a form served on another page
+ *  than the one it posts to is found from the site's entry page. */
+export async function writeLikeBrowser<R extends Answer & { headers: Headers; url?: string }>(o: {
+  run: object; who: string; url: string; method: string; headers: Record<string, string>; body: string | undefined; site?: Site;
   fetchIt: (method: string, url: string, headers: Record<string, string>, body: string | undefined) => Promise<R>;
 }): Promise<R> {
   const method = o.method.toUpperCase();
@@ -165,6 +231,7 @@ export async function writeLikeBrowser<R extends Answer & { headers: Headers }>(
   return sendWithFormTokens<R>({
     run: o.run, key: `${o.who}|${u.origin}${u.pathname}`, url: o.url, method, referer, body: o.body, contentType: header(o.headers, "content-type"),
     send: (body, headers, cookie) => o.fetchIt(method, o.url, cookie ? { ...sent, ...headers, ...cookieOf(cookie) } : { ...o.headers, ...headers }, body),
-    page: async (url) => { const r = await o.fetchIt("GET", url, reading, undefined); return { status: r.status, body: r.body, cookies: r.headers.getSetCookie?.() ?? [] }; },
+    page: async (url) => { const r = await o.fetchIt("GET", url, reading, undefined); return { status: r.status, body: r.body, cookies: r.headers.getSetCookie?.() ?? [], ...(r.url ? { url: r.url } : {}), ...(r.headers.get("location") ? { to: r.headers.get("location")! } : {}) }; },
+    ...(o.site?.entry ? { site: o.site } : {}),
   });
 }

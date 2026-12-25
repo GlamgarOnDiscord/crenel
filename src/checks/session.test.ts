@@ -281,6 +281,15 @@ function tokenLogins(): Promise<{ base: string; srv: Server; hits: string[] }> {
         return page({ location: "/ex/home" }, "", 302);
       }
       if (u.pathname === "/ex/me") { const s = sessions.get(ck("connect.sid") ?? ""); return s?.user ? page({}, `hello ${s.user}`) : page({}, "login required", 401); }
+      // A form served at one address and posted to another, which answers a read with a page that has no form.
+      if (u.pathname === "/rs/login" && req.method === "GET") { const t = `rs${++n}z${"2".repeat(20)}`; return page({ "set-cookie": `rs_csrf=${t}; Path=/` }, `<form method="post" action="/rs/sessions"><input type="hidden" name="authenticity_token" value="${t}"><input name="email"><input name="password" type="password"></form>`); }
+      if (u.pathname === "/rs/sessions" && req.method === "GET") return page({}, "Sessions Index");
+      if (u.pathname === "/rs/sessions" && req.method === "POST") {
+        if (!f.authenticity_token || f.authenticity_token !== ck("rs_csrf")) return page({}, "forbidden", 403);
+        if (users[f.email ?? ""] !== f.password) return page({ location: "/rs/login" }, "", 302);
+        return page({ location: "/rs/home", "set-cookie": `auth=rs-${f.email}; Path=/; HttpOnly` }, "", 302);
+      }
+      if (u.pathname === "/" && req.method === "GET" && u.searchParams.has("site")) return page({}, `<a href="/dj/login">Staff</a> <a href="/rs/login">Sign in</a>`);
       if (u.pathname === "/api/login" && req.method === "POST") { let j: { username?: string; password?: string } = {}; try { j = JSON.parse(raw); } catch { /* */ } return users[j.username ?? ""] === j.password ? (res.writeHead(200, { "content-type": "application/json" }), res.end(JSON.stringify({ token: jwt("ana") }))) : page({}, "forbidden", 403); }
       page({}, "not found", 404);
     });
@@ -320,12 +329,34 @@ test("login: a form refused without the anti-forgery token of its page is sent a
     assert.equal(await me(exB.cookie), "hello bob");
     assert.equal(await me(ex.cookie), "hello ana");
     await assert.rejects(login(ctx(), { url: "/ex/login", username: "ana", passwordEnv: "T_BAD", format: "form" }, env), /as it answers a wrong password/);
-    // A login that answers 403 to a wrong password and has no page: the same answer, and its page is asked for once.
+    // A login that answers 403 to a wrong password and has no page: the same answer, and its page and the site's entry page are asked for once.
     hits.splice(0);
     const c2 = ctx(), spec = { url: "/api/login", username: "ana", passwordEnv: "T_BAD", format: "json" as const };
     await assert.rejects(login(c2, spec, env), /answered 403 with no token or session cookie/);
     await assert.rejects(login(c2, spec, env), /answered 403/);
-    assert.deepEqual(hits.splice(0), ["POST /api/login", "GET /api/login", "POST /api/login"]);
+    assert.deepEqual(hits.splice(0), ["POST /api/login", "GET /api/login", "GET /", "POST /api/login"]);
     assert.ok((await login(c2, { ...spec, passwordEnv: "T_PW" }, env)).token);
+  } finally { srv.close(); }
+});
+
+test("login: a form served on another page than the address it posts to is found from the site's entry page", async () => {
+  const { base, srv, hits } = await tokenLogins();
+  // The staging URL is the page a visitor starts from: it links to the sign-in page.
+  const entry = `${base}/?site=1`;
+  const ctx = (): CheckContext => ({ scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: entry }), projectDir: "/tmp", stagingUrl: entry, options: {}, log: () => {} } as unknown as CheckContext);
+  const env = { T_PW: "pw-ana", T_PW_B: "pw-bob", T_BAD: "wrong" };
+  const spec = { url: `${base}/rs/sessions`, usernameField: "email", passwordEnv: "T_PW", format: "form" as const };
+  try {
+    const c = ctx(), ana = await login(c, { ...spec, username: "ana" }, env);
+    assert.match(ana.cookie ?? "", /auth=rs-ana/);
+    assert.deepEqual(hits.filter((h) => h === "GET /").length, 1, "the entry page is read once");
+    assert.ok(hits.includes("GET /rs/login"));
+    // The second account reads the form for itself, not the site again, and gets its own session.
+    hits.splice(0);
+    const bob = await login(c, { ...spec, username: "bob", passwordEnv: "T_PW_B" }, env);
+    assert.match(bob.cookie ?? "", /auth=rs-bob/);
+    assert.ok(!hits.includes("GET /") && !hits.includes("GET /dj/login"), hits.join(", "));
+    // A wrong password is still no session.
+    await assert.rejects(login(ctx(), { ...spec, username: "ana", passwordEnv: "T_BAD" }, env));
   } finally { srv.close(); }
 });

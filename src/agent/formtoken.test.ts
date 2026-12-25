@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formTokens, withFormTokens, sendWithFormTokens, writeLikeBrowser } from "./formtoken.js";
+import { formTokens, formPlaces, withFormTokens, sendWithFormTokens, writeLikeBrowser } from "./formtoken.js";
 
 const TOK = "kJ8s2LmQ9xVbN4tR7wYz1AcE";
 const page = (tok: string) => `<form method="post"><input type="hidden" name="_tok" value="${tok}"><input type='hidden' name='blog' value='blog1.txt'><input name="q" value="abcdefghijklmnopqrstuvwx1"></form>`;
@@ -104,4 +104,70 @@ test("writeLikeBrowser: the page is read as the same client, its meta token goes
   seen.length = 0;
   await writeLikeBrowser({ run: {}, who: "a", url: "http://x/w", method: "DELETE", headers: { "x-api-key": "k1" }, body: undefined, fetchIt });
   assert.equal(seen.at(-1)!.body, undefined);
+});
+
+test("formPlaces: where the token-carrying forms of a page post, resolved against the page", () => {
+  const html = `<form method="post" action="/sessions/"><input type="hidden" name="_tok" value="${TOK}"></form>
+    <form method="post"><input type="hidden" name="_tok" value="${TOK}"></form>
+    <form action="/search"><input type="hidden" name="_tok" value="${TOK}"></form>
+    <form method="post" action="/plain"><input name="q"></form>`;
+  assert.deepEqual(formPlaces(html, "http://x/login/"), ["http://x/sessions", "http://x/login"]);
+});
+
+// A site whose form is served on one page and posted to another, which has no page of its own.
+function elsewhere(o: { entry: "redirects" | "links" | "nothing"; otherForm?: boolean }) {
+  const seen: string[] = [];
+  let n = 0;
+  const form = (action: string, t: string) => `<form method="post" action="${action}"><input type="hidden" name="_tok" value="${t}"><input name="email"></form>`;
+  const fetchIt = async (method: string, url: string, headers: Record<string, string>, body: string | undefined) => {
+    const u = new URL(url), cookie = Object.entries(headers).find(([k]) => k.toLowerCase() === "cookie")?.[1] ?? "";
+    seen.push(`${method} ${u.pathname}`);
+    const page = (b: string, status = 200, h: Record<string, string> = {}) => ({ status, body: b, url, headers: new Headers({ "content-type": "text/html", ...h }) });
+    if (method === "GET" && u.pathname === "/") return o.entry === "redirects" ? page("", 302, { location: "/login/" }) : o.entry === "links" ? page(`<a href="/about">About</a><a href="https://elsewhere.example/x">Out</a><a href="/login/">Sign in</a>`) : page("<p>welcome</p>");
+    if (method === "GET" && u.pathname === "/about") return page(o.otherForm ? form("/newsletter", `${TOK}zz`) : "<p>about</p>");
+    if (method === "GET" && u.pathname === "/login/") { const t = `${TOK}${++n}`; return page(form("/sessions/", t), 200, { "set-cookie": `csrf=${t}; Path=/` }); }
+    if (method === "GET" && u.pathname === "/sessions/") return page("Sessions Index");
+    if (method === "POST" && u.pathname === "/sessions/") { const t = new URLSearchParams(body ?? "").get("_tok"); return t && cookie.includes(`csrf=${t}`) ? page("", 302, { location: "/home" }) : page("forgery", 403); }
+    if (method === "POST") return page("forbidden", 403);
+    return page("not found", 404);
+  };
+  return { seen, fetchIt };
+}
+const post = (s: ReturnType<typeof elsewhere>, run: object, who = "anon", url = "http://x/sessions/", site: { who: string; entry: string } | null = { who: "anon", entry: "http://x/" }) =>
+  writeLikeBrowser({ run, who, url, method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "email=a%40b.c", fetchIt: s.fetchIt, ...(site ? { site } : {}) });
+
+test("writeLikeBrowser: a form served on another page than the one it posts to is found from the entry page", async () => {
+  // The entry page sends its reader to the form.
+  const a = elsewhere({ entry: "redirects" }), runA = {};
+  assert.equal((await post(a, runA)).status, 302);
+  assert.deepEqual(a.seen.splice(0), ["POST /sessions/", "GET /sessions/", "GET /", "GET /login/", "GET /login/", "POST /sessions/"], "the refusal, the route's own page, the entry page to the form, the form read fresh, the form again");
+  // The next form of this browser carries its token at once; another browser reads the form for itself, not the site.
+  assert.equal((await post(a, runA)).status, 302);
+  assert.deepEqual(a.seen.splice(0), ["POST /sessions/"]);
+  assert.equal((await post(a, runA, "login bob")).status, 302);
+  assert.deepEqual(a.seen.splice(0), ["POST /sessions/", "GET /sessions/", "GET /login/", "POST /sessions/"]);
+  // The entry page links to it, among other pages and other sites.
+  const b = elsewhere({ entry: "links" });
+  assert.equal((await post(b, {})).status, 302);
+  assert.deepEqual(b.seen, ["POST /sessions/", "GET /sessions/", "GET /", "GET /about", "GET /login/", "GET /login/", "POST /sessions/"]);
+});
+
+test("writeLikeBrowser: a refusal no form of the site explains is left as it is, and the site is read once", async () => {
+  // Another form's token is not this write's: only the form that posts here gives its own.
+  const s = elsewhere({ entry: "links", otherForm: true }), run = {};
+  assert.equal((await post(s, run, "anon", "http://x/admin/delete")).status, 403);
+  assert.deepEqual(s.seen.splice(0), ["POST /admin/delete", "GET /admin/delete", "GET /", "GET /about", "GET /login/"]);
+  // A second refused route of the same reader costs its own page only, and the first one nothing more.
+  assert.equal((await post(s, run, "anon", "http://x/admin/ban")).status, 403);
+  assert.equal((await post(s, run, "anon", "http://x/admin/delete")).status, 403);
+  assert.deepEqual(s.seen.splice(0), ["POST /admin/ban", "GET /admin/ban", "POST /admin/delete"]);
+  // Without a site, or with an entry page of another origin, nothing more is read.
+  const t = elsewhere({ entry: "redirects" });
+  assert.equal((await post(t, {}, "anon", "http://x/sessions/", null)).status, 403);
+  assert.equal((await post(t, {}, "anon", "http://x/sessions/", { who: "anon", entry: "http://other.example/" })).status, 403);
+  assert.deepEqual(t.seen, ["POST /sessions/", "GET /sessions/", "POST /sessions/", "GET /sessions/"]);
+  // An entry page with no form and no link: one read.
+  const e = elsewhere({ entry: "nothing" });
+  assert.equal((await post(e, {})).status, 403);
+  assert.deepEqual(e.seen, ["POST /sessions/", "GET /sessions/", "GET /"]);
 });
