@@ -51,7 +51,7 @@ import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } fro
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { writeLikeBrowser } from "./formtoken.js";
 import { linkedPages, shownOn } from "./published.js";
-import { forgeCookies, forgeOracle, type ForgedCookie } from "./sessionforge.js";
+import { byPlace, forgeCookies, forgeOracle, type ForgedCookie } from "./sessionforge.js";
 import { looksHtml } from "./pageview.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
@@ -2836,14 +2836,14 @@ const exploreSessionForgeValidator: Validator = {
     const pairs = [...from.flatMap((f, i) => (to[i] !== undefined ? [[f, to[i]!] as const] : [])), ...from.flatMap((f, i) => to.filter((_, k) => k !== i).map((t) => [f, t] as const))].filter(([f, t]) => f !== t);
     const ways: { forged: ForgedCookie; from: string; to: string }[] = [];
     for (const [f, t] of pairs) for (const forged of forgeCookies(own, f, t)) if (!ways.some((w) => w.forged.header === forged.header)) ways.push({ forged, from: f, to: t });
-    if (!ways.length) return no(`no cookie of account ${A} carries its name or id readable (as it is, URL-encoded or base64): there is nothing to rewrite. A cookie that is only a random identifier is not forged this way`);
+    if (!ways.length) return no(`no cookie of account ${A} carries its name or id readable (as it is, URL-encoded, base64, or base64 in one field of a value of several): there is nothing to rewrite. A cookie that is only a random identifier is not forged this way`);
     const page = (r: SafeResponse) => `${r.status} ${r.headers.get("location") ?? ""}\n${r.body}`;
     const withCookie = (cookie?: string) => sendAs({ url }, "anon", env, url, cookie ? { cookie } : undefined, false);
     const attackerRes = await sendAs({ url }, attacker, env, url, undefined, false), victimRes = await sendAs({ url }, victim, env, url, undefined, false);
     const visitorRes = await withCookie(), victimAgain = await sendAs({ url }, victim, env, url, undefined, false);
     const how = (f: ForgedCookie) => (f.coding === "plain" ? "as it is" : `as ${f.coding}`);
     let first: ClaimVerdict | undefined;
-    for (const w of ways.slice(0, 4)) {
+    for (const w of byPlace(ways).slice(0, 4)) {
       // The control is written the same way, in the same cookie, with a name that cannot exist.
       const nobody = forgeCookies(own, w.from, /^\d+$/.test(w.from) ? `9${randomBytes(4).readUInt32BE(0)}` : `crenel-nobody-${randomBytes(4).toString("hex")}`).find((n) => n.index === w.forged.index && n.coding === w.forged.coding);
       if (!nobody) continue;
