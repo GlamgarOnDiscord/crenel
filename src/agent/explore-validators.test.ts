@@ -754,6 +754,15 @@ test("error-disclosure: a read that answers with its stack trace is proven; an e
     if (u.pathname.startsWith("/docs/")) return send(200, `how to read a trace:\n${trace}`);                    // content
     if (u.pathname === "/kb/tracing") return send(200, `an article:\n${trace}`);                                // one page prints a trace
     if (u.pathname === "/kb/intro") return send(200, "an article");                                              // its sibling does not
+    // A route that reads only capitals and digits, and one that reads only digits: anything else is not found
+    // before the code runs. The known identifier answers, every other one of that shape fails with a trace.
+    const isbn = /^\/books\/([A-Z0-9-]+)\/$/.exec(u.pathname);
+    if (isbn) return isbn[1] === "978-93-80658-74-2" ? send(200, JSON.stringify({ title: "a book" })) : send(200, JSON.stringify(trace.split("\n")));
+    // A route whose identifiers are capitals joined by an underscore, and by nothing else.
+    const sku = /^\/skus\/([A-Z0-9]+_[A-Z0-9]+)$/.exec(u.pathname);
+    if (sku) return sku[1] === "AB_12" ? send(200, JSON.stringify({ sku: "AB_12" })) : send(200, JSON.stringify(trace.split("\n")));
+    const num = /^\/invoices\/([0-9]+)$/.exec(u.pathname);
+    if (num) return num[1] === "12" ? send(200, JSON.stringify({ total: 3 })) : send(200, JSON.stringify(trace.split("\n")));
     if (u.pathname === "/search") return u.searchParams.get("q") === "ok" ? send(200, "[]") : send(200, trace);  // the query decides
     if (u.pathname === "/crash") return send(500, trace);
     // A form that fails on its body: the trace with one body, a normal answer with another.
@@ -781,7 +790,19 @@ test("error-disclosure: a read that answers with its stack trace is proven; an e
     assert.match((await run({ url: "/orders/zz/", control: "/orders/1/" })).reason, /no stack trace/);
     assert.match((await run({ url: `/echo?q=${encodeURIComponent(trace)}` })).reason, /echo/);
     assert.match((await run({ url: "/docs/a/", control: "/docs/b/" })).reason, /whatever is asked/);
-    assert.match((await run({ url: "/kb/tracing", control: "/kb/intro" })).reason, /SAME route/, "two pages, one of which shows a trace: the route does not fail on an id of the validator's own");
+    const pages = await run({ url: "/kb/tracing", control: "/kb/intro" });
+    assert.equal(pages.state, "unproven");
+    assert.match(pages.reason, /identifier of the validator's own \("crenelcr[0-9a-f]+"\), the route answers HTTP 404 without a trace/, "two pages, one of which shows a trace: the route does not fail on an id of the validator's own, and the refusal says so");
+    // The identifier of the validator's own is written as the one that failed is: in capitals, or in digits.
+    const caps = await run({ url: "/books/A/", control: "/books/978-93-80658-74-2/" });
+    assert.equal(caps.state, "proven", caps.reason);
+    // With punctuation: the route reads a hyphen, or only an underscore, and the identifier asked carries the same.
+    const hyphen = await run({ url: "/books/A-B/", control: "/books/978-93-80658-74-2/" });
+    assert.equal(hyphen.state, "proven", hyphen.reason);
+    const under = await run({ url: "/skus/ZZ_99", control: "/skus/AB_12" });
+    assert.equal(under.state, "proven", under.reason);
+    const digits = await run({ url: "/invoices/999999", control: "/invoices/12" });
+    assert.equal(digits.state, "proven", digits.reason);
     const q = await run({ url: "/search?q=%27", control: "/search?q=ok" });
     assert.equal(q.state, "proven", q.reason);
     assert.ok(ok.evidence?.sha256 && /HTTP 200/.test(ok.evidence.response ?? ""), "the proof keeps the status, an excerpt and the hash of the answer");

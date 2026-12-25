@@ -41,7 +41,21 @@ export function stackTrace(body: string): TraceHit | null {
   return null;
 }
 
-export interface TraceInput { probe: { status: number; body: string }; control: { status: number; body: string } | null; sent: string; sameRoute: boolean }
+export interface TraceInput { probe: { status: number; body: string }; control: { status: number; body: string } | null; sent: string; sameRoute: boolean; /** The identifier of the validator's own the route was asked for, when it carried no trace, and what it answered. */ own?: { id: string; status: number } }
+
+/** An identifier of the validator's own, written as the one that failed is: a route that reads only capitals, only
+ *  digits, no punctuation or one kind of separator answers "not found" to anything else before its code runs, and
+ *  would look like a page that prints a trace on one address alone. The separator is the failed identifier's own
+ *  when it is one a path segment carries as it is (- _ . ~), a hyphen otherwise. The random part stays whole, so no
+ *  page written in advance answers it. `random` is letters and digits. Pure. */
+export function ownIdentifier(failed: string, random: string): string {
+  const r = random.replace(/[^A-Za-z0-9]/g, "");
+  // Digits alone: the random part read as a number, never shorter than nine digits.
+  if (/^[0-9]+$/.test(failed)) return [...r].map((c) => String(c.charCodeAt(0) % 10)).join("").replace(/^0+/, "7").padEnd(9, "3");
+  let id = /^[A-Za-z0-9]+$/.test(failed) ? `crenel${r}` : `crenel${/[-_.~]/.exec(failed)?.[0] ?? "-"}${r}`;
+  if (/[A-Z]/.test(failed) && !/[a-z]/.test(failed)) id = id.toUpperCase();
+  return id;
+}
 
 /** Proven when the probe carries a trace that the request did not put there, and a request that does not fail on the
  *  same site carries none. A trace served with a success status must be shown to come from the input (sameRoute):
@@ -58,6 +72,9 @@ export function traceOracle(i: TraceInput): { verdict: "proven" | "denied"; reas
   if (stackTrace(i.control.body)) return { verdict: "denied", reason: "the control request carries a trace too: the page prints one whatever is asked, which is content, not a failure" };
   // Against a success-status trace, the control must itself be an answer: a 404 or a 500 without a trace shows nothing.
   if (i.probe.status < 400 && i.sameRoute && i.control.status >= 400) return { verdict: "denied", reason: `the control answers HTTP ${i.control.status}: against a trace served with HTTP ${i.probe.status}, it must be a request the route answers normally` };
+  // The route was asked for an identifier of the validator's own and did not fail there: said as it is, so the
+  // same claim is not sent again with another identifier.
+  if (i.probe.status < 400 && !i.sameRoute && i.own) return { verdict: "denied", reason: `the trace is served with HTTP ${i.probe.status} and the control is another path: asked for an identifier of the validator's own ("${i.own.id}"), the route answers HTTP ${i.own.status} without a trace, so nothing shows the trace comes from the input and not from a page that prints one. Sending another identifier proves no more; a control on the SAME path with another query would prove it` };
   if (i.probe.status < 400 && !i.sameRoute) return { verdict: "denied", reason: `the response is HTTP ${i.probe.status}, not an error: give detail.control, a well-formed request on the SAME route that answers without a trace` };
   return { verdict: "proven", hit, reason: hit.diagnostic
     ? `HTTP ${i.probe.status} carries a ${hit.runtime} diagnostic that names its source file and line (${hit.sample}), which a well-formed request does not`
