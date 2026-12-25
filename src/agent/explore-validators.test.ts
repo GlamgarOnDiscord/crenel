@@ -1988,6 +1988,7 @@ test("priv-escalation: a write that ends the session, or rights read at login, i
   // session when it opens. "enforced": the form ignores the field. "stale": the account was made an administrator
   // before this claim and its session does not know it yet; the write of the claim changes nothing.
   // "sticky": the right is given at once and never taken back, and the write that asks to take it back ends the session.
+  const prevPw = process.env.CRENEL_T_PE_PW;
   process.env.CRENEL_T_PE_PW = "pw-of-a-51Kq";
   try {
     for (const mode of ["ends", "at-login", "enforced", "stale", "sticky"] as const) {
@@ -2060,7 +2061,7 @@ test("priv-escalation: a write that ends the session, or rights read at login, i
         }
       } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
     }
-  } finally { delete process.env.CRENEL_T_PE_PW; }
+  } finally { if (prevPw === undefined) delete process.env.CRENEL_T_PE_PW; else process.env.CRENEL_T_PE_PW = prevPw; }
 });
 
 test("priv-escalation: a refused write proves nothing, and a privilege that cannot be taken back is said so", async () => {

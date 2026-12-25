@@ -41,7 +41,7 @@ async function withPages(fn: (env: ValidatorEnv, app: { accts: Record<string, Ac
           + `<form action="/account/email/${me.id}" method="post"><input name="newEmail" value=""></form>`
           + `<form action="/account/city/${me.id}" method="post"><input name="newCity" value=""></form>`
           + `<form action="/account/password/${me.id}" method="post"><input type="password" name="newPassword" value=""><input type="password" name="confirmPassword" value=""></form>`
-          + `<form action="/account/secret/${me.id}" method="post"><input name="apiSecret" value=""></form>`);
+          + `<form action="/account/secret/${me.id}" method="post"><input name="apiSecret" value=""><input name="deployToken" value=""></form>`);
       }
       const m = /^\/(account|safe)\/(email|city|password|secret)\/(\d+)$/.exec(u.pathname);
       if (m && req.method === "POST") {
@@ -64,13 +64,17 @@ async function withPages(fn: (env: ValidatorEnv, app: { accts: Record<string, Ac
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
   const dir = mkdtempSync(join(tmpdir(), "crenel-pages-"));
+  const prev = { a: process.env.CRENEL_T_PG_A, b: process.env.CRENEL_T_PG_B };
   process.env.CRENEL_T_PG_A = PW.a; process.env.CRENEL_T_PG_B = PW.b;
   try {
     const login = (email: string, passwordEnv: string) => ({ url: "/login", username: email, passwordEnv, usernameField: "email", passwordField: "password", format: "form" as const });
     const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [],
       options: { "authz-matrix": { accounts: { a: { login: login("ana@x.io", "CRENEL_T_PG_A") }, b: { login: login("ben@x.io", "CRENEL_T_PG_B") } } } } };
     await fn(env, { accts, seen });
-  } finally { delete process.env.CRENEL_T_PG_A; delete process.env.CRENEL_T_PG_B; srv.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    for (const [k, v] of [["CRENEL_T_PG_A", prev.a], ["CRENEL_T_PG_B", prev.b]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    srv.close(); rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 test("cross-actor-write: a value the owner's page shows as text, changed through an empty control, is proven by the owner's read and put back", async () => {
@@ -113,6 +117,7 @@ test("cross-actor-write: a password the owner's read does not show is never writ
     const t = await validateClaim(claim("explore.cross-actor-write", { readUrl: "/me", objectUrl: "/account/secret/4", method: "POST", bodyType: "form", field: "apiSecret", owner: "b", attacker: "a" }), env);
     assert.equal(t.state, "unproven");
     assert.match(t.reason, /is a credential the owner's read does not show/);
+    assert.match((await validateClaim(claim("explore.cross-actor-write", { readUrl: "/me", objectUrl: "/account/secret/4", method: "POST", bodyType: "form", field: "deployToken", owner: "b", attacker: "a" }), env)).reason, /is a credential the owner's read does not show/);
     assert.equal(app.accts.b!.password, PW.b);
     assert.equal(app.seen.filter((s) => s.startsWith("POST /account/")).length, 0, "nothing was written");
   });

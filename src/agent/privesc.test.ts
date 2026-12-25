@@ -60,4 +60,6 @@ test("priv-esc: refused after the write as before it is a boundary that held; re
   const moved = privEscOracle({ gateBefore1: r("/home"), gateBefore2: r("/home"), gateAfter: r("/login"), gateAnon: r("/login"), gateUrl });
   assert.equal(moved.held, undefined);
   assert.equal(privEscOracle({ gateBefore1: r("/home"), gateBefore2: r("/home"), gateAfter: r("http://h/home/"), gateAnon: r("/login"), gateUrl }).held, true);
+  // A Location on a 403 leads nowhere: it does not make two refusals differ.
+  assert.equal(privEscOracle({ gateBefore1: f, gateBefore2: f, gateAfter: { status: 403, body: "", location: "/somewhere" }, gateAnon: r("/login"), gateUrl }).held, true);
 });

@@ -32,7 +32,7 @@ import { browserAvailable, proveDomXss, domXssPayloads, spellInAddress, type Add
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, jwtUnverifiedOracle, jwtClaimOracle, jwtCookie, withCookie, payloadOf, type Observed as TokenAnswer, withClaims, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
-import { crossWriteOracle, stoodAt } from "./xwrite.js";
+import { crossWriteOracle, stoodAt, shows } from "./xwrite.js";
 import { userEnumOracle } from "./userenum.js";
 import { timingOracle } from "./timing.js";
 import { gateDenied, privEscOracle } from "./privesc.js";
@@ -1927,7 +1927,7 @@ const exploreTakeoverValidator: Validator = {
       const page = await sendAs({ url: src, method: "GET" }, victim, env, src);
       let v = ok2xx(page.status) && typeof idFrom!.field === "string" ? fieldRaw(page.body, idFrom!.field) : undefined;
       // No such field, or none named: the id the victim's own page puts in this very route (a link, a form's action).
-      if ((v === undefined || v === null || String(v) === "") && ok2xx(page.status) && inRoute) v = routeId(page.body, d.url as string);
+      if ((v === undefined || v === null || String(v) === "") && ok2xx(page.status) && inRoute) v = routeId(page.body, d.url as string, src);
       if (v === undefined || v === null || String(v) === "") return no(`account ${victim.toUpperCase()} does not read ${typeof idFrom!.field === "string" ? `"${idFrom!.field.slice(0, 60)}"` : "this route with one id"} at ${pathOnly(src)} (HTTP ${page.status}): its id is not known`);
       id = String(v);
     }
@@ -2051,7 +2051,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     if (v0 === undefined || v0 === null) return no(`"${field}" is not in the owner's read of ${pathOnly(readUrl)} (HTTP ${before.status}): cannot see a change`);
     // An empty control named like a credential: the write would change what the owner logs in with, unseen, and with
     // nothing to put back. The takeover proof changes a password, proves it by the login, and restores it.
-    if (v0 === "" && /pass|pwd|secret/i.test(field)) return no(`"${field}" is a credential the owner's read does not show: this proof would change it without seeing it or putting it back (a password change is account-takeover's)`);
+    if (v0 === "" && /pass|pwd|secret|token|api[-_]?key|credential/i.test(field)) return no(`"${field}" is a credential the owner's read does not show: this proof would change it without seeing it or putting it back (a password change is account-takeover's)`);
     // The validator's own value, unless the model gave one the object does not hold yet (a field with a format).
     const given = d.value !== undefined && d.value !== v0 && !(typeof d.value === "string" && before.body.includes(d.value));
     if (typeof v0 !== "string" && !given) return no(`"${field}" is not text: give detail.value, a value that differs from the current one`);
@@ -2070,7 +2070,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     let renamed = false;
     if (typeof value === "string" && fieldRaw(after.body, field) === undefined && fieldRaw(afterAnon.body, field) !== undefined && ospec?.url && opw && oname && before.body.includes(oname)) {
       try {
-        if (await under(value)) { const r = await read(); if (fieldRaw(r.body, field) !== undefined && r.body.includes(value)) { after = r; renamed = true; } else forgetSession(ospec); }
+        if (await under(value)) { const r = await read(); if (fieldRaw(r.body, field) !== undefined && shows(r.body, value)) { after = r; renamed = true; } else forgetSession(ospec); }
       } catch { forgetSession(ospec); }
     }
     const v0v = crossWriteOracle({ method: method as "PUT" | "PATCH" | "POST", field, value, before, afterAnon, attacker: att, after });
@@ -2081,11 +2081,11 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     const warn = `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`;
     if (fieldRaw(after.body, field) !== v0) {
       try { await write(owner, typedLike(v0, value)); left = fieldRaw((await reread()).body, field) === v0 ? `; the owner put "${field}" back` : warn; } catch { left = warn; }
-    } else if (typeof value === "string" && after.body.includes(value) && !before.body.includes(value)) {
+    } else if (typeof value === "string" && shows(after.body, value) && !shows(before.body, value)) {
       // The value shows in the page and not in the control: what stood at that place before is written back, by the
       // owner, else through the write that changed it; and it is read again where it stood.
       const old = stoodAt(before.body, after.body, value);
-      const back = async (who: Actor) => { await write(who, old); const r = await reread(); return ok2xx(r.status) && fieldRaw(r.body, field) !== undefined && !r.body.includes(value) && r.body.includes(old as string); };
+      const back = async (who: Actor) => { await write(who, old); const r = await reread(); return ok2xx(r.status) && fieldRaw(r.body, field) !== undefined && !shows(r.body, value) && shows(r.body, old as string); };
       try { left = old === undefined ? `${warn} (what the owner's read showed before could not be told from it)` : (await back(owner)) ? "; the owner put back what its read showed before" : (await back(attacker)) ? "; what the owner's read showed before was put back through the same write" : warn; } catch { left = warn; }
     }
     // Not put back, and the declared login is dead: the session the value opens is kept, as long as it lasts.

@@ -31,8 +31,8 @@ export function gateDenied(o: Observed, gateUrl?: string): boolean {
   if (!(o.status >= 300 && o.status < 400) || !o.location || !gateUrl) return false;
   try { return !samePath(new URL(o.location, gateUrl).pathname, new URL(gateUrl).pathname); } catch { return false; }
 }
-/** How the gate answered, to compare two callers: its status, and where a redirect leads. */
-export const gateShape = (o: Observed, gateUrl?: string): string => `${o.status} ${target(o, gateUrl)}`;
+/** How the gate answered, to compare two callers: its status, and where a redirect leads (a Location on another status leads nowhere). */
+export const gateShape = (o: Observed, gateUrl?: string): string => `${o.status} ${o.status >= 300 && o.status < 400 ? target(o, gateUrl) : ""}`;
 const how = (o: Observed) => (o.status >= 300 && o.status < 400 && o.location ? `HTTP ${o.status} to ${o.location.slice(0, 80)}` : `HTTP ${o.status}`);
 
 export function privEscOracle(input: {

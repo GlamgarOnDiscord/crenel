@@ -35,17 +35,38 @@ export function takeoverOracle(o: TakeoverObservation): { verdict: "proven" | "d
 }
 
 /**
- * The id a page puts in a route: the one value standing where ":victimId" is in the route's path, in the links and the
- * form actions of the page. A page of the victim's own that carries the route carries it with the victim's id; a
- * page that carries it with several ids (a list of accounts) names nobody, and nothing is returned.
+ * The id a page puts in a route: the one value standing where ":victimId" is in the route, in the links and the form
+ * actions of the page (not in its text or its scripts). The placeholder is one whole segment of the path, or the
+ * value of one query parameter. A page of the victim's own that carries the route carries it with the victim's id; a
+ * page that carries it with several ids (a list of accounts) names nobody, and nothing is returned. Each address is
+ * resolved against the page's own, on its origin only, and the id is returned decoded (the caller encodes it again).
  */
-export function routeId(html: string, urlTemplate: string): string | undefined {
-  const path = urlTemplate.replace(/^https?:\/\/[^/]+/i, "").split(/[?#]/)[0] ?? "";
-  const parts = path.split(":victimId"), head = parts[0] ?? "", tail = parts[1] ?? "";
-  if (parts.length !== 2 || (head + tail).replace(/[^A-Za-z0-9]/g, "").length < 3) return undefined;
-  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(?<![A-Za-z0-9_.~-])${esc(head)}([A-Za-z0-9_.~-]{1,64})${esc(tail)}(?![A-Za-z0-9_.~-])`, "g");
+export function routeId(html: string, urlTemplate: string, pageUrl = "http://page.invalid/"): string | undefined {
+  const P = ":victimId";
+  let tpl: URL, origin: string;
+  try { tpl = new URL(urlTemplate, pageUrl); origin = new URL(pageUrl).origin; } catch { return undefined; }
+  const trim = (x: string) => x.replace(/\/+$/, "");
+  const segs = trim(tpl.pathname).split("/"), at = segs.indexOf(P);
+  const inPath = segs.filter((x) => x.includes(P)).length, params = [...tpl.searchParams].filter(([, v]) => v.includes(P));
+  // One place only, and something of the route's own around it: a route that is nothing but the id matches every link.
+  const byPath = inPath === 1 && at >= 0 && params.length === 0 && /[A-Za-z0-9]/.test(segs.filter((_, k) => k !== at).join(""));
+  const byQuery = inPath === 0 && params.length === 1 && params[0]![1] === P;
+  if (!byPath && !byQuery) return undefined;
   const ids = new Set<string>();
-  for (const m of html.matchAll(re)) if (m[1]) ids.add(m[1]);
+  for (const m of html.matchAll(/(?:href|action|formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))/gi)) {
+    let u: URL;
+    try { u = new URL((m[1] ?? m[2] ?? m[3] ?? "").replace(/&amp;/g, "&"), pageUrl); } catch { continue; }
+    if (u.origin !== origin) continue;
+    let id: string | null | undefined;
+    if (byPath) {
+      const got = trim(u.pathname).split("/");
+      if (got.length !== segs.length || !segs.every((x, k) => k === at || x === got[k])) continue;
+      try { id = decodeURIComponent(got[at] ?? ""); } catch { continue; }
+    } else {
+      if (trim(u.pathname) !== trim(tpl.pathname)) continue;
+      id = u.searchParams.get(params[0]![0]);
+    }
+    if (id && id.length <= 128 && !/[\u0000-\u001f]/.test(id)) ids.add(id);
+  }
   return ids.size === 1 ? [...ids][0] : undefined;
 }

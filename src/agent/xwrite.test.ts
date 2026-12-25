@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { crossWriteOracle, stoodAt } from "./xwrite.js";
+import { crossWriteOracle, stoodAt, shows } from "./xwrite.js";
 
 const r = (status: number, o: unknown = {}) => ({ status, body: JSON.stringify(o) });
 
@@ -36,7 +36,10 @@ test("cross-write: a value shown in the owner's page and not in its empty contro
   assert.equal(o("Lyon").verdict, "denied");
   assert.notEqual(o("w-3f9a11c2", "w-3f9a11c2").verdict, "written", "the anonymous write brought it too: not the attacker's doing");
   // A value too short to be told from the page's own text is not looked for.
-  assert.equal(crossWriteOracle({ method: "POST", field: "newCity", value: "on", before: page("Lyon"), afterAnon: page("Lyon"), attacker: { status: 302, body: "" }, after: page("on") }).verdict, "denied");
+  assert.equal(crossWriteOracle({ method: "POST", field: "newCity", value: "zq", before: page("Paris"), afterAnon: page("Paris"), attacker: { status: 302, body: "" }, after: page("zq") }).verdict, "denied");
+  // A value the page escapes for HTML is the same value.
+  const amp = crossWriteOracle({ method: "POST", field: "newCity", value: "A&B <w-77c1>", before: page("Paris"), afterAnon: page("Paris"), attacker: { status: 302, body: "" }, after: page("A&amp;B &lt;w-77c1&gt;") });
+  assert.equal(amp.verdict, "written", amp.reason);
 });
 
 test("stoodAt: what the page showed where the written value now shows, or nothing when it cannot be told", () => {
@@ -50,4 +53,8 @@ test("stoodAt: what the page showed where the written value now shows, or nothin
   // What stood there must not cross a tag.
   assert.equal(stoodAt("<ul><li>Email: </li><li>ben</li><li>City: Lyon</li></ul>", "<ul><li>Email: probe@example.org</li><li>City: Lyon</li></ul>", "probe@example.org"), undefined);
   assert.equal(stoodAt("x", "y", ""), undefined);
+  // Found where the page escapes the value, and returned as a browser shows it: it goes back in a form.
+  assert.equal(stoodAt(page("Tom &amp; Co &lt;sales&gt;"), page("it&#039;s-probe"), "it's-probe"), "Tom & Co <sales>");
+  assert.equal(shows("<li>it&#x27;s</li>", "it's"), true);
+  assert.equal(shows("<li>its</li>", "it's"), false);
 });
