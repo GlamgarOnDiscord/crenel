@@ -74,6 +74,9 @@ test("the identifier of the validator's own is written as the one that failed is
   assert.equal(ownIdentifier("no-such-item", "cr0a1b2c3d4e"), "crenel-cr0a1b2c3d4e");
   assert.equal(ownIdentifier("A", "cr0a1b2c3d4e"), "CRENELCR0A1B2C3D4E", "capitals alone: a route that reads only capitals");
   assert.equal(ownIdentifier("978-X", "cr0a1b2c3d4e"), "CRENEL-CR0A1B2C3D4E");
+  assert.equal(ownIdentifier("ABC_123", "cr0a1b2c3d4e"), "CRENEL_CR0A1B2C3D4E", "the separator is the failed identifier's own");
+  assert.equal(ownIdentifier("v1.2", "cr0a1b2c3d4e"), "crenel.cr0a1b2c3d4e");
+  assert.equal(ownIdentifier("1'", "cr0a1b2c3d4e"), "crenel-cr0a1b2c3d4e", "a character a path segment does not carry as it is gives a hyphen");
   assert.equal(ownIdentifier("Ab1", "cr0a1b2c3d4e"), "crenelcr0a1b2c3d4e", "mixed case is left as it is");
   const n = ownIdentifier("999999", "cr0a1b2c3d4e");
   assert.match(n, /^[1-9][0-9]{8,}$/, "digits alone: a number, never shorter than nine digits");
@@ -86,5 +89,6 @@ test("a trace served with a success status on a route that does not fail on the 
   assert.equal(v.verdict, "denied");
   assert.match(v.reason, /"crenelcr0a1b2c3d4e"\), the route answers HTTP 404 without a trace/);
   assert.doesNotMatch(v.reason, /give detail\.control/, "the control was given: asking for it again sends the same claim back");
+  assert.match(v.reason, /with another query would prove it$/, "the refusal ends on what would prove it");
   assert.match(traceOracle({ probe: { status: 200, body }, control: { status: 200, body: "ok" }, sent: "GET /kb/tracing", sameRoute: false }).reason, /give detail\.control/);
 });
