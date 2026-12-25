@@ -49,27 +49,44 @@ const DELIM = /([\s"'<>=&;,]+)/;
 export interface Volatile { mark: string; at: number[] | null; of: number }
 /** Where a page changes by itself (a form token issued at every response, a clock, a request id): the same request
  *  asked twice gives two bodies, and the text just before each place they differ marks that place. Empty when the two
- *  are equal; null when they differ in shape or in too many places, which no mask steadies. Pure. */
+ *  are equal; null when they differ in shape or in too many places, which no mask steadies. More than twelve places
+ *  are still one when the same value stands at each of them and the same text before it (";jsessionid=" in every
+ *  link of a page). Pure. */
 export function volatileMarks(a: string, b: string): Volatile[] | null {
   if (a === b) return [];
   const ta = a.split(DELIM), tb = b.split(DELIM);
   if (ta.length !== tb.length) return null;
-  const ends = new Map<string, Set<number>>();
+  const ends = new Map<string, Set<number>>(), was = new Set<string>(), now = new Set<string>();
   let off = 0, lastEnd = 0;
   for (let i = 0; i < ta.length; i++) {
     if (ta[i] !== tb[i]) {
       // A delimiter run that differs is a change of shape, and so is a name: a tag (the text after "<") or an
       // attribute or key (the text before "="). Only a value or a text changes by itself. A mark needs enough text
       // to name one place, and stops short of the value that changed just before it, which no other answer repeats.
-      if (i % 2 === 1 || (ta[i - 1] ?? "").endsWith("<") || (ta[i + 1] ?? "").startsWith("=")) return null;
+      // In an address the text before "=" may be the end of the path and the first name of the query in one run
+      // ("…;jsessionid=<id>?page="): the name is what follows the last "?", and only what stands before it changed.
+      const named = (ta[i + 1] ?? "").startsWith("=") && !(ta[i]!.includes("?") && ta[i]!.slice(ta[i]!.lastIndexOf("?")) === tb[i]!.slice(tb[i]!.lastIndexOf("?")));
+      if (i % 2 === 1 || (ta[i - 1] ?? "").endsWith("<") || named) return null;
       const mark = a.slice(Math.max(0, off - 24, lastEnd), off);
       if (mark.length < 8) return null;
       if (!ends.has(mark)) ends.set(mark, new Set());
       ends.get(mark)!.add(off);
-      if (ends.size > 12) return null;
+      was.add(ta[i]!.split("?")[0]!); now.add(tb[i]!.split("?")[0]!);
+      if (ends.size > 200) return null;
       lastEnd = off + ta[i]!.length;
     }
     off += ta[i]!.length;
+  }
+  // Many places, but one value written at each of them (a session identifier in every link of the page): what
+  // stands just before all of them, when they share enough of it, marks them as one place.
+  if (ends.size > 12) {
+    const marks = [...ends.keys()];
+    let tail = marks[0]!;
+    for (const m of marks) { let k = 0; while (k < tail.length && k < m.length && tail[tail.length - 1 - k] === m[m.length - 1 - k]) k++; tail = tail.slice(tail.length - k); }
+    if (was.size !== 1 || now.size !== 1 || tail.length < 8) return null;
+    const all = new Set<number>();
+    for (const at of ends.values()) for (const o of at) all.add(o);
+    ends.clear(); ends.set(tail, all);
   }
   const out: Volatile[] = [];
   for (const [mark, at] of ends) {
