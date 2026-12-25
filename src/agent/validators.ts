@@ -2712,7 +2712,9 @@ const exploreSessionForgeValidator: Validator = {
     const attacker = parseActor(d.as) ?? "a";
     if (attacker === "anon") return no('need detail.as: the declared account whose cookie is rewritten ("a", "b" or "c")');
     if (d.victim !== undefined && !parseActor(d.victim)) return no('detail.victim names a declared account ("a", "b" or "c"), not a user of the application');
-    const victim = parseActor(d.victim) ?? (attacker === "a" ? "b" : "a");
+    // Named, or the other of A and B. A third account has no other: its victim is named.
+    const victim = parseActor(d.victim) ?? (attacker === "a" ? "b" : attacker === "b" ? "a" : undefined);
+    if (!victim) return no(`with as "${attacker}", name the victim: detail.victim is a declared account ("a", "b" or "c")`);
     if (victim === "anon" || victim === attacker) return no("need two declared accounts: the one whose cookie is rewritten (as) and the one it is made to name (victim)");
     if (typeof d.url !== "string") return no("need detail.url: a page that shows the signed-in account its own data");
     const url = resolveExploreUrl(d.url, env.stagingUrl);

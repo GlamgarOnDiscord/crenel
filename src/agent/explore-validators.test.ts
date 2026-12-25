@@ -1371,6 +1371,8 @@ test("session-forge: a cookie that names its account unsigned is proven by the o
     assert.match(hello.reason, /differ only by the name the cookie carries/);
     // A victim that is not a declared account is refused, not read as the other account.
     assert.match((await forge("/me", unsigned, { victim: "bob" })).reason, /detail.victim names a declared account/);
+    // A third account has no "other one": its victim is named, never guessed.
+    assert.match((await forge("/me", unsigned, { as: "c" })).reason, /with as "c", name the victim/);
     assert.equal(whole.ceiling, "critical");
     assert.doesNotMatch(JSON.stringify(whole), new RegExp(b64(JSON.stringify({ username: "bob" })).slice(0, 16)), "no cookie value is written in the verdict");
     // The other way round, and a page that changes at every read: judged by the victim's marker.
