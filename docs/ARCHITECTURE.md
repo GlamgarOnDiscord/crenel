@@ -215,10 +215,17 @@ send, and a refused write changed nothing. A request with no body is an empty fo
 only as a POST. The page is read as the same client, with its own headers, then the
 page the request names as its referer, on the same origin only. When neither carries
 a token, the form may be served on another page than the address it posts to (a
-sign-in page that posts to a sessions route): the page at the staging URL and the
-pages of its origin it links to are read once per kind of reader (a visitor, each
-account), and a route is given the tokens of the form that posts to it, read fresh,
-never those of another form. A field the request
+sign-in page that posts to a sessions route). The page at the staging URL and the
+pages of its origin it links to (one link away, twelve at most, no further) are
+read once per kind of reader, sixteen reads at most with the site's own redirects
+(three hops a page): once for all declared logins, which all start as a visitor,
+and once for each account whose own writes are refused. Each form that writes and
+holds a token, or stands on a page with a `meta` token, is filed under the place it
+posts to. A refused route is then given the tokens of the form that posts to it and
+of no other form, read afresh by the browser that sends the write: it walks from
+the entry page to the form's page, and the cookies set on the way go with the
+write. A form two links away from the entry page, or built by a script, is not
+found. A field the request
 already sets is never replaced. Once known, a route's tokens go with every write to
 it; a token good for one write is read before each write; a route whose refusals
 outlive fresh tokens refuses for its own reasons and is left alone. This applies to

@@ -349,13 +349,15 @@ test("login: a form served on another page than the address it posts to is found
   try {
     const c = ctx(), ana = await login(c, { ...spec, username: "ana" }, env);
     assert.match(ana.cookie ?? "", /auth=rs-ana/);
-    assert.deepEqual(hits.filter((h) => h === "GET /").length, 1, "the entry page is read once");
-    assert.ok(hits.includes("GET /rs/login"));
-    // The second account reads the form for itself, not the site again, and gets its own session.
+    assert.deepEqual(hits, ["POST /rs/sessions", "GET /rs/sessions", "GET /", "GET /dj/login", "GET /rs/login", "GET /", "GET /rs/login", "POST /rs/sessions"], "the refusal, the route's own page, the site read from its entry page, the way to the form walked afresh, the form again");
+    // The second account walks to the form for itself, from the entry page, and the other pages of the site are not
+    // read again. Its token and its session are its own.
     hits.splice(0);
     const bob = await login(c, { ...spec, username: "bob", passwordEnv: "T_PW_B" }, env);
     assert.match(bob.cookie ?? "", /auth=rs-bob/);
-    assert.ok(!hits.includes("GET /") && !hits.includes("GET /dj/login"), hits.join(", "));
+    assert.deepEqual(hits, ["POST /rs/sessions", "GET /rs/sessions", "GET /", "GET /rs/login", "POST /rs/sessions"]);
+    const csrf = (cookie: string | undefined) => /rs_csrf=(rs\d+z2+)/.exec(cookie ?? "")?.[1];
+    assert.ok(csrf(ana.cookie) && csrf(bob.cookie) && csrf(ana.cookie) !== csrf(bob.cookie), "each account sent the token of its own read of the form");
     // A wrong password is still no session.
     await assert.rejects(login(ctx(), { ...spec, username: "ana", passwordEnv: "T_BAD" }, env));
   } finally { srv.close(); }

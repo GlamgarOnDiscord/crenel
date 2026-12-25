@@ -112,22 +112,38 @@ test("formPlaces: where the token-carrying forms of a page post, resolved agains
     <form action="/search"><input type="hidden" name="_tok" value="${TOK}"></form>
     <form method="post" action="/plain"><input name="q"></form>`;
   assert.deepEqual(formPlaces(html, "http://x/login/"), ["http://x/sessions", "http://x/login"]);
+  // On a page that gives scripts a token in a meta tag, a form that writes counts without a hidden field of its own.
+  assert.deepEqual(formPlaces(`<meta name="csrf-token" content="${TOK}">${html}`, "http://x/login/"), ["http://x/sessions", "http://x/login", "http://x/plain"]);
+  assert.deepEqual(formTokens(html, { page: "http://x/login/", to: "http://x/plain", only: true }).fields, {}, "only the form that posts there");
 });
 
 // A site whose form is served on one page and posted to another, which has no page of its own.
-function elsewhere(o: { entry: "redirects" | "links" | "nothing"; otherForm?: boolean }) {
+function elsewhere(o: { entry: "redirects" | "links" | "nothing" | "far" | "loops"; otherForm?: boolean; cookieAt?: "entry"; meta?: boolean }) {
   const seen: string[] = [];
   let n = 0;
   const form = (action: string, t: string) => `<form method="post" action="${action}"><input type="hidden" name="_tok" value="${t}"><input name="email"></form>`;
   const fetchIt = async (method: string, url: string, headers: Record<string, string>, body: string | undefined) => {
-    const u = new URL(url), cookie = Object.entries(headers).find(([k]) => k.toLowerCase() === "cookie")?.[1] ?? "";
+    const u = new URL(url), h = (name: string) => Object.entries(headers).find(([k]) => k.toLowerCase() === name)?.[1] ?? "", cookie = h("cookie");
     seen.push(`${method} ${u.pathname}`);
-    const page = (b: string, status = 200, h: Record<string, string> = {}) => ({ status, body: b, url, headers: new Headers({ "content-type": "text/html", ...h }) });
-    if (method === "GET" && u.pathname === "/") return o.entry === "redirects" ? page("", 302, { location: "/login/" }) : o.entry === "links" ? page(`<a href="/about">About</a><a href="https://elsewhere.example/x">Out</a><a href="/login/">Sign in</a>`) : page("<p>welcome</p>");
-    if (method === "GET" && u.pathname === "/about") return page(o.otherForm ? form("/newsletter", `${TOK}zz`) : "<p>about</p>");
-    if (method === "GET" && u.pathname === "/login/") { const t = `${TOK}${++n}`; return page(form("/sessions/", t), 200, { "set-cookie": `csrf=${t}; Path=/` }); }
+    const page = (b: string, status = 200, hs: Record<string, string> = {}) => ({ status, body: b, url, headers: new Headers({ "content-type": "text/html", ...hs }) });
+    if (method === "GET" && u.pathname === "/") {
+      if (o.entry === "redirects") return page("", 302, { location: "/login/" });
+      if (o.entry === "far") return page(`<a href="/about">About</a>`);
+      if (o.entry === "loops") return page(Array.from({ length: 12 }, (_, i) => `<a href="/r${i}">r</a>`).join(""));
+      if (o.entry === "nothing") return page("<p>welcome</p>");
+      // The entry page may be the one that hands the browser its cookie.
+      return page(`<a href="/about">About</a><a href="https://elsewhere.example/x">Out</a><a href="/login/">Sign in</a>`, 200, o.cookieAt === "entry" ? { "set-cookie": `csrf=${TOK}e${++n}; Path=/` } : {});
+    }
+    if (method === "GET" && /^\/r\d+$/.test(u.pathname)) return page("", 302, { location: u.pathname });
+    if (method === "GET" && u.pathname === "/about") return page(o.otherForm ? form("/newsletter", `${TOK}zz`) : o.entry === "far" ? `<a href="/login/">Sign in</a>` : "<p>about</p>");
+    if (method === "GET" && u.pathname === "/login/") {
+      // The form's token is the cookie the browser came with, when the entry page is the one that sets it.
+      if (o.cookieAt === "entry") return page(form("/sessions/", /csrf=([^;]+)/.exec(cookie)?.[1] ?? `${TOK}nocookie`));
+      const t = `${TOK}${++n}`;
+      return page(o.meta ? `<meta name="csrf-token" content="${t}"><form method="post" action="/sessions/"><input name="email"></form>` : form("/sessions/", t), 200, { "set-cookie": `csrf=${t}; Path=/` });
+    }
     if (method === "GET" && u.pathname === "/sessions/") return page("Sessions Index");
-    if (method === "POST" && u.pathname === "/sessions/") { const t = new URLSearchParams(body ?? "").get("_tok"); return t && cookie.includes(`csrf=${t}`) ? page("", 302, { location: "/home" }) : page("forgery", 403); }
+    if (method === "POST" && u.pathname === "/sessions/") { const t = o.meta ? h("x-csrf-token") : new URLSearchParams(body ?? "").get("_tok"); return t && cookie.includes(`csrf=${t}`) ? page("", 302, { location: "/home" }) : page("forgery", 403); }
     if (method === "POST") return page("forbidden", 403);
     return page("not found", 404);
   };
@@ -140,16 +156,28 @@ test("writeLikeBrowser: a form served on another page than the one it posts to i
   // The entry page sends its reader to the form.
   const a = elsewhere({ entry: "redirects" }), runA = {};
   assert.equal((await post(a, runA)).status, 302);
-  assert.deepEqual(a.seen.splice(0), ["POST /sessions/", "GET /sessions/", "GET /", "GET /login/", "GET /login/", "POST /sessions/"], "the refusal, the route's own page, the entry page to the form, the form read fresh, the form again");
-  // The next form of this browser carries its token at once; another browser reads the form for itself, not the site.
+  assert.deepEqual(a.seen.splice(0), ["POST /sessions/", "GET /sessions/", "GET /", "GET /login/", "GET /", "GET /login/", "POST /sessions/"], "the refusal, the route's own page, the site read from its entry page, the way to the form walked afresh, the form again");
+  // The next form of this browser carries its token at once.
   assert.equal((await post(a, runA)).status, 302);
   assert.deepEqual(a.seen.splice(0), ["POST /sessions/"]);
+  // As a declared login does it: another browser of the same kind of reader (a visitor) walks to the form for
+  // itself, and the site is not read again.
   assert.equal((await post(a, runA, "login bob")).status, 302);
-  assert.deepEqual(a.seen.splice(0), ["POST /sessions/", "GET /sessions/", "GET /login/", "POST /sessions/"]);
+  assert.deepEqual(a.seen.splice(0), ["POST /sessions/", "GET /sessions/", "GET /", "GET /login/", "POST /sessions/"]);
+  // Another kind of reader (an account) reads the site for itself: it may be shown other pages.
+  assert.equal((await post(a, runA, "a", "http://x/sessions/", { who: "a", entry: "http://x/" })).status, 302);
+  assert.deepEqual(a.seen.splice(0), ["POST /sessions/", "GET /sessions/", "GET /", "GET /login/", "GET /", "GET /login/", "POST /sessions/"]);
   // The entry page links to it, among other pages and other sites.
   const b = elsewhere({ entry: "links" });
   assert.equal((await post(b, {})).status, 302);
-  assert.deepEqual(b.seen, ["POST /sessions/", "GET /sessions/", "GET /", "GET /about", "GET /login/", "GET /login/", "POST /sessions/"]);
+  assert.deepEqual(b.seen, ["POST /sessions/", "GET /sessions/", "GET /", "GET /about", "GET /login/", "GET /", "GET /login/", "POST /sessions/"]);
+  // The cookie the token is checked against is set by the entry page, and the form's page only prints the token:
+  // the browser walked there with that cookie, and sends it with the form.
+  const c = elsewhere({ entry: "links", cookieAt: "entry" });
+  assert.equal((await post(c, {})).status, 302);
+  // A page that gives scripts its token in a meta tag, over a form with no hidden field: the token goes in its header.
+  const m = elsewhere({ entry: "links", meta: true });
+  assert.equal((await post(m, {})).status, 302);
 });
 
 test("writeLikeBrowser: a refusal no form of the site explains is left as it is, and the site is read once", async () => {
@@ -170,4 +198,12 @@ test("writeLikeBrowser: a refusal no form of the site explains is left as it is,
   const e = elsewhere({ entry: "nothing" });
   assert.equal((await post(e, {})).status, 403);
   assert.deepEqual(e.seen, ["POST /sessions/", "GET /sessions/", "GET /"]);
+  // A form two links away is not looked for: the pages the entry page links to are read, and none of theirs.
+  const f = elsewhere({ entry: "far" });
+  assert.equal((await post(f, {})).status, 403);
+  assert.deepEqual(f.seen, ["POST /sessions/", "GET /sessions/", "GET /", "GET /about"]);
+  // Links that redirect in a loop: sixteen reads in all, redirect hops included, and no more.
+  const l = elsewhere({ entry: "loops" });
+  assert.equal((await post(l, {})).status, 403);
+  assert.equal(l.seen.length - 2, 16, l.seen.join(", "));
 });
