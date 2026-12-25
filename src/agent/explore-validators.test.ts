@@ -2473,7 +2473,8 @@ test("one session per account: a proof that logs a declared account in does not 
     const who = [...live.entries()].find(([, s]) => s === sid)?.[0];
     const send = (st: number, b: string, h: Record<string, string | string[]> = {}) => { res.writeHead(st, { "content-type": "text/html", ...h }); res.end(b); };
     if (req.method === "GET" && u.pathname === "/") return send(200, `<html><a href="/login">in</a></html>`);
-    if (req.method === "GET" && u.pathname === "/login") return send(200, `<html><form method="post" action="/login"><input name="login"><input name="password" type="password"></form></html>`);
+    // A visitor gets a cookie from its first page: the session-fixation proof has one to bring to the login.
+    if (req.method === "GET" && u.pathname === "/login") return send(200, `<html><form method="post" action="/login"><input name="login"><input name="password" type="password"></form></html>`, sid ? {} : { "set-cookie": `sid=v${++n}; Path=/` });
     if (req.method === "GET" && u.pathname === "/me") return who ? send(200, `<html>signed in as ${who}</html>`) : send(404, "not found");
     if (req.method === "POST" && u.pathname === "/note") return who ? send(200, "saved") : send(404, "not found");
     if (req.method === "POST" && u.pathname === "/login") {
@@ -2505,10 +2506,14 @@ test("one session per account: a proof that logs a declared account in does not 
     assert.match(await me("a"), /^200 .*signed in as amelie/, "account A is logged in again, not left on a closed session");
     assert.match(await me("b"), /^200 .*signed in as basile/);
     // The forged-write proof logs the account in for its own browser: same care.
+    let at = logins;
     await validateClaim(claim("explore.csrf", { url: "/note", method: "POST", body: { text: "__UNIQUE__" }, bodyType: "form", readUrl: "/me", as: "a" }), env);
+    assert.ok(logins > at, "the forged-write proof logged account A in");
     assert.match(await me("a"), /^200 .*signed in as amelie/);
     // So does the proof that the login keeps a visitor's cookie.
-    await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me" }), env);
+    at = logins;
+    const fix = await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me" }), env);
+    assert.ok(logins > at, `the session-fixation proof logged account B in: ${fix.reason}`);
     assert.match(await me("b"), /^200 .*signed in as basile/);
   } finally {
     srv.close(); rmSync(dir, { recursive: true, force: true });

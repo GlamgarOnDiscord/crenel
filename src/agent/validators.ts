@@ -1929,8 +1929,9 @@ const exploreTakeoverValidator: Validator = {
     };
     const write = (to: string, pw: string, as: Actor, target: Target = who) => sendAs({ url: to, method, headers: { "content-type": contentType }, body: body(pw, target), as }, as, env, to);
     const oldWorkedBefore = !!(await tryLogin(old)), newWorkedBefore = !!(await tryLogin(fresh));
-    // The login just sent with the victim's own password opened a new session for it: the one held is dropped.
-    if (!oldWorkedBefore || newWorkedBefore) forgetSession(spec);
+    // The login just sent with the victim's own password opened a new session for it: the one held is dropped,
+    // whatever follows (a refusal here, a control that fails).
+    forgetSession(spec);
     if (!oldWorkedBefore || newWorkedBefore) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: 0, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
     const control = await write(ctl, fresh, attacker, nobody);
     // From here the password may have changed: whatever fails, the restore below runs and is reported.

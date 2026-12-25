@@ -201,7 +201,8 @@ identity from, and a write behind a CSRF token is not handled.
 **One session per account.** Some applications close an account's earlier session
 at each login. A proof that logs a declared account in itself (a guess judged by
 the declared accounts' own logins, the forged-write and session-fixation proofs,
-a redirect that follows a sign-in, a password change that is put back) therefore
+a redirect that follows a sign-in, the login-throttling proof, a password change
+that is put back) therefore
 drops the session the run held for that account: the next request as the account
 logs in again. Without it every later request as the account is answered as a
 visitor's, and nothing says so.
