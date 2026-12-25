@@ -33,3 +33,19 @@ export function takeoverOracle(o: TakeoverObservation): { verdict: "proven" | "d
   if (o.oldWorksAfter) return { verdict: "lead", reason: "the victim's login accepts both the old and the new password after the write: inconclusive" };
   return { verdict: "proven", reason: `after the attacker's write (HTTP ${o.writeStatus}) the victim's login accepts the attacker's value and refuses the old password, while the same write to an account that cannot exist ${ok2xx(o.controlStatus) ? `(HTTP ${o.controlStatus}) left the victim's login refusing that value` : `was refused (HTTP ${o.controlStatus})`}` };
 }
+
+/**
+ * The id a page puts in a route: the one value standing where ":victimId" is in the route's path, in the links and the
+ * form actions of the page. A page of the victim's own that carries the route carries it with the victim's id; a
+ * page that carries it with several ids (a list of accounts) names nobody, and nothing is returned.
+ */
+export function routeId(html: string, urlTemplate: string): string | undefined {
+  const path = urlTemplate.replace(/^https?:\/\/[^/]+/i, "").split(/[?#]/)[0] ?? "";
+  const parts = path.split(":victimId"), head = parts[0] ?? "", tail = parts[1] ?? "";
+  if (parts.length !== 2 || (head + tail).replace(/[^A-Za-z0-9]/g, "").length < 3) return undefined;
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?<![A-Za-z0-9_.~-])${esc(head)}([A-Za-z0-9_.~-]{1,64})${esc(tail)}(?![A-Za-z0-9_.~-])`, "g");
+  const ids = new Set<string>();
+  for (const m of html.matchAll(re)) if (m[1]) ids.add(m[1]);
+  return ids.size === 1 ? [...ids][0] : undefined;
+}

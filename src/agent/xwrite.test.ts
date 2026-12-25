@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { crossWriteOracle } from "./xwrite.js";
+import { crossWriteOracle, stoodAt } from "./xwrite.js";
 
 const r = (status: number, o: unknown = {}) => ({ status, body: JSON.stringify(o) });
 
@@ -26,4 +26,28 @@ test("cross-write DELETE on an application that answers 200 with its shell for a
   assert.equal(crossWriteOracle({ method: "DELETE", before: obj, afterAnon: obj, attacker: r(403), after: shell, unique: "cru123" }).verdict, "denied", "the attacker's DELETE was refused");
   assert.equal(crossWriteOracle({ method: "DELETE", before: obj, afterAnon: obj, attacker: r(200, true), after: shell }).verdict, "denied", "no unique value to follow");
   assert.equal(crossWriteOracle({ method: "DELETE", before: obj, afterAnon: obj, attacker: r(200, true), after: { status: 500, body: "error" }, unique: "cru123" }).verdict, "denied", "a failed read is not an absence");
+});
+
+test("cross-write: a value shown in the owner's page and not in its empty control is written only when the attacker's write alone brings it", () => {
+  const page = (city: string) => ({ status: 200, body: `<li>City: ${city}</li><form><input name="newCity" value=""></form>` });
+  const o = (after: string, anon = "Lyon") => crossWriteOracle({ method: "POST", field: "newCity", value: "w-3f9a11c2", before: page("Lyon"), afterAnon: page(anon), attacker: { status: 302, body: "" }, after: page(after) });
+  assert.equal(o("w-3f9a11c2").verdict, "written");
+  assert.match(o("w-3f9a11c2").reason, /leaves the control "newCity" empty/);
+  assert.equal(o("Lyon").verdict, "denied");
+  assert.notEqual(o("w-3f9a11c2", "w-3f9a11c2").verdict, "written", "the anonymous write brought it too: not the attacker's doing");
+  // A value too short to be told from the page's own text is not looked for.
+  assert.equal(crossWriteOracle({ method: "POST", field: "newCity", value: "on", before: page("Lyon"), afterAnon: page("Lyon"), attacker: { status: 302, body: "" }, after: page("on") }).verdict, "denied");
+});
+
+test("stoodAt: what the page showed where the written value now shows, or nothing when it cannot be told", () => {
+  const page = (email: string, extra = "") => `<h1>My account</h1><ul><li>Email: ${email}</li><li>City: Lyon</li></ul>${extra}`;
+  assert.equal(stoodAt(page("ben@x.io"), page("probe@example.org"), "probe@example.org"), "ben@x.io");
+  assert.equal(stoodAt(page("ben@x.io"), page("ben@x.io"), "probe@example.org"), undefined, "the value is not shown");
+  // Shown at two places that held two different texts: nothing is taken.
+  assert.equal(stoodAt(page("ben@x.io", "<p>Reply to: other@x.io</p>"), page("probe@example.org", "<p>Reply to: probe@example.org</p>"), "probe@example.org"), undefined);
+  // The same text at both places is one answer.
+  assert.equal(stoodAt(page("ben@x.io", "<p>Reply to: ben@x.io</p>"), page("probe@example.org", "<p>Reply to: probe@example.org</p>"), "probe@example.org"), "ben@x.io");
+  // What stood there must not cross a tag.
+  assert.equal(stoodAt("<ul><li>Email: </li><li>ben</li><li>City: Lyon</li></ul>", "<ul><li>Email: probe@example.org</li><li>City: Lyon</li></ul>", "probe@example.org"), undefined);
+  assert.equal(stoodAt("x", "y", ""), undefined);
 });

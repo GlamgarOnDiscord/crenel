@@ -32,7 +32,7 @@ import { browserAvailable, proveDomXss, domXssPayloads, spellInAddress, type Add
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
 import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, jwtUnverifiedOracle, jwtClaimOracle, jwtCookie, withCookie, payloadOf, type Observed as TokenAnswer, withClaims, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
-import { crossWriteOracle } from "./xwrite.js";
+import { crossWriteOracle, stoodAt } from "./xwrite.js";
 import { userEnumOracle } from "./userenum.js";
 import { timingOracle } from "./timing.js";
 import { gateDenied, privEscOracle } from "./privesc.js";
@@ -45,7 +45,7 @@ import { ADDRESS_HEADERS, bypassOracle, throttled, type ThrottleResp } from "./t
 import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, holdSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
-import { takeoverOracle } from "./takeover.js";
+import { takeoverOracle, routeId } from "./takeover.js";
 import { login, loginAttempt, loginShape, loginUrl, sessionHeaders, type LoginSpec, type Session } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
@@ -1903,10 +1903,11 @@ const exploreTakeoverValidator: Validator = {
     // The victim is named where the application reads it: in the path or the query (":victim"), or in the body, by its
     // login name ("__VICTIM__") or by its id ("__VICTIM_ID__", read by the victim itself from its own page: idFrom).
     const byId = bodyTpl.includes("__VICTIM_ID__") || (typeof d.url === "string" && d.url.includes(":victimId"));
-    if (typeof d.url !== "string" || !(d.url.includes(":victim") || bodyTpl.includes("__VICTIM__") || byId)) return no('need the victim named: ":victim" in detail.url, or "__VICTIM__" (its login name) or "__VICTIM_ID__" (its id, with detail.idFrom) in detail.body');
+    if (typeof d.url !== "string" || !(d.url.includes(":victim") || bodyTpl.includes("__VICTIM__") || byId)) return no('need the victim named: ":victim" in detail.url (":victimId" for its id, with detail.idFrom: an id written in the URL itself is not taken), or "__VICTIM__" (its login name) or "__VICTIM_ID__" (its id, with detail.idFrom) in detail.body');
     if (!bodyTpl.includes("__PASSWORD__")) return no('need detail.body with "__PASSWORD__" where the new password goes');
     const idFrom = d.idFrom && typeof d.idFrom === "object" ? (d.idFrom as { url?: unknown; field?: unknown }) : undefined;
-    if (byId && !(typeof idFrom?.url === "string" && typeof idFrom.field === "string")) return no("need detail.idFrom {url, field}: the page or the answer where the victim reads its own id, and the name of the field");
+    const inRoute = typeof d.url === "string" && d.url.includes(":victimId");
+    if (byId && !(typeof idFrom?.url === "string" && (typeof idFrom.field === "string" || inRoute))) return no('need detail.idFrom {url, field}: the page or the answer where the victim reads its own id, and the name of the field (with ":victimId" in detail.url, a page of the victim\'s that carries this route is enough: {url})');
     const form = d.bodyType === "form";
     const method = typeof d.method === "string" ? d.method.toUpperCase() : "PUT";
     if (!["PUT", "PATCH", "POST"].includes(method)) return no("the write must be PUT, PATCH or POST");
@@ -1924,8 +1925,10 @@ const exploreTakeoverValidator: Validator = {
       const src = resolveExploreUrl(idFrom!.url as string, env.stagingUrl);
       if (!src || !env.stagingUrl || new URL(src).origin !== new URL(env.stagingUrl).origin) return no("detail.idFrom.url must be on the declared stagingUrl's origin");
       const page = await sendAs({ url: src, method: "GET" }, victim, env, src);
-      const v = ok2xx(page.status) ? fieldRaw(page.body, idFrom!.field as string) : undefined;
-      if (v === undefined || v === null || String(v) === "") return no(`account ${victim.toUpperCase()} does not read "${String(idFrom!.field).slice(0, 60)}" at ${pathOnly(src)} (HTTP ${page.status}): its id is not known`);
+      let v = ok2xx(page.status) && typeof idFrom!.field === "string" ? fieldRaw(page.body, idFrom!.field) : undefined;
+      // No such field, or none named: the id the victim's own page puts in this very route (a link, a form's action).
+      if ((v === undefined || v === null || String(v) === "") && ok2xx(page.status) && inRoute) v = routeId(page.body, d.url as string);
+      if (v === undefined || v === null || String(v) === "") return no(`account ${victim.toUpperCase()} does not read ${typeof idFrom!.field === "string" ? `"${idFrom!.field.slice(0, 60)}"` : "this route with one id"} at ${pathOnly(src)} (HTTP ${page.status}): its id is not known`);
       id = String(v);
     }
     const who = { name, id }, nobody = { name: `crenel-nonexistent-${randomBytes(6).toString("hex")}`, id: /^\d+$/.test(id) ? String(900000000 + randomBytes(3).readUIntBE(0, 3)) : `crenel-nonexistent-${randomBytes(6).toString("hex")}` };
@@ -2046,6 +2049,9 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     const before = await read();
     const v0 = ok2xx(before.status) ? fieldRaw(before.body, field) : undefined;
     if (v0 === undefined || v0 === null) return no(`"${field}" is not in the owner's read of ${pathOnly(readUrl)} (HTTP ${before.status}): cannot see a change`);
+    // An empty control named like a credential: the write would change what the owner logs in with, unseen, and with
+    // nothing to put back. The takeover proof changes a password, proves it by the login, and restores it.
+    if (v0 === "" && /pass|pwd|secret/i.test(field)) return no(`"${field}" is a credential the owner's read does not show: this proof would change it without seeing it or putting it back (a password change is account-takeover's)`);
     // The validator's own value, unless the model gave one the object does not hold yet (a field with a format).
     const given = d.value !== undefined && d.value !== v0 && !(typeof d.value === "string" && before.body.includes(d.value));
     if (typeof v0 !== "string" && !given) return no(`"${field}" is not text: give detail.value, a value that differs from the current one`);
@@ -2053,12 +2059,37 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     await write("anon", value);
     const afterAnon = await read();
     const att = await write(attacker, value);
-    const after = await read();
-    const v = crossWriteOracle({ method: method as "PUT" | "PATCH" | "POST", field, value, before, afterAnon, attacker: att, after });
-    let left = "";
-    if (fieldRaw(after.body, field) !== v0) {
-      try { await write(owner, typedLike(v0, value)); left = fieldRaw((await read()).body, field) === v0 ? `; the owner put "${field}" back` : `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; } catch { left = `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; }
+    let after = await read();
+    // The owner's read lost the field right after the attacker's write, and not after the anonymous one: its session
+    // ended with that write. An application ends the session of an account whose login name changed: the account
+    // then logs in under the value written, with its own declared password, and its read is taken under that session.
+    const ospec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[owner] as { login?: LoginSpec } | undefined)?.login;
+    const opw = declaredPassword(env.options, owner), oname = ospec ? (ospec.usernameEnv ? process.env[ospec.usernameEnv] : ospec.username) : undefined;
+    const lctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
+    const under = async (login: string) => { const a = await ownLogin(lctx, ospec!, login, opw!); return !!a.session && holdSession(ospec, a.session, env.stagingUrl); };
+    let renamed = false;
+    if (typeof value === "string" && fieldRaw(after.body, field) === undefined && fieldRaw(afterAnon.body, field) !== undefined && ospec?.url && opw && oname && before.body.includes(oname)) {
+      try {
+        if (await under(value)) { const r = await read(); if (fieldRaw(r.body, field) !== undefined && r.body.includes(value)) { after = r; renamed = true; } else forgetSession(ospec); }
+      } catch { forgetSession(ospec); }
     }
+    const v0v = crossWriteOracle({ method: method as "PUT" | "PATCH" | "POST", field, value, before, afterAnon, attacker: att, after });
+    const v = renamed && v0v.verdict === "written" ? { ...v0v, reason: `${v0v.reason}; the owner's session ended with the attacker's write and its account then logged in under the value written, with its own password: the write changed the name it logs in with` } : v0v;
+    // Read as the declared login reads: the session held under the value written is dropped first.
+    const reread = async () => { if (renamed) forgetSession(ospec); return read(); };
+    let left = "";
+    const warn = `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`;
+    if (fieldRaw(after.body, field) !== v0) {
+      try { await write(owner, typedLike(v0, value)); left = fieldRaw((await reread()).body, field) === v0 ? `; the owner put "${field}" back` : warn; } catch { left = warn; }
+    } else if (typeof value === "string" && after.body.includes(value) && !before.body.includes(value)) {
+      // The value shows in the page and not in the control: what stood at that place before is written back, by the
+      // owner, else through the write that changed it; and it is read again where it stood.
+      const old = stoodAt(before.body, after.body, value);
+      const back = async (who: Actor) => { await write(who, old); const r = await reread(); return ok2xx(r.status) && fieldRaw(r.body, field) !== undefined && !r.body.includes(value) && r.body.includes(old as string); };
+      try { left = old === undefined ? `${warn} (what the owner's read showed before could not be told from it)` : (await back(owner)) ? "; the owner put back what its read showed before" : (await back(attacker)) ? "; what the owner's read showed before was put back through the same write" : warn; } catch { left = warn; }
+    }
+    // Not put back, and the declared login is dead: the session the value opens is kept, as long as it lasts.
+    if (renamed && left.includes("WARNING")) { try { if (await under(value as string)) left += " (the owner now logs in under the value written; that session is kept until it expires)"; } catch { /* the account is lost for this run */ } }
     const sent = buildBody(base, { [field]: value }, bodyType).body;
     const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}\n${sent.slice(0, 300)}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `${owner.toUpperCase()} read ${pathOnly(readUrl)} before: HTTP ${before.status}; after the same write with no credentials: HTTP ${afterAnon.status}; after the attacker's: HTTP ${after.status}` };
     if (v.verdict === "written") return { claimId: claim.id, state: "proven", validator: name, reason: `Account ${attacker.toUpperCase()} changes ${owner.toUpperCase()}'s existing object (${owner.toUpperCase()} reads it at ${pathOnly(readUrl)}) through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "high" };
@@ -2220,7 +2251,13 @@ const exploreePrivEscValidator: Validator = {
     const gateAs = async (a: Actor | undefined) => { const r = await sendAs({ url: gate, method: "GET", as: a }, a, env, gate, undefined, false); return { status: r.status, body: r.body, location: r.headers.get("location") ?? undefined }; };
     const writeField = async (v: unknown) => { const { body, contentType } = buildBody(base, { [d.field as string]: v }, bodyType); return (await sendAs({ url: upUrl, method, headers: { "content-type": contentType }, body, as: actor }, actor, env, upUrl, undefined, false)).status; };
     const inverse = (v: unknown): unknown => (v === true ? false : v === "true" ? "false" : v === 1 ? 0 : v === "1" ? "0" : undefined);
-    let before1, before2, gateAnon, after, restore = "", wrote: number | undefined;
+    // An account's rights may be read once, at its login (a role kept in the session or in a token), and a write that
+    // changes what the account is may end its session (a framework that logs out an account whose roles changed):
+    // either way the session held before the write says nothing of the write. The account then logs in again with
+    // its own declared password, and the gate is read under that new session.
+    const spec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: LoginSpec } | undefined)?.login;
+    const loggedInAgain = async () => { forgetSession(spec); return gateAs(actor); };
+    let before1, before2, gateAnon, after, restore = "", wrote: number | undefined, fresh = false, closedAgain = false;
     try {
       // Read the field first so it can be restored; refuse if the account cannot read its own object.
       const own = await sendAs({ url: upUrl, method: "GET", as: actor }, actor, env, upUrl);
@@ -2234,6 +2271,7 @@ const exploreePrivEscValidator: Validator = {
       } else {
         wrote = await writeField(d.value);
         after = await gateAs(actor);
+        if (spec?.url && wrote < 400 && !ok2xx(after.status)) { after = await loggedInAgain(); fresh = true; }
         // A field the account's read does not show is put back to the opposite of a boolean value, and only
         // called restored when the gate refuses the account again: an account left privileged would turn every
         // later comparison between accounts into a comparison with an administrator.
@@ -2242,7 +2280,12 @@ const exploreePrivEscValidator: Validator = {
           try {
             await writeField(back);
             // Read again whatever was written back: a restore the server did not store must not be called one.
-            const closed = gateDenied(await gateAs(actor), gate);
+            // Under a new session when the first read needed one: the session that wrote may have ended again.
+            // And under a new one when the session that wrote is refused: a session the write-back ended is refused
+            // everything, whether or not the field was put back.
+            let closed = gateDenied(fresh ? await loggedInAgain() : await gateAs(actor), gate);
+            if (closed && !fresh && spec?.url) closed = gateDenied(await loggedInAgain(), gate);
+            closedAgain = closed;
             restore = closed ? `; "${d.field}" restored to ${String(back)}` : `; WARNING: "${d.field}" was written back to ${String(back)} but the gate still answers the account: it keeps the access`;
           } catch { restore = `; WARNING: could not restore "${d.field}" to ${String(back)}`; }
         } else restore = `; WARNING: "${d.field}" was not in the account's read, left as written (${JSON.stringify(d.value)})`;
@@ -2252,10 +2295,17 @@ const exploreePrivEscValidator: Validator = {
     const evidence: Evidence = { request: `${method} ${pathOnly(upUrl)} as ${actor.toUpperCase()} with {"${d.field}": ${JSON.stringify(d.value)}}, gate GET ${pathOnly(gate)}`, response: r.reason, control: `${actor.toUpperCase()} gate before: HTTP ${before1.status}, ${before2.status}; anonymous gate: HTTP ${gateAnon.status}; after: HTTP ${after.status}${wrote !== undefined ? `; write: HTTP ${wrote}` : ""}` };
     // A write the server refused changed nothing: a gate that opened then opened for another reason.
     if (r.verdict === "escalated" && wrote !== undefined && wrote >= 400) return no(`the gate answers the account after a write the server refused (HTTP ${wrote}): the write is not what opened it${restore}`, evidence);
-    if (r.verdict === "escalated") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Privilege escalation: account ${actor.toUpperCase()} at ${pathOnly(upUrl)}: ${r.reason}${restore}`, evidence, ceiling: "critical" };
+    // A gate that opened only under a new session must close again, under another new session, once the field is
+    // put back: a new login alone may open a gate (rights granted before this write and not yet read).
+    if (r.verdict === "escalated" && fresh && !closedAgain) return no(`the gate answers the account after the write and a new login, but was not shown to refuse it again once "${d.field}" was put back: the new login alone may be what opened it${restore}`, evidence);
+    if (r.verdict === "escalated") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Privilege escalation: account ${actor.toUpperCase()} at ${pathOnly(upUrl)}: ${r.reason}${fresh ? "; the session held before the write did not show it (ended by the write, or rights read at login): the account logged in again with its own password, and once the field was put back a further login was refused the gate again" : ""}${restore}`, evidence, ceiling: "critical" };
     // A write the server refused tested nothing; one it redirected may have been stored (a form posts, then redirects) or not.
     const unwritten = wrote === undefined || ok2xx(wrote) ? "" : wrote >= 400 ? `; the write itself was refused (HTTP ${wrote}, sent as ${bodyType}): the boundary was not tested` : `; the write was answered HTTP ${wrote} (sent as ${bodyType}): if it was not stored, check detail.method and detail.bodyType ("form" for a page's form)`;
-    return refute(no(r.reason + unwritten + restore, evidence), wrote !== undefined && wrote >= 400 ? undefined : r.held);
+    // Tested and held needs a write the server took: one it answered 2xx, or a form it redirected as a page does
+    // after storing. A JSON body answered by a redirect was most likely not read at all (a page handler reads form
+    // fields): the boundary was not tested, and the claim stays a lead.
+    const taken = wrote !== undefined && (ok2xx(wrote) || (wrote < 400 && bodyType === "form"));
+    return refute(no(r.reason + unwritten + restore, evidence), taken ? r.held : undefined);
   },
 };
 

@@ -50,5 +50,9 @@ export function privEscOracle(input: {
   if (gateBefore1.status !== gateBefore2.status || target(gateBefore1, gateUrl) !== target(gateBefore2, gateUrl)) return { verdict: "lead", reason: `the gate's denial is unstable before the write (HTTP ${gateBefore1.status} then ${gateBefore2.status}): review by hand` };
   // After the account's own write, the gate must answer it.
   if (ok2xx(gateAfter.status)) return { verdict: "escalated", reason: `the account was denied the gate (${how(gateBefore1)}, twice) and reaches it (HTTP ${gateAfter.status}) only after its own write: it gained access it did not have` };
-  return { verdict: "denied", held: denied(gateAfter) || undefined, reason: `the gate still denies the account after the write (${how(gateAfter)})` };
+  // The boundary is shown to hold only when the gate refuses the account as it did before the write. Refused another
+  // way (403 before, sent to the login page after), the session is what changed: the write may have ended it, and a
+  // caller without a session is refused everything, whatever the write did.
+  const same = denied(gateAfter) && gateShape(gateAfter, gateUrl) === gateShape(gateBefore1, gateUrl);
+  return { verdict: "denied", held: same || undefined, reason: `the gate still denies the account after the write (${how(gateAfter)})${denied(gateAfter) && !same ? `, but not as it did before it (${how(gateBefore1)}): the session may have ended with the write, so the boundary was not shown to hold` : ""}` };
 }

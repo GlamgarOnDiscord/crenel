@@ -49,3 +49,15 @@ test("priv-esc: the same denial written two ways is stable; an anonymous caller 
   assert.equal(v.verdict, "lead");
   assert.match(v.reason, /does not refuse an anonymous caller/);
 });
+test("priv-esc: refused after the write as before it is a boundary that held; refused another way is not shown to hold", () => {
+  const f = { status: 403, body: "" };
+  const same = privEscOracle({ gateBefore1: f, gateBefore2: f, gateAfter: f, gateAnon: r("/login"), gateUrl });
+  assert.equal(same.verdict, "denied"); assert.equal(same.held, true);
+  // 403 before, sent to the login page after: the session ended with the write.
+  const other = privEscOracle({ gateBefore1: f, gateBefore2: f, gateAfter: r("/login"), gateAnon: r("/login"), gateUrl });
+  assert.equal(other.verdict, "denied"); assert.equal(other.held, undefined);
+  assert.match(other.reason, /not as it did before it \(HTTP 403\): the session may have ended with the write/);
+  const moved = privEscOracle({ gateBefore1: r("/home"), gateBefore2: r("/home"), gateAfter: r("/login"), gateAnon: r("/login"), gateUrl });
+  assert.equal(moved.held, undefined);
+  assert.equal(privEscOracle({ gateBefore1: r("/home"), gateBefore2: r("/home"), gateAfter: r("http://h/home/"), gateAnon: r("/login"), gateUrl }).held, true);
+});

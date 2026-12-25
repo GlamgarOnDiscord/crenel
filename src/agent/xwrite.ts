@@ -53,5 +53,32 @@ export function crossWriteOracle(input: {
   if (!ok2xx(after.status)) return { verdict: "lead", reason: `the owner's read failed after the attacker's write (HTTP ${after.status}): inconclusive` };
   const v1 = fieldValue(after.body, field);
   if (v1 === want) return { verdict: "written", reason: `"${field}" of the object the owner had just created was ${v0}; the attacker's ${method} set it to ${want} and the owner's own re-read confirms it, while an anonymous ${method} had left it at ${v0}` };
+  // A control the owner's page leaves empty (a form that asks for a new value without showing the current one): the
+  // value is then looked for in the owner's read itself, where the page shows it. The owner's read is a request of
+  // the owner's that does not carry the value: what it shows was stored where the owner reads.
+  const shown = typeof input.value === "string" && input.value.length >= 8 ? input.value : undefined;
+  if (shown && v0 === canonical("") && v1 === v0 && !before.body.includes(shown) && !afterAnon.body.includes(shown) && after.body.includes(shown)) return { verdict: "written", reason: `the owner's read leaves the control "${field}" empty and did not carry "${shown.slice(0, 80)}"; after the attacker's ${method} the owner's own re-read carries it, where an anonymous ${method} had left the read without it` };
   return { verdict: "denied", reason: `"${field}" is still ${v1 ?? "(absent)"} for the owner after the attacker's ${method}` };
+}
+
+/**
+ * What stood, in the owner's read before the write, where the value written now shows: found by the text around it,
+ * which must be at one place only in the read of before and must not cross a tag. Undefined when it cannot be told.
+ * Used to put back a value the owner's page shows as text and not in the control that changes it.
+ */
+export function stoodAt(before: string, after: string, value: string): string | undefined {
+  if (!value) return undefined;
+  const olds = new Set<string>();
+  for (let i = after.indexOf(value); i >= 0; i = after.indexOf(value, i + value.length)) {
+    const pre = after.slice(Math.max(0, i - 24), i), post = after.slice(i + value.length, i + value.length + 12);
+    if (pre.length < 6 || post.length < 1) continue;
+    const s = before.indexOf(pre);
+    if (s < 0 || before.indexOf(pre, s + 1) >= 0) continue;
+    const from = s + pre.length, e = before.indexOf(post, from);
+    if (e < 0 || e - from > 300) continue;
+    const old = before.slice(from, e);
+    if (/[<>]/.test(old)) continue;
+    olds.add(old);
+  }
+  return olds.size === 1 ? [...olds][0] : undefined;
 }
