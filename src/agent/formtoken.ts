@@ -66,29 +66,56 @@ export function formPlaces(html: string, page: string): string[] {
   return out;
 }
 
-/** The body with the token fields it does not already set. Form-encoded and multipart bodies only: null for another
- *  kind of body, or when there is nothing to add. A request with no body and no declared type is an empty form only
- *  as a POST, the one write a form sends: a bare DELETE or PATCH is left as it is. Pure. */
-export function withFormTokens(body: string | undefined, contentType: string | undefined, fields: Record<string, string>, method = "POST"): string | null {
+/** The body with the token fields it does not already set. With `replace`, a field the body sets to another value
+ *  takes the page's: a token copied from a page read earlier is stale, and a browser sends the one its form holds
+ *  now. Form-encoded and multipart bodies, and a JSON body that is an object (the field goes next to its other
+ *  members: a server that reads its forms' fields from JSON reads this one there too). Null for another kind of body,
+ *  or when there is nothing to change. A request with no body and no declared type is an empty form only as a POST,
+ *  the one write a form sends: a bare DELETE or PATCH is left as it is. Pure. */
+export function withFormTokens(body: string | undefined, contentType: string | undefined, fields: Record<string, string>, method = "POST", replace = false): string | null {
   const ct = (contentType ?? "").toLowerCase();
   const names = Object.keys(fields);
   if (!names.length) return null;
+  const esc = (n: string) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   if (ct.includes("multipart/form-data")) {
     const b = /boundary=("?)([^";]+)\1/i.exec(contentType ?? "")?.[2];
     if (!b || body === undefined) return null;
-    const end = body.lastIndexOf(`--${b}--`);
+    let out = body;
+    // A part the body already holds under that name: its value, up to the next boundary.
+    const part = (n: string) => new RegExp(`(name="${esc(n)}"\\r\\n\\r\\n)([\\s\\S]*?)(?=\\r\\n--${esc(b)})`);
+    if (replace) for (const n of names) out = out.replace(part(n), (_m, head: string) => head + fields[n]!);
+    const end = out.lastIndexOf(`--${b}--`);
     if (end < 0) return null;
-    const missing = names.filter((n) => !new RegExp(`name="${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`).test(body));
-    if (!missing.length) return null;
-    return body.slice(0, end) + missing.map((n) => `--${b}\r\nContent-Disposition: form-data; name="${n}"\r\n\r\n${fields[n]}\r\n`).join("") + body.slice(end);
+    const missing = names.filter((n) => !new RegExp(`name="${esc(n)}"`).test(out));
+    if (missing.length) out = out.slice(0, end) + missing.map((n) => `--${b}\r\nContent-Disposition: form-data; name="${n}"\r\n\r\n${fields[n]}\r\n`).join("") + out.slice(end);
+    return out === body ? null : out;
+  }
+  if (/[/+]json\b/.test(ct)) {
+    let o: unknown;
+    try { o = JSON.parse(body ?? ""); } catch { return null; }
+    if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+    const rec = o as Record<string, unknown>;
+    const stale = replace ? names.filter((n) => Object.hasOwn(rec, n) && rec[n] !== fields[n]) : [];
+    const missing = names.filter((n) => !Object.hasOwn(rec, n));
+    if (!stale.length && !missing.length) return null;
+    // A member to add goes before the closing brace: what the request wrote (its numbers, its key order) stays as sent.
+    // Only a stale value makes the object be written again.
+    const text = stale.length ? JSON.stringify({ ...rec, ...Object.fromEntries(stale.map((n) => [n, fields[n]])) }) : (body ?? "").trimEnd();
+    if (!missing.length) return text;
+    const add = missing.map((n) => `${JSON.stringify(n)}:${JSON.stringify(fields[n])}`).join(",");
+    return `${text.slice(0, -1).trimEnd()}${Object.keys(rec).length ? "," : ""}${add}}`;
   }
   const formLike = ct.includes("application/x-www-form-urlencoded") || (!ct && (body === undefined || body === "" ? method.toUpperCase() === "POST" : /^[^=&{}[\]<>\s]+=/.test(body)));
   if (!formLike) return null;
-  const set = new Set([...new URLSearchParams(body ?? "").keys()]);
+  const enc = (n: string) => `${encodeURIComponent(n)}=${encodeURIComponent(fields[n]!)}`;
+  const key = (pair: string): string => { const k = pair.split("=")[0]!.replace(/\+/g, " "); try { return decodeURIComponent(k); } catch { return k; } };
+  // The pairs are rewritten one by one, so that what the request encodes its own way stays as it was sent.
+  let out = body ?? "";
+  if (replace && out) out = out.split("&").map((pair) => (names.includes(key(pair)) ? enc(key(pair)) : pair)).join("&");
+  const set = new Set(out ? out.split("&").map(key) : []);
   const missing = names.filter((n) => !set.has(n));
-  if (!missing.length) return null;
-  const add = missing.map((n) => `${encodeURIComponent(n)}=${encodeURIComponent(fields[n]!)}`).join("&");
-  return body ? `${body}&${add}` : add;
+  if (missing.length) out = out ? `${out}&${missing.map(enc).join("&")}` : missing.map(enc).join("&");
+  return out === (body ?? "") ? null : out;
 }
 
 /** A refusal a server may give a write whose anti-forgery token is missing or stale. The status alone does not say
@@ -172,7 +199,8 @@ const sameTokens = (a: FormTokens, b: FormTokens) => JSON.stringify([a.fields, a
  *  cookies; `page` reads a page with the same session. Once a route's tokens are known they go with every write to it.
  *  On a refusal they are read from the route's own page, then from the page the request names as its referer, then,
  *  when `site` is given, from the page of the site whose form posts to this route (found from the entry page), and
- *  the write is sent once more. A route whose refusals outlive fresh tokens refuses for its own reasons: it is left alone. */
+ *  the write is sent once more, the fresh tokens taking the place of any the request carried under the same name.
+ *  A route whose refusals outlive fresh tokens refuses for its own reasons: it is left alone. */
 export async function sendWithFormTokens<R extends Answer>(o: {
   run: object; key: string; url: string; method?: string; referer?: string; body: string | undefined; contentType: string | undefined;
   send: (body: string | undefined, headers: Record<string, string>, cookie: string | undefined) => Promise<R>;
@@ -183,8 +211,9 @@ export async function sendWithFormTokens<R extends Answer>(o: {
 }): Promise<R> {
   let map = learned.get(o.run);
   if (!map) learned.set(o.run, (map = new Map()));
-  const dress = (t: FormTokens | null | undefined) => {
-    const body = t ? withFormTokens(o.body, o.contentType, t.fields, o.method) ?? o.body : o.body;
+  // `fresh`: the tokens were just read from the page, so they replace one the request carries under the same name.
+  const dress = (t: FormTokens | null | undefined, fresh = false) => {
+    const body = t ? withFormTokens(o.body, o.contentType, t.fields, o.method, fresh) ?? o.body : o.body;
     // A body this added to a request that declared no type is a form: say so, or the server does not read it.
     const headers: Record<string, string> = { ...(t?.meta ? { [t.header ?? "x-csrf-token"]: t.meta } : {}), ...(body !== o.body && !o.contentType ? { "content-type": "application/x-www-form-urlencoded" } : {}) };
     return { body, headers, cookie: t?.cookie };
@@ -220,12 +249,12 @@ export async function sendWithFormTokens<R extends Answer>(o: {
   if (st && (st.tokens === null || st.strikes >= 2)) { const d = dress(st.tokens); return o.send(d.body, d.headers, d.cookie); }
   // Tokens that change at every read are read before the write, not after its refusal.
   if (st?.rotating) { const t = await read(); if (t) st.tokens = { ...t, cookie: t.cookie ?? st.tokens?.cookie }; }
-  const first = dress(st?.tokens);
+  const first = dress(st?.tokens, !!st?.rotating);
   const res = await o.send(first.body, first.headers, first.cookie);
   if (!forgeryRefusal(res.status) || st?.rotating) return res;
   const fresh = await read();
   if (!fresh) { if (!st) map.set(o.key, { tokens: null, strikes: 0 }); return res; }
-  const next = dress(fresh);
+  const next = dress(fresh, true);
   if (next.body === first.body && JSON.stringify(next.headers) === JSON.stringify(first.headers) && next.cookie === first.cookie) { if (!st) map.set(o.key, { tokens: null, strikes: 0 }); return res; }
   const again = await o.send(next.body, next.headers, next.cookie);
   if (forgeryRefusal(again.status)) {

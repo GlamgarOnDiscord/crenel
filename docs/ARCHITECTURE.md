@@ -230,7 +230,12 @@ the entry page to the form's page, one redirect hop at a time, and the cookies s
 on the way go with the write where a browser would send them (host or Domain, Path,
 Secure, a deletion honoured). A form two links away from the entry page, or built by a script, is not
 found. A field the request
-already sets is never replaced. Once known, a route's tokens go with every write to
+already sets is kept on the first attempt. On the refusal, the token just read from
+the page takes its place: a token copied from a page read earlier is stale, and a
+browser sends the one its form holds now. The fields go into a form-encoded or
+multipart body, and into a JSON body that is an object, as a member added before
+its closing brace so that what the request wrote stays as sent. Once known, a
+route's tokens go with every write to
 it; a token good for one write is read before each write; a route whose refusals
 outlive fresh tokens refuses for its own reasons and is left alone. This applies to
 the model's own requests and to every validator, controls included: it carries no

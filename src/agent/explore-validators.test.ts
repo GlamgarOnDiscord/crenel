@@ -451,6 +451,10 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
     // The same form taken from the query string.
     if (u.pathname === "/product-q") { if (u.searchParams.get("id") && u.searchParams.get("name")) stored = u.searchParams.get("description") ?? ""; res.writeHead(200); res.end("ok"); return; }
     if (req.method === "POST" && u.pathname === "/comment") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); stored=p.get("text")??""; res.writeHead(200); res.end("saved"); }); return; }
+    // A form guarded by the token its own page gives, and a route that refuses every write.
+    if (req.method === "GET" && u.pathname === "/guarded") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<form method="post" action="/guarded"><input type="hidden" name="_tok" value="kJ8s2LmQ9xVbN4tR7wYz1AcE"><textarea name="text"></textarea></form>`); return; }
+    if (req.method === "POST" && u.pathname === "/guarded") { let b=""; req.on("data",c=>b+=c); req.on("end",()=>{ const p=new URLSearchParams(b); if (p.get("_tok") !== "kJ8s2LmQ9xVbN4tR7wYz1AcE") { res.writeHead(419); res.end("expired"); return; } stored=p.get("text")??""; res.writeHead(200); res.end("saved"); }); return; }
+    if (req.method === "POST" && u.pathname === "/closed") { req.resume(); res.writeHead(403); res.end("no"); return; }
     if (u.pathname === "/wall") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored}</div>`); return; }       // unescaped
     if (u.pathname === "/wall-safe") { res.writeHead(200,{"content-type":"text/html"}); res.end(`<div>${stored.replace(/</g,"&lt;")}</div>`); return; } // escaped
     res.writeHead(404); res.end();
@@ -471,6 +475,18 @@ test("explore.stored-xss proves stored XSS and denies an escaped sink", async ()
     assert.equal((await validateClaim(form({}), env)).state, "unproven", "without its other fields the form stores nothing");
     const full = await validateClaim(form({ storeBody: { id: "3", name: "probe" } }), env);
     assert.equal(full.state, "proven", full.reason);
+    // The model copied the form's token from a page it read earlier: the page's own takes its place, twice in a row.
+    for (let i = 0; i < 2; i++) {
+      stored = "";
+      const guarded = await validateClaim({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/guarded", storeParam: "text", storeWhere: "body", storeBody: { _tok: "copiedFromAnOlderPage1" }, retrieveUrl: "/wall" } }, env);
+      assert.equal(guarded.state, "proven", `attempt ${i + 1}: ${guarded.reason}`);
+    }
+    // A store the server refuses wrote nothing: the verdict says so, and names no probe left behind.
+    stored = "";
+    const closed = await validateClaim({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/closed", storeParam: "text", storeWhere: "body", retrieveUrl: "/wall" } }, env);
+    assert.equal(closed.state, "unproven");
+    assert.match(closed.reason, /^the store request was refused \(HTTP 403\) and its marker is not at \/wall: nothing was stored/);
+    assert.doesNotMatch(closed.reason, /stays in the record/);
     stored = "";
     const q = (extra: Record<string, unknown>): Claim => ({ id: "x", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/product-q", storeParam: "description", storeWhere: "query", storeMethod: "GET", retrieveUrl: "/wall", ...extra } });
     assert.equal((await validateClaim(q({}), env)).state, "unproven");
