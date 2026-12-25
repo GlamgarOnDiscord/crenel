@@ -5,32 +5,34 @@
 // swaps the name and reads a page: it must then be the other account's page, while the same cookie with a name
 // that cannot exist is not. Everything here is pure; the validator sends the reads.
 
-export interface ForgedCookie { header: string; cookie: string; coding: string }
+export interface ForgedCookie { header: string; cookie: string; coding: string; index: number }
 
 const printable = (s: string): boolean => s.length > 0 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/.test(s);
 const esc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** The texts a cookie value carries, by each coding that writes the text back to the very same value. Pure. */
+/**
+ * The texts a cookie value carries, by each coding that reads it: as it is, as base64 or base64url when that coding
+ * writes the text back to the very same value (a random identifier is not text), and the same again under URL
+ * encoding. A value both base64 alphabets read is given in both: they write a new text differently. Pure.
+ */
 export function readings(value: string): { coding: string; text: string; write: (t: string) => string }[] {
   const out: { coding: string; text: string; write: (t: string) => string }[] = [];
   const layer = (v: string, name: string, wrap: (s: string) => string) => {
     out.push({ coding: name || "plain", text: v, write: wrap });
     for (const [kind, alphabet] of [["base64", /^[A-Za-z0-9+/]+={0,2}$/], ["base64url", /^[A-Za-z0-9_-]+={0,2}$/]] as const) {
-      if (v.length < 8 || !alphabet.test(v)) continue;
+      if (v.length < 4 || !alphabet.test(v)) continue;
       const text = Buffer.from(v, kind).toString("utf8"), raw = (t: string) => Buffer.from(t, "utf8").toString(kind);
       // The padding is kept as the value has it: whole, stripped, or added.
       const shape = [(b: string) => b, (b: string) => b.replace(/=+$/, ""), (b: string) => b.padEnd(Math.ceil(b.length / 4) * 4, "=")].find((f) => f(raw(text)) === v);
-      // Only a value this coding writes back unchanged is read as such: a random identifier is not text.
-      if (!printable(text) || !shape) continue;
-      out.push({ coding: name ? `${name}, ${kind}` : kind, text, write: (t) => wrap(shape(raw(t))) });
-      break;
+      if (printable(text) && shape) out.push({ coding: name ? `${name}, ${kind}` : kind, text, write: (t) => wrap(shape(raw(t))) });
     }
   };
   layer(value, "", (s) => s);
   if (value.includes("%")) {
     let dec: string | undefined;
     try { dec = decodeURIComponent(value); } catch { dec = undefined; }
-    if (dec !== undefined && dec !== value && encodeURIComponent(dec) === value) layer(dec, "URL-encoded", encodeURIComponent);
+    // Whatever the case of its escapes: the new value is written in an encoding of its own, as valid as the first.
+    if (dec !== undefined && dec !== value) layer(dec, "URL-encoded", encodeURIComponent);
   }
   return out;
 }
@@ -41,29 +43,36 @@ export function swapName(text: string, from: string, to: string): string {
 }
 
 /**
- * The Cookie header `header` with `to` written in place of `from` in the first cookie that carries `from` readable.
- * Only that cookie changes: every other one, a server-side session identifier included, is sent as it was. Null
- * when no cookie carries the name. Pure.
+ * Every way to write `to` in place of `from` in the Cookie header `header`: one cookie at a time, by each coding
+ * that shows `from` in it. Only that one cookie changes (by its place, should two share a name): every other one, a
+ * server-side session identifier included, is sent as it was. A value sent in double quotes is read without them
+ * and written back with them. Two ways that give the same header are one. Pure.
  */
-export function forgeCookie(header: string, from: string, to: string): ForgedCookie | null {
+export function forgeCookies(header: string, from: string, to: string): ForgedCookie[] {
   const pairs = header.split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="); return i > 0 ? [c.slice(0, i), c.slice(i + 1)] as const : [c, ""] as const; });
-  for (const [name, value] of pairs) {
-    for (const r of readings(value)) {
+  const out: ForgedCookie[] = [];
+  pairs.forEach(([name, value], index) => {
+    const quoted = value.length >= 2 && value.startsWith('"') && value.endsWith('"'), bare = quoted ? value.slice(1, -1) : value;
+    for (const r of readings(bare)) {
       const swapped = swapName(r.text, from, to);
       if (swapped === r.text) continue;
-      return { header: pairs.map(([n, v]) => `${n}=${n === name ? r.write(swapped) : v}`).join("; "), cookie: name, coding: r.coding };
+      const written = quoted ? `"${r.write(swapped)}"` : r.write(swapped);
+      const forged = pairs.map(([n, v], k) => `${n}=${k === index ? written : v}`).join("; ");
+      if (!out.some((o) => o.header === forged)) out.push({ header: forged, cookie: name, coding: r.coding, index });
     }
-  }
-  return null;
+  });
+  return out;
 }
+/** The first of them, or null when no cookie carries the name. Pure. */
+export const forgeCookie = (header: string, from: string, to: string): ForgedCookie | null => forgeCookies(header, from, to)[0] ?? null;
 
 export interface ForgeReads {
   /** The page read with the attacker's own cookie, the victim's own (twice), no cookie at all. */
   attacker: string; victim: string; victimAgain: string; visitor: string;
   /** The attacker's cookie with the victim's name, and with a name that cannot exist. */
   forged: string; nobody: string;
-  /** The victim's marker, when one is declared, and the text written into the forged cookie. */
-  marker?: string; written: string;
+  /** The victim's marker, when one is declared; the name written into the forged cookie, and the one it replaced. */
+  marker?: string; written: string; replaced: string;
 }
 
 /** Whether the forged cookie was served the victim's page. Pure. */
@@ -72,12 +81,16 @@ export function forgeOracle(r: ForgeReads): { verdict: "proven" | "refuted" | "l
   if (r.visitor === r.victim) return { verdict: "lead", reason: "a visitor with no cookie gets the victim's page: the page needs no session, so a forged one shows nothing" };
   if (r.forged === r.attacker) return { verdict: "refuted", reason: "the cookie with the other account's name is still served the attacker's own page: the server does not follow the name in the cookie" };
   if (r.nobody === r.victim) return { verdict: "lead", reason: "a cookie with a name that cannot exist is served the victim's page too: the page does not depend on the name" };
-  // The whole page, when the victim's own page is the same twice.
-  if (r.victim === r.victimAgain && r.forged === r.victim) return { verdict: "proven", reason: "the attacker's cookie with the victim's name in place of its own is served the victim's page, byte for byte, while its own page, a visitor's and the same cookie with a name that cannot exist are all different" };
   // Or the victim's marker, when it is not what was written into the cookie (a page may simply print the name).
   const m = r.marker;
   if (m && !r.written.includes(m) && r.victim.includes(m) && r.forged.includes(m) && !r.attacker.includes(m) && !r.visitor.includes(m) && !r.nobody.includes(m)) {
     return { verdict: "proven", reason: "the attacker's cookie with the victim's name in place of its own is served a page that carries the victim's marker, which the attacker's own page, a visitor's and the same cookie with a name that cannot exist do not" };
   }
+  // The whole page, when the victim's own page is the same twice, and only if the two accounts' pages differ by
+  // more than the names: a page that prints the name the cookie gives, over nothing of the account's own, would
+  // match the victim's too.
+  const nameOnly = r.victim.split(r.written).join("\u0000") === r.attacker.split(r.replaced).join("\u0000");
+  if (r.victim === r.victimAgain && r.forged === r.victim && nameOnly) return { verdict: "lead", reason: "the rewritten cookie is served the victim's page, but the two accounts' pages differ only by the name the cookie carries: a page that prints that name would look the same. Give a page that shows the account's own data, or declare the victim's marker" };
+  if (r.victim === r.victimAgain && r.forged === r.victim) return { verdict: "proven", reason: "the attacker's cookie with the victim's name in place of its own is served the victim's page, byte for byte, while its own page, a visitor's and the same cookie with a name that cannot exist are all different" };
   return { verdict: "refuted", reason: "the cookie with the other account's name is served neither the victim's page nor its marker: the name in the cookie is not what the server trusts, or the cookie is signed" };
 }

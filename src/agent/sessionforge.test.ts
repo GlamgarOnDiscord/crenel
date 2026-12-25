@@ -1,14 +1,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { forgeCookie, forgeOracle, readings, swapName } from "./sessionforge.js";
+import { forgeCookie, forgeCookies, forgeOracle, readings, swapName } from "./sessionforge.js";
 
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 
 test("readings: a value is read by the codings that write it back unchanged", () => {
   const json = JSON.stringify({ username: "ana" });
   assert.deepEqual(readings("user=ana").map((r) => r.coding), ["plain"]);
-  assert.deepEqual(readings(b64(json)).map((r) => [r.coding, r.text]), [["plain", b64(json)], ["base64", json]]);
-  assert.equal(readings(b64(json)).at(-1)!.write(JSON.stringify({ username: "bob" })), b64(JSON.stringify({ username: "bob" })));
+  // A value both alphabets read is given in both: they write a new text differently.
+  assert.deepEqual(readings(b64(json)).map((r) => [r.coding, r.text]), [["plain", b64(json)], ["base64", json], ["base64url", json]]);
+  assert.equal(readings(b64(json))[1]!.write(JSON.stringify({ username: "bob" })), b64(JSON.stringify({ username: "bob" })));
+  // A value only the URL-safe alphabet reads, and what it writes for a text whose base64 has "+" or "/".
+  const safe = Buffer.from("u=<ana>>?", "utf8").toString("base64url");
+  assert.match(safe, /[-_]/);
+  const u = readings(safe).filter((x) => x.coding !== "plain");
+  assert.deepEqual(u.map((x) => [x.coding, x.text]), [["base64url", "u=<ana>>?"]]);
+  assert.equal(u[0]!.write("u=<bob>>?"), "dT08Ym9iPj4_");
+  // A short name, and escapes in lowercase.
+  assert.deepEqual(readings("YW5h").map((x) => [x.coding, x.text]), [["plain", "YW5h"], ["base64", "ana"], ["base64url", "ana"]]);
+  assert.deepEqual(readings("%7b%22u%22%3a%22ana%22%7d").find((x) => x.coding === "URL-encoded")?.text, '{"u":"ana"}');
   // URL-encoded around base64, as a cookie that keeps its padding is often sent.
   const enc = encodeURIComponent(b64(json + "!"));
   assert.ok(enc.includes("%3D"));
@@ -29,19 +39,30 @@ test("swapName: only a whole name is replaced", () => {
 test("forgeCookie: the one cookie that carries the name is rewritten, the others are sent as they were", () => {
   const sess = b64(JSON.stringify({ username: "ana" }));
   const f = forgeCookie(`theme=dark; sid=9f8a7c6b5d4e3f2a; vs=${sess}`, "ana", "bob");
-  assert.deepEqual(f, { header: `theme=dark; sid=9f8a7c6b5d4e3f2a; vs=${b64(JSON.stringify({ username: "bob" }))}`, cookie: "vs", coding: "base64" });
-  assert.deepEqual(forgeCookie("uid=8; sid=abc", "8", "9"), { header: "uid=9; sid=abc", cookie: "uid", coding: "plain" });
+  assert.deepEqual(f, { header: `theme=dark; sid=9f8a7c6b5d4e3f2a; vs=${b64(JSON.stringify({ username: "bob" }))}`, cookie: "vs", coding: "base64", index: 2 });
+  assert.deepEqual(forgeCookie("uid=8; sid=abc", "8", "9"), { header: "uid=9; sid=abc", cookie: "uid", coding: "plain", index: 0 });
   assert.equal(forgeCookie("sid=9f8a7c6b5d4e3f2a", "ana", "bob"), null);
+  // Two cookies of one name: only the one that is rewritten changes, by its place.
+  assert.deepEqual(forgeCookies("u=ana; u=ana", "ana", "bob").map((x) => x.header), ["u=bob; u=ana", "u=ana; u=bob"]);
+  // A quoted value is read without its quotes and written back with them.
+  assert.equal(forgeCookie('u="YW5h"', "ana", "bob")?.header, 'u="Ym9i"');
+  // Both alphabets are offered when they would write differently, once when they write the same.
+  assert.equal(forgeCookies("u=YW5h", "ana", "bob").length, 1);
+  assert.deepEqual(forgeCookies("u=YW5h", "ana", "b?>").map((x) => [x.coding, x.header]), [["base64", "u=Yj8+"], ["base64url", "u=Yj8-"]]);
 });
 
 test("forgeOracle: proven only when the forged cookie is served the victim's page and the controls are not", () => {
-  const base = { attacker: "page of ana", victim: "page of bob", victimAgain: "page of bob", visitor: "please sign in", forged: "page of bob", nobody: "please sign in", written: "bob" };
+  const base = { attacker: "ana (you): invoice 31", victim: "bob (you): invoice 78", victimAgain: "bob (you): invoice 78", visitor: "please sign in", forged: "bob (you): invoice 78", nobody: "please sign in", written: "bob", replaced: "ana" };
   assert.equal(forgeOracle(base).verdict, "proven");
-  assert.equal(forgeOracle({ ...base, forged: "page of ana" }).verdict, "refuted");
+  // Two pages that differ only by the name: a page that prints the cookie's name would match the victim's too.
+  const printed = { ...base, attacker: "hello ana", victim: "hello bob", victimAgain: "hello bob", forged: "hello bob" };
+  assert.equal(forgeOracle(printed).verdict, "lead");
+  assert.match(forgeOracle(printed).reason, /differ only by the name the cookie carries/);
+  assert.equal(forgeOracle({ ...base, forged: base.attacker }).verdict, "refuted");
   assert.equal(forgeOracle({ ...base, forged: "please sign in" }).verdict, "refuted");
-  assert.equal(forgeOracle({ ...base, victim: "page of ana", victimAgain: "page of ana" }).verdict, "lead");
-  assert.equal(forgeOracle({ ...base, visitor: "page of bob" }).verdict, "lead");
-  assert.equal(forgeOracle({ ...base, nobody: "page of bob" }).verdict, "lead");
+  assert.equal(forgeOracle({ ...base, victim: base.attacker, victimAgain: base.attacker }).verdict, "lead");
+  assert.equal(forgeOracle({ ...base, visitor: base.victim }).verdict, "lead");
+  assert.equal(forgeOracle({ ...base, nobody: base.victim }).verdict, "lead");
   // A page that changes between two reads is judged by the victim's marker, if it is not the name itself.
   const moving = { ...base, victim: "t=1 note-of-bob-7f", victimAgain: "t=2 note-of-bob-7f", forged: "t=3 note-of-bob-7f" };
   assert.equal(forgeOracle(moving).verdict, "refuted");

@@ -1344,6 +1344,7 @@ test("session-forge: a cookie that names its account unsigned is proven by the o
     if (u.pathname === "/about") return trusted ? html("<p>about this site</p>") : login();
     // The name is readable but signed: a name the signature does not match is no session.
     if (u.pathname === "/signed/me") { const [name = "", sig = ""] = (jar.ss ?? "").split("."); return name && sig === sign(name) ? html(mine(name)) : login(); }
+    if (u.pathname === "/hello") { const who = sids[jar.sid ?? ""]; return who ? html(`<p>hello ${jar.user ?? who}</p>`) : login(); }
     // The session is a random identifier; a second cookie only says what name to print.
     if (u.pathname === "/display/me") { const who = sids[jar.sid ?? ""]; return who ? html(`<p>${jar.user ?? who} (you)</p><p>${notes[who]}</p>`) : login(); }
     res.writeHead(404); res.end("nope");
@@ -1352,17 +1353,24 @@ test("session-forge: a cookie that names its account unsigned is proven by the o
   const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
   const dir = mkdtempSync(join(tmpdir(), "crenel-forge-"));
   try {
-    const env = (cookie: (name: string) => string): ValidatorEnv => ({
+    const env = (cookie: (name: string) => string, markers = true): ValidatorEnv => ({
       scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }),
       projectDir: dir, stagingUrl: base, checks: [],
-      options: { "authz-matrix": { accounts: { a: { cookie: cookie("ana"), id: "ana", marker: notes.ana }, b: { cookie: cookie("bob"), id: "bob", marker: notes.bob } } } },
+      options: { "authz-matrix": { accounts: { a: { cookie: cookie("ana"), id: "ana", ...(markers ? { marker: notes.ana } : {}) }, b: { cookie: cookie("bob"), id: "bob", ...(markers ? { marker: notes.bob } : {}) } } } },
     });
-    const unsigned = env((name) => `theme=dark; vs=${encodeURIComponent(b64(JSON.stringify({ username: name })))}`);
+    const vs = (name: string) => `theme=dark; vs=${encodeURIComponent(b64(JSON.stringify({ username: name })))}`;
+    const unsigned = env(vs);
     const forge = (url: string, e: ValidatorEnv, extra: Record<string, unknown> = {}) => validateClaim(claim("explore.session-forge", { url, ...extra }), e);
-    // The whole page: A's cookie with B's name is served B's page, byte for byte.
-    const whole = await forge("/me", unsigned);
+    // Without a declared marker, the whole page: A's cookie with B's name is served B's page, byte for byte.
+    const whole = await forge("/me", env(vs, false));
     assert.equal(whole.state, "proven", whole.reason);
-    assert.match(whole.reason, /served the victim's page, byte for byte.*The cookie "vs" names its account.*\((?:URL-encoded, )?base64\)/);
+    assert.match(whole.reason, /served the victim's page, byte for byte.*The cookie "vs" names its account.*\(as (?:URL-encoded, )?base64\)/);
+    // A page that shows nothing of the account but the name the cookie gives is not enough, marker or not.
+    const hello = await forge("/hello", env((name) => `user=${name}; sid=${name === "ana" ? "sid-a-91c2" : "sid-b-44e7"}`));
+    assert.equal(hello.state, "unproven", hello.reason);
+    assert.match(hello.reason, /differ only by the name the cookie carries/);
+    // A victim that is not a declared account is refused, not read as the other account.
+    assert.match((await forge("/me", unsigned, { victim: "bob" })).reason, /detail.victim names a declared account/);
     assert.equal(whole.ceiling, "critical");
     assert.doesNotMatch(JSON.stringify(whole), new RegExp(b64(JSON.stringify({ username: "bob" })).slice(0, 16)), "no cookie value is written in the verdict");
     // The other way round, and a page that changes at every read: judged by the victim's marker.
@@ -1370,6 +1378,7 @@ test("session-forge: a cookie that names its account unsigned is proven by the o
     const moving = await forge("/clock/me", unsigned);
     assert.equal(moving.state, "proven", moving.reason);
     assert.match(moving.reason, /carries the victim's marker/);
+    assert.match((await forge("/me", unsigned)).reason, /carries the victim's marker/, "a declared marker is the first witness");
     // A page that is the same for both accounts tells nothing.
     const same = await forge("/about", unsigned);
     assert.equal(same.state, "unproven", same.reason);
