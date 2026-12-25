@@ -55,6 +55,15 @@ test("forgedUrl replaces a token in the query or the path and leaves the host al
   assert.deepEqual(forgedUrl("/notes/add?text=n__UNIQUE__&csrf_token=ab12&page=2", "u1", zero), { url: "/notes/add?text=nu1&csrf_token=0000&page=2", replaced: ["csrf_token"] });
   assert.deepEqual(forgedUrl("https://staging-host-01.test:8443/do/9f8a7b6c5d4e3f2a1b0c/save?v=__UNIQUE__", "u1", zero), { url: `https://staging-host-01.test:8443/do/${zero(20)}/save?v=u1`, replaced: ["a segment of the path"] });
   assert.deepEqual(forgedUrl("/users/8.json", "u1", zero), { url: "/users/8.json", replaced: [] });
+  // A segment of the path made of words is the application's own name, the same for everybody: it is no token.
+  assert.deepEqual(forgedUrl("/CustomerPortalApp/account/UpdateEmailAddress.aspx?email=__UNIQUE__", "u1", zero), { url: "/CustomerPortalApp/account/UpdateEmailAddress.aspx?email=u1", replaced: [] });
+  assert.deepEqual(forgedUrl("/CustomerPortalApp/UpdateEmailAddress.ASPX?email=__UNIQUE__", "u1", zero), { url: "/CustomerPortalApp/UpdateEmailAddress.ASPX?email=u1", replaced: [] });
+  assert.deepEqual(forgedUrl("/account/update-email-address-form/save?v=__UNIQUE__", "u1", zero), { url: "/account/update-email-address-form/save?v=u1", replaced: [] });
+  // The same shape as a value is still replaced: in a query, a form or a text a token may stand under any name.
+  assert.deepEqual(forgedUrl("/save?v=__UNIQUE__&state=AbcdefghijklLmnop", "u1", zero), { url: `/save?v=u1&state=${zero(17)}`, replaced: ["state"] });
+  assert.deepEqual(forgedFields([["v", "__UNIQUE__"], ["state", "AbcdefghijklLmnop"]], "u1", zero), { fields: [["v", "u1"], ["state", zero(17)]], replaced: ["state"] });
+  // Letters alone are still a token when they do not read as words: two capitals in a row, a capital last, a digit.
+  for (const seg of ["QWxhZGRpbjpvcGVuU2VzYW1l", "aBcDeFgHiJkLmNoPqRsT", "KJHGfdsaQWERtyuiZXCV", "CustomerPortalApp2", "UpdateEmailAddressX"]) assert.deepEqual(forgedUrl(`/do/${seg}/save?v=__UNIQUE__`, "u1", zero), { url: `/do/${zero(seg.length)}/save?v=u1`, replaced: ["a segment of the path"] }, seg);
   assert.deepEqual(forgedUrl("/go?sid=QWxhZGRpbjpvcGVuU2VzYW1l", "u1", zero), { url: `/go?sid=${zero(24)}`, replaced: ["sid"] });
 });
 

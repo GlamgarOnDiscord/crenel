@@ -76,6 +76,8 @@ export function crossSiteCookies(setCookies: string[], method: "GET" | "POST", f
 const TOKEN_NAME = /csrf|xsrf|token|nonce|authenticity|secret|signature|(?:sess(?:ion)?|form|api|auth)[_-]?(?:key|id)/i;
 /** A value that reads as a secret or an identifier a page gave its form: long, one run of token characters, not a plain word. */
 const tokenish = (v: string): boolean => /^[A-Za-z0-9+/_=.:%~-]{16,}$/.test(v) && (/[0-9]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v)));
+/** A segment of a path written as words: letters only, each capital opening a word of its own (ChangePassword, updateEmailAddress), the words joined or set apart by - _ ., with or without a file's extension. It is the application's own name for a folder or a page, the same for everybody. Of the 65 536 ways to set the case of sixteen letters, 1 220 read that way (1.9 %), and a random token of sixteen characters out of 62 has no digit 6 % of the time: about one such token in a thousand would be left in a path. A field's or a query's value is never read so: there a token under a plain name is what the claim was told not to carry. */
+const worded = (v: string): boolean => v.replace(/\.[a-z][a-z0-9]{1,4}$/i, "").split(/[-_.]/).every((w) => /^[A-Za-z][a-z]+(?:[A-Z][a-z]+)*$/.test(w));
 /** What a foreign page cannot be taken to know: a value under a token's name whatever its shape, or one that reads as a token under any name. */
 const unknowable = (key: string, value: string): boolean => value !== "" && (TOKEN_NAME.test(key) || tokenish(value));
 type Random = (length: number) => string;
@@ -98,14 +100,14 @@ export function forgedFields(fields: [string, string][], unique: string, random:
 }
 
 /**
- * The forged URL: the same replacement in its query, and in its path for a segment that reads as a token. The
- * scheme and the host are left alone. Pure.
+ * The forged URL: the same replacement in its query, and in its path for a segment that reads as a token and is not
+ * a name written as words. The scheme and the host are left alone. Pure.
  */
 export function forgedUrl(url: string, unique: string, random: Random): { url: string; replaced: string[] } {
   const m = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)?([^?#]*)(?:\?([^#]*))?/i.exec(url)!;
   const replaced: string[] = [];
   const raw = (x: string) => { try { return decodeURIComponent(x); } catch { return x; } };
-  const path = (m[2] ?? "").split("/").map((seg) => (seg.includes("__UNIQUE__") ? seg.split("__UNIQUE__").join(unique) : tokenish(raw(seg)) ? (replaced.push("a segment of the path"), random(seg.length)) : seg)).join("/");
+  const path = (m[2] ?? "").split("/").map((seg) => (seg.includes("__UNIQUE__") ? seg.split("__UNIQUE__").join(unique) : tokenish(raw(seg)) && !worded(raw(seg)) ? (replaced.push("a segment of the path"), random(seg.length)) : seg)).join("/");
   const query = m[3] === undefined ? "" : `?${m[3].split("&").map((pair) => {
     const eq = pair.indexOf("="), k = eq < 0 ? pair : pair.slice(0, eq), v = eq < 0 ? "" : pair.slice(eq + 1);
     if (v.includes("__UNIQUE__")) return `${k}=${v.split("__UNIQUE__").join(unique)}`;

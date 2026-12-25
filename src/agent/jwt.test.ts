@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHmac, generateKeyPairSync, createPublicKey } from "node:crypto";
-import { forgeNoneToken, forgeNoneVariants, forgeHs256, jwkToPems, jwtForgeOracle, jwtNoneOracle, jwtUnverifiedOracle, withClaims, corruptSig, headerOf, payloadOf, isRsaAlg, isHmacAlg, WEAK_SECRETS } from "./jwt.js";
+import { forgeNoneToken, forgeNoneVariants, forgeHs256, jwkToPems, jwtForgeOracle, jwtNoneOracle, jwtUnverifiedOracle, jwtClaimOracle, jwtCookie, withCookie, withClaims, corruptSig, headerOf, payloadOf, isRsaAlg, isHmacAlg, WEAK_SECRETS } from "./jwt.js";
 
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const mkToken = (alg: string, payload: object, sig = "sig") => `${b64({ alg, typ: "JWT" })}.${b64(payload)}.${sig}`;
@@ -92,6 +92,51 @@ test("jwtUnverifiedOracle: a wrong signature accepted, with both controls refuse
 
 const ok = { status: 200, body: '{"ok":1}' };
 const denied = { status: 401, body: "no" };
+test("jwtCookie / withCookie: the one cookie that is a signed token is found, rewritten or taken out, the others kept", () => {
+  const t = mkToken("HS256", { sub: "ana", role: "user" });
+  assert.deepEqual(jwtCookie(`sid=9f8a7c6b; jwt=${t}; theme=dark`), { index: 1, name: "jwt", value: t });
+  assert.equal(jwtCookie("sid=9f8a7c6b; v=1.2.3; x=a.b.c"), null, "three parts that are not a header and a payload are not a token");
+  // A payload that is a number, a string or a list is no token: the real one, further on, is the one found.
+  for (const p of [7, "x", [1, 2], null]) assert.deepEqual(jwtCookie(`trk=${b64({ alg: "HS256" })}.${b64(p)}.sig; jwt=${t}`), { index: 1, name: "jwt", value: t }, JSON.stringify(p));
+  assert.equal(jwtCookie(""), null);
+  assert.equal(withCookie(`sid=9f8a7c6b; jwt=${t}; theme=dark`, 1, "x.y.z"), "sid=9f8a7c6b; jwt=x.y.z; theme=dark");
+  assert.equal(withCookie(`sid=9f8a7c6b; jwt=${t}; theme=dark`, 1), "sid=9f8a7c6b; theme=dark");
+  assert.equal(withCookie(`jwt=${t}`, 0), "");
+});
+
+test("jwtClaimOracle: a claim followed under a wrong signature is proven by the page it opens, with its controls", () => {
+  const p = (body: string, status = 200) => ({ status, body });
+  const member = p("<p>Member area of ana</p>"), admin = p("<h1>Administration</h1><ul><li>bob</li></ul>"), visitor = p("<p>Please sign in</p>");
+  const values = ["user", "admin", "crenel-nobody-1a2b3c4d"];
+  const base = { valid: member, validAgain: member, anon: visitor, opaque: visitor, wrongSig: member, elevated: admin, elevatedAgain: admin, nobody: member, values };
+  assert.equal(jwtClaimOracle(base).verdict, "proven");
+  // The value that cannot exist may also be answered as a visitor is: still a page already seen.
+  assert.equal(jwtClaimOracle({ ...base, nobody: visitor }).verdict, "proven");
+  // A page that moves between two reads, a signature that is checked, a claim nobody follows, a token that opens nothing.
+  assert.equal(jwtClaimOracle({ ...base, validAgain: p("<p>Member area of ana</p><!-- 2 -->") }).verdict, "lead");
+  assert.equal(jwtClaimOracle({ ...base, wrongSig: visitor, elevated: visitor, nobody: visitor }).verdict, "denied");
+  assert.equal(jwtClaimOracle({ ...base, elevated: member, elevatedAgain: member }).verdict, "denied");
+  assert.equal(jwtClaimOracle({ ...base, elevated: visitor, elevatedAgain: visitor }).verdict, "denied");
+  // An error the server gives once, or every time, is a page of its own and proves nothing.
+  assert.equal(jwtClaimOracle({ ...base, elevated: p("pool empty", 500) }).verdict, "lead");
+  assert.equal(jwtClaimOracle({ ...base, elevatedAgain: p("<h1>Administration</h1><ul><li>bob</li><li>eve</li></ul>") }).verdict, "lead");
+  assert.equal(jwtClaimOracle({ ...base, elevated: p("pool empty", 500), elevatedAgain: p("pool empty", 500) }).verdict, "lead");
+  // A page that prints the claim, whatever the case: the same page once the values are out.
+  const printed = (role: string) => p(`<p>ana, role ${role}</p>`);
+  assert.equal(jwtClaimOracle({ ...base, valid: printed("USER"), validAgain: printed("USER"), wrongSig: printed("USER"), elevated: printed("Admin"), elevatedAgain: printed("Admin"), nobody: printed("CRENEL-NOBODY-1A2B3C4D") }).verdict, "denied");
+  // Any change of the claim gives the page, or the value that cannot exist gets a page of its own: not this value's doing.
+  assert.equal(jwtClaimOracle({ ...base, nobody: admin }).verdict, "lead");
+  assert.equal(jwtClaimOracle({ ...base, nobody: p("<p>Unknown role</p>") }).verdict, "lead");
+  // A value with characters a pattern would read is taken out as it is written, and as an address writes it.
+  assert.equal(jwtClaimOracle({ ...base, values: ["a.b(c", "x+y"], valid: p("m a.b(c"), validAgain: p("m a.b(c"), wrongSig: p("m a.b(c"), elevated: p("m x+y"), elevatedAgain: p("m x+y"), nobody: p("m ") }).verdict, "denied");
+  assert.equal(jwtClaimOracle({ ...base, values: ["read", "read:all write/all", "crenel-nobody-1a2b3c4d"], valid: p("s read"), validAgain: p("s read"), wrongSig: p("s read"), elevated: p("s read%3Aall%20write%2Fall"), elevatedAgain: p("s read%3Aall%20write%2Fall"), nobody: p("s crenel-nobody-1a2b3c4d") }).verdict, "denied");
+  // A value a page escapes (markup, a quote, a letter outside ASCII) is printed in ways nobody can list: its reflection
+  // would read as a page of its own, so nothing is concluded, whether it is the value asked for or the one replaced.
+  const escaped = { ...base, valid: printed("user"), validAgain: printed("user"), wrongSig: printed("user"), elevated: printed("&lt;admin&gt;"), elevatedAgain: printed("&lt;admin&gt;"), nobody: printed("crenel-nobody-1a2b3c4d") };
+  assert.equal(jwtClaimOracle({ ...escaped, values: ["user", "<admin>", "crenel-nobody-1a2b3c4d"] }).verdict, "lead");
+  for (const v of ["O'Brien", 'a"b', "a&b", "José", "a\\b"]) assert.equal(jwtClaimOracle({ ...base, values: [v, "admin", "crenel-nobody-1a2b3c4d"] }).verdict, "lead", v);
+});
+
 test("jwtNoneOracle: proven only when anon denied AND a corrupt-signature control is denied", () => {
   const ok = { status: 200, body: '{"role":"admin"}' }, denied = { status: 401, body: "" };
   // forged accepted, anon denied, corrupt-sig control denied -> proven

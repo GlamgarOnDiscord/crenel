@@ -32,7 +32,9 @@ export function fieldValue(body: string, field: string): string | undefined {
 /** The scalar itself (typed: true stays a boolean), for restoring it. Pure. */
 export function fieldRaw(body: string, field: string): string | number | boolean | null | undefined {
   let root: unknown;
-  try { root = JSON.parse(body); } catch { return formField(body, field); }
+  // A page: the form control of that name when there is one (two that disagree give nothing, and no label is read
+  // in their place), else the value printed after the field's name as a label.
+  try { root = JSON.parse(body); } catch { const controls = formControls(body, field); return controls.length ? (controls.every((v) => v === controls[0]) ? controls[0] : undefined) : labelledValue(body, field); }
   // A dotted name ("user.admin") is a path from the root; an answer that wraps or unwraps differently is searched for its last part.
   if (field.includes(".")) {
     let at: unknown = root;
@@ -62,11 +64,47 @@ export function fieldRaw(body: string, field: string): string | number | boolean
 
 const unescapeHtml = (t: string) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (m: string, d: string | undefined, h: string | undefined, n: string | undefined) => d || h ? ((c) => (c <= 0x10ffff ? String.fromCodePoint(c) : m))(d ? Number(d) : parseInt(h!, 16)) : ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[n!.toLowerCase()]!);
 
+/** What to write to put a field back: a value read from a page is text, and a route that was just given a number or a
+ * boolean is given the same kind again when the text reads as one. A value read from JSON keeps its own type. Pure. */
+export function typedLike(read: string | number | boolean | null, written: unknown): string | number | boolean | null {
+  if (typeof read !== "string") return read;
+  if (typeof written === "number" && read.trim() !== "" && Number.isFinite(Number(read))) return Number(read);
+  if (typeof written === "boolean" && /^(?:true|false)$/i.test(read.trim())) return read.trim().toLowerCase() === "true";
+  return read;
+}
+
+/** A page that shows an object as text prints a value after its label: "Email : ana@example.test" in one run of text,
+ * or the run that follows the one holding the label ("<b>Email:</b> ana@example.test", a table's row, a definition
+ * list). The label is `field`, whatever its case. Undefined when the page is not HTML, when no label reads so, or
+ * when two are followed by different values (which one is the object's cannot be told). Pure. */
+export function labelledValue(html: string, field: string): string | undefined {
+  if (!/<[a-z!/]/i.test(html) || !field) return undefined;
+  const runs = html.replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, "<x>").replace(/<!--[\s\S]*?-->/g, "<x>").split(/<[^>]*>|\r?\n/).map((t) => unescapeHtml(t.replace(/&nbsp;/gi, " ")).trim()).filter(Boolean);
+  const name = field.toLowerCase(), found: string[] = [];
+  for (const [i, run] of runs.entries()) {
+    const sep = run.search(/[:=]/), label = (sep < 0 ? run : run.slice(0, sep)).trim().toLowerCase();
+    if (label !== name) continue;
+    // The value is what follows the separator in the same run, else the next run; a separator that stands in a run of
+    // its own ("<span>Email</span>: ana") is stepped over, and a run that ends on one is another label, not a value.
+    let v: string | undefined = sep < 0 ? "" : run.slice(sep + 1).trim(), at = i + 1;
+    if (!v && sep < 0 && /^[:=]/.test(runs[at] ?? "")) { v = runs[at]!.slice(1).trim(); at++; }
+    if (!v) v = runs[at];
+    if (v !== undefined && !/[:=]$/.test(v)) found.push(v);
+  }
+  return found.length && found.every((v) => v === found[0]) ? found[0] : undefined;
+}
+
 /** A server-rendered page shows an object to its owner as a form: the value of the control named `field` (an input's
  * value, a textarea's text, a select's chosen option). Undefined when no control has that name, or when two hold
  * different values (which one is the object's cannot be told). Pure. */
 export function formField(html: string, field: string): string | undefined {
-  if (!html.includes("<")) return undefined;
+  const found = formControls(html, field);
+  return found.length && found.every((v) => v === found[0]) ? found[0] : undefined;
+}
+
+/** The value of every control named `field` in the page, in order: none when the page has no such control. Pure. */
+export function formControls(html: string, field: string): string[] {
+  if (!html.includes("<")) return [];
   const attr = (tag: string, name: string): string | undefined => { const m = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i").exec(tag); return m ? unescapeHtml(m[1] ?? m[2] ?? m[3] ?? "") : undefined; };
   const found: string[] = [];
   for (const m of html.matchAll(/<(input|textarea|select)\b[^>]*>/gi)) {
@@ -86,7 +124,7 @@ export function formField(html: string, field: string): string | undefined {
       else { const o = /<option\b[^>]*\sselected\b[^>]*>([^<]*)/i.exec(inner) ?? /<option\b[^>]*>([^<]*)/i.exec(inner); if (o) found.push(attr(o[0].slice(0, o[0].indexOf(">") + 1), "value") ?? unescapeHtml(o[1]!.trim())); }
     }
   }
-  return found.length && found.every((v) => v === found[0]) ? found[0] : undefined;
+  return found;
 }
 
 /** Canonical string form of a value the model supplied (so "true"/true/1 compare
