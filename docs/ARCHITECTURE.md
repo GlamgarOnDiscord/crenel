@@ -156,6 +156,9 @@ address is that page or another route to the same data. It also stays a lead
 when one of those pages could not be read whole, since the marker may be in the
 part that was not read. A page that answers from another origin is not counted
 (`src/agent/published.ts`). Without a staging URL the check is not made.
+`explore.replay` sent without credentials makes the same check before it proves
+by another account's marker, so the class a read is claimed under does not
+change its verdict.
 
 **Ownership without a marker.** `explore.cross-actor` with no marker rests on "the
 attacker gets the owner's own body". That proves a cross-account read only for a
