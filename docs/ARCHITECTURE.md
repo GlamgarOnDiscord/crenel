@@ -162,6 +162,23 @@ part that was not read. A page that answers from another origin is not counted
 by another account's marker, so the class a read is claimed under does not
 change its verdict.
 
+**A route the application shows to other accounts.** A member directory, a
+common catalogue behind the login: the owner's marker is there, another account
+reads it, a visitor does not, and nothing is broken. What tells such a route from
+a broken one is in the application's own pages, not in what an id guessed by
+hand returns. Before `explore.cross-actor` proves a read by another account, and
+before `explore.replay` proves one by another account's marker, the page at the
+staging URL and the pages it links (eight at most, none that reads as an action)
+are read as the reader, once per run. If one of them links the very object
+claimed, the application leads that account to it: the claim stays a lead that
+names the page. Otherwise the owner's pages are read the same way, and if an
+object of the same route (the same path but for the id, an id of the same kind)
+is linked for both accounts, the route shows an object to accounts that do not
+own it: a lead too. An application that keeps each account to its own objects
+links each account to its own, and no object to both, so its broken route is
+still proven. The decision is pure (`shownByDesign` in `src/agent/published.ts`).
+An entry that is no HTML page (an API) links nothing and changes nothing.
+
 **Ownership without a marker.** `explore.cross-actor` with no marker rests on "the
 attacker gets the owner's own body". That proves a cross-account read only for a
 URL that names one object (a collection or a "my …" route gives every caller their
