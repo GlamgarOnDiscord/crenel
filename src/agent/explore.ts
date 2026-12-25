@@ -110,7 +110,7 @@ const requestOrLine = z.preprocess((v) => {
   return m ? { method: m[1]!.toUpperCase(), url: m[2]! } : { url: v.trim() };
 }, requestShape);
 const severity = z.enum(["info", "low", "medium", "high", "critical"]);
-const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "no-rate-limit": "explore.no-rate-limit", "weak-credential": "explore.weak-credential", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag", "error-disclosure": "explore.error-disclosure", "throttle-bypass": "explore.throttle-bypass", csrf: "explore.csrf", "session-fixation": "explore.session-fixation", "session-forge": "explore.session-forge" } as const;
+const CLAIM_CLASSES = { replay: "explore.replay", "cross-actor": "explore.cross-actor", secret: "explore.secret", "credential-exposure": "explore.credential-exposure", "account-takeover": "explore.account-takeover", "no-rate-limit": "explore.no-rate-limit", "weak-credential": "explore.weak-credential", "file-match": "explore.file-match", injection: "explore.injection", ssrf: "explore.ssrf", "stored-xss": "explore.stored-xss", "dom-xss": "explore.dom-xss", lfi: "explore.lfi", "jwt-none": "explore.jwt-none", "mass-assignment": "explore.mass-assignment", cors: "explore.cors", reuse: "explore.reuse", redirect: "explore.redirect", graphql: "explore.graphql", "jwt-forge": "explore.jwt-forge", "cross-actor-write": "explore.cross-actor-write", "user-enum": "explore.user-enum", "priv-escalation": "explore.priv-escalation", "data-exposure": "explore.data-exposure", bfla: "explore.bfla", flag: "explore.flag", "error-disclosure": "explore.error-disclosure", "throttle-bypass": "explore.throttle-bypass", csrf: "explore.csrf", "session-fixation": "explore.session-fixation", "session-forge": "explore.session-forge", "signup-privilege": "explore.signup-privilege" } as const;
 const TOOL_ARGS = {
   "http.request": requestShape,
   "code.search": z.object({ pattern: z.string().min(1).max(200), glob: z.string().max(100).optional(), ignoreCase: z.boolean().optional() }),
@@ -413,6 +413,7 @@ export class Explorer {
         `   user-enum: {url, existing (un identifiant que le point d'accès possède), field (le champ identifiant) ou bodyTemplate avec "__USER__", password?, where?, method?}. Énumération d'utilisateurs: le validateur envoie la requête avec cet identifiant puis avec DEUX identifiants aléatoires inexistants, et prouve si la réponse à l'existant diffère de celle, stable, aux deux inexistants. Vise le login ou une vérification de disponibilité; pas de reset qui envoie un e-mail, et pas une inscription, qui crée un vrai compte à chaque nom inconnu.`,
         `   cross-actor-write sur un objet qui EXISTE DÉJÀ (profil, réglages, objet unique qu'aucune requête ne crée): {readUrl (la lecture de SON objet par le propriétaire, ex. /profile), objectUrl (où part l'écriture), method:"PUT"|"PATCH"|"POST", body (le corps qui désigne l'objet du propriétaire: son identifiant, son nom…), field (le champ modifié, visible dans readUrl), value? (seulement si le champ a un format imposé), bodyType?, owner?:"b", attacker?:"a"}, sans createUrl. Le validateur lit, écrit sans identifiants puis en tant qu'attaquant, relit, et le propriétaire remet l'ancienne valeur. Une écriture ne passe JAMAIS par la classe replay.\n` +
         `   priv-escalation: {updateUrl (modif de son propre objet), update (le corps), field, value, gateUrl (un point d'accès que le compte ne peut PAS atteindre), as, method?}. Élévation de privilège: le validateur vérifie que gateUrl refuse le compte (deux fois) et l'anonyme, écrit field=value sur l'objet du compte, et prouve si gateUrl répond ENSUITE au compte (accès gagné). Mode actif requis.`,
+        `   signup-privilege: {url (l'inscription), body (ses champs, en objet, avec "__UNIQUE__" là où va le nom ou l'adresse du nouveau compte et "__PASSWORD__" là où va son mot de passe; SANS le champ testé), field, value (le champ que l'inscription ne devrait pas accepter: un rôle, un drapeau d'administrateur, une offre), gateUrl (une page ou un point d'accès qu'un compte ordinaire ne peut PAS atteindre), login? (ce que le nouveau compte saisit pour se connecter, avec "__UNIQUE__", si ce n'est pas le champ de connexion déclaré), bodyType? ("form" ou "json"), as? (un compte déclaré sans privilège, défaut "a")}. Droits obtenus à l'inscription: aucun compte existant ne change, donc priv-escalation ne s'applique pas. Le validateur vérifie que gateUrl refuse l'anonyme et le compte déclaré, crée DEUX comptes à lui (un sans le champ, un avec), les connecte par le flux de connexion déclaré, et prouve si gateUrl refuse le premier et répond au second. Mode actif requis; les deux comptes restent sur la cible.`,
         `   data-exposure: {url, as?}. Exposition de données en masse: le validateur lit l'endpoint avec le compte et prouve si la réponse contient les marqueurs d'au moins DEUX autres comptes (liste/recherche non filtrée), là où l'anonyme est refusé (différent de cross-actor qui vise un seul objet).`,
         `   bfla: {url, privileged: le compte à qui la fonction est destinée (doit être marqué accounts.<x>.privileged dans la config), normal:"a", method?, body?}. Autorisation au niveau fonction: le validateur appelle la fonction avec le compte privilégié et le compte normal, prouve si le normal l'atteint comme le privilégié alors que l'anonyme et une variante absurde sont refusés.`,
         `   error-disclosure: {url: la lecture GET qui échoue, control?: une lecture bien formée sur la MÊME route qui répond sans trace, as?} OU, quand c'est un formulaire ou un appel avec corps qui échoue, {url, method:"POST", body: le corps (chaîne) qui fait échouer, controlBody: un corps bien formé pour la même requête, contentType?, as?}. Trace d'exécution servie dans une réponse (fichiers, numéros de ligne, pile d'appels: une vraie pile, pas un simple message d'erreur): le validateur relit les deux et prouve si url porte une pile que control ne porte pas. Donne control dès que la réponse fautive n'est pas un statut 4xx/5xx (lecture seule).`,
@@ -960,7 +961,7 @@ const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unkno
   // The time-based probes are sent with the SQL family, when the claim asks for them.
   return (kind ? INJECTION_KIND_COST[kind] : CLAIM_COST.injection!) + (detail.timing === true && (!kind || kind === "sql") ? INJECTION_TIMING_COST : 0);
 };
-const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12 };
+const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12, "signup-privilege": 26 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {
@@ -976,7 +977,7 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
     case "priv-escalation": method = m(d.method) ?? "PUT"; break;
     case "redirect": method = m(d.method) === "POST" ? "POST" : "GET"; break;
     case "account-takeover": method = m(d.method) ?? "PUT"; break;
-    case "no-rate-limit": case "weak-credential": case "session-fixation": method = "POST"; break;
+    case "no-rate-limit": case "weak-credential": case "session-fixation": case "signup-privilege": method = "POST"; break;
     case "bfla": method = m(d.method) ?? "GET"; break;
     case "throttle-bypass": method = m((d.request as { method?: unknown } | undefined)?.method) ?? "GET"; break;
     case "error-disclosure": method = m(d.method) ?? "GET"; break;
@@ -1051,6 +1052,12 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
     const pair = [typeof d.url === "string" ? d.url.split("__UNIQUE__").join("x") : undefined, d.readUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
     return pair.length === 2 ? pair : null;
   }
+  // The sign-up (first: it is the request gated as a write), the gate, and the declared login the new accounts use.
+  if (cls === "signup-privilege") {
+    const urls = [d.url, d.gateUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
+    const at = loginOf?.(d.as ?? "a"), login = at ? resolveExploreUrl(at, base) : null;
+    return urls.length === 2 ? [...urls, ...(login ? [login] : [])] : null;
+  }
   if (cls === "priv-escalation") {
     const urls = [d.updateUrl, d.gateUrl].filter((x): x is string => typeof x === "string").map((x) => resolveExploreUrl(x, base)).filter((u): u is string => !!u);
     return urls.length === 2 ? urls : null;
@@ -1069,7 +1076,7 @@ function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, 
  * an enumeration compares with, the body a create is sent with, what the answer is expected to hold. */
 const SAMPLE_KEYS = new Set(["value", "existing", "password", "update", "override", "expect", "control", "timing", "storeBody"]);
 /** The classes whose validator acts as account A when the claim names no account; the others act without credentials. */
-const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure", "session-forge"]);
+const ACTS_AS_A = new Set(["jwt-none", "jwt-forge", "data-exposure", "session-forge", "signup-privilege"]);
 
 /** Where the server was proven to run a command or code of the request's choosing: "METHOD origin/path" -> the
  *  parameters, each with the part of the request it travels in ("q:name" in the query, "b:name" in the body). */
