@@ -70,6 +70,14 @@ function app() {
       }
       if (path === "/locked-me" && req.method === "PUT") return json(403, { error: "roles are set by an administrator" });
       // The same object as a server-rendered site shows and takes it: a form page, a urlencoded POST, then a redirect.
+      // The same object printed as text, a label and its value: no form, no JSON.
+      if (path === "/profile-text" || path === "/guarded-profile-text") {
+        if (!me) { res.writeHead(200, { "content-type": "text/html" }); return res.end("<p>Please sign in</p>"); }
+        if (req.method === "GET") { res.writeHead(200, { "content-type": "text/html" }); return res.end(`<h1>Profile</h1>UserName : ${me.sub}<br>Phone : ${phones[me.sub]}<br>`); }
+        const f = new URLSearchParams(Buffer.concat(chunks).toString()), target = f.get("username") ?? "";
+        if (target in phones && !(path === "/guarded-profile-text" && target !== me.sub) && f.get("phone")) phones[target] = f.get("phone")!;
+        res.writeHead(200, { "content-type": "text/html" }); return res.end("<p>Saved</p>");
+      }
       if (path === "/profile-form" || path === "/guarded-profile-form") {
         if (!me) { res.writeHead(302, { location: "/signin" }); return res.end(); }
         if (req.method === "GET") { res.writeHead(200, { "content-type": "text/html" }); return res.end(`<form method="post"><input type="hidden" name="username" value="${me.sub}"><input name="phone" value="${phones[me.sub]}"><input type="password" name="password"></form>`); }
@@ -199,6 +207,21 @@ test("cross-actor-write on an existing object shown as a form: the owner's page 
     assert.equal(guarded.state, "unproven");
     assert.equal(a.phones.ben, "phone-of-ben");
     assert.match((await validateClaim(claim("explore.cross-actor-write", { ...d, field: "password" }), env)).reason, /"password" is not in the owner's read/);
+  });
+});
+
+test("cross-actor-write on an existing object printed as text: the owner's page is read by the value after its label", async () => {
+  await withApp(async (env, a) => {
+    const d = { readUrl: "/profile-text", objectUrl: "/profile-text", method: "POST", bodyType: "form", body: { username: "ben" }, field: "phone", owner: "b", attacker: "a" };
+    const v = await validateClaim(claim("explore.cross-actor-write", d), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /Account A changes B's existing object/);
+    assert.match(v.reason, /the owner put "phone" back/);
+    assert.equal(a.phones.ben, "phone-of-ben");
+    const guarded = await validateClaim(claim("explore.cross-actor-write", { ...d, readUrl: "/guarded-profile-text", objectUrl: "/guarded-profile-text" }), env);
+    assert.equal(guarded.state, "unproven", guarded.reason);
+    assert.equal(a.phones.ben, "phone-of-ben");
+    assert.match((await validateClaim(claim("explore.cross-actor-write", { ...d, field: "city" }), env)).reason, /"city" is not in the owner's read/);
   });
 });
 

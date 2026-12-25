@@ -1,6 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { massAssignOracle, fieldValue, canonical, buildBody } from "./massassign.js";
+import { massAssignOracle, fieldValue, labelledValue, canonical, buildBody } from "./massassign.js";
+
+test("fieldValue reads a value a page prints after its label, when no form control holds it", () => {
+  const page = `<html><body><ul><li><a href="/mail">Email</a></li></ul><h2>Profile</h2>UserName : ana<br>Email : a&amp;b@example.test<br/>About :<br>
+    <table><tr><th>Phone</th><td>0102</td></tr><tr><td><b>City:</b></td><td> Nantes&nbsp;</td></tr></table><script>var s = "Plan : gold";</script></body></html>`;
+  assert.equal(fieldValue(page, "username"), "ana", "the label is read whatever its case");
+  assert.equal(fieldValue(page, "phone"), "0102", "a cell that holds the label alone is followed by its value");
+  assert.equal(fieldValue(page, "city"), "Nantes");
+  assert.equal(fieldValue(page, "plan"), undefined, "a script is not what the page shows");
+  assert.equal(fieldValue(page, "missing"), undefined);
+  assert.equal(fieldValue(page, "email"), undefined, "a menu entry and a line read the same label with two values: which is the object's cannot be told");
+  assert.equal(labelledValue("<p>Email : a@example.test</p><p>Email: a@example.test</p>", "email"), "a@example.test");
+  assert.equal(labelledValue("Email : a@example.test", "email"), undefined, "plain text is not a page");
+  assert.equal(fieldValue(`<p>phone : 0102</p><form><input name="phone" value="0304"></form>`, "phone"), "0304", "a form control comes first");
+});
 
 test("fieldValue reads a server-rendered form: the control named like the field", () => {
   const page = `<html><form method="post"><input type="hidden" name="id" value="7"><input name='email' type="text" value="a&amp;b@example.test">

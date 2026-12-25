@@ -163,4 +163,54 @@ export function jwtUnverifiedOracle(input: { anon: Observed; opaque: Observed; v
   return { verdict: "proven", reason: `a token whose signature does not match is accepted (HTTP ${wrongSig.status}), also with a changed payload (HTTP ${changed.status}), where ${controls}: the signature is not verified` };
 }
 
+/** The cookie of the Cookie header `header` that holds a signed token (three parts, a header that names an algorithm, a payload that is an object): where it is and its value. The first one, should there be several. Pure. */
+export function jwtCookie(header: string): { index: number; name: string; value: string } | null {
+  const pairs = header.split(";").map((c) => c.trim()).filter(Boolean);
+  for (const [index, pair] of pairs.entries()) {
+    const i = pair.indexOf("="), value = i > 0 ? pair.slice(i + 1) : "";
+    if (value.split(".").length === 3 && typeof headerOf(value)?.alg === "string" && payloadOf(value)) return { index, name: pair.slice(0, i), value };
+  }
+  return null;
+}
+
+/** `header` with the cookie at `index` given `value`, or taken out when there is none; every other cookie is kept as it was. Pure. */
+export function withCookie(header: string, index: number, value?: string): string {
+  const pairs = header.split(";").map((c) => c.trim()).filter(Boolean);
+  return pairs.flatMap((pair, k) => (k !== index ? [pair] : value === undefined ? [] : [`${pair.slice(0, pair.indexOf("="))}=${value}`])).join("; ");
+}
+
+export interface ClaimReads {
+  /** The account's own token (twice), no token, something that is not a token, the own token under a signature that does not match. */
+  valid: Observed; validAgain: Observed; anon: Observed; opaque: Observed; wrongSig: Observed;
+  /** The own token with the claims asked for (twice, the control read in between), and with values that cannot exist for the same claims, all under the old signature. */
+  elevated: Observed; elevatedAgain: Observed; nobody: Observed;
+  /** Every value the claims had, were given, and were given in the control: a page that only prints one of them is the same page. */
+  values: string[];
+}
+
+/**
+ * A claim the page follows under a signature that does not match, judged by what is served and not by a status:
+ * for a page that answers everybody, a token or none. The account's own claims under a wrong signature must be
+ * served the account's very page (the signature is not checked); the claims asked for must be served a page that
+ * is neither the account's, nor a visitor's, nor the one a non-token gets, once every claim value is taken out of
+ * all of them (a page that prints the claim proves nothing); and the same claims with values that cannot exist
+ * must be served a page already seen (the account's, a visitor's, a non-token's), not a new one: only the value
+ * asked for opens something. The page the claim opens is read twice and must be a 2xx both times, the same: an
+ * error a server gives now and then is a page of its own too. Pure: it decides from the eight answers alone.
+ */
+export function jwtClaimOracle(r: ClaimReads): { verdict: "proven" | "lead" | "denied"; reason: string } {
+  const values = [...new Set(r.values.filter(Boolean))].sort((x, y) => y.length - x.length);
+  const strip = (t: string) => values.reduce((acc, v) => acc.replace(new RegExp(v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), ""), t);
+  const page = (o: Observed) => `${o.status}\n${strip(o.body)}`;
+  if (page(r.valid) !== page(r.validAgain)) return { verdict: "lead", reason: "the page is not the same at two reads with the account's own token: nothing to compare a changed claim against" };
+  if (page(r.wrongSig) !== page(r.valid)) return { verdict: "denied", reason: "the account's own claims under a signature that does not match are not served the account's page: the signature is checked, or this token is not what the page reads" };
+  if (page(r.elevated) !== page(r.elevatedAgain)) return { verdict: "lead", reason: "the token with the changed claim is not served the same page at two reads: nothing to conclude from one of them" };
+  if (page(r.elevated) === page(r.valid)) return { verdict: "denied", reason: "the changed claim changes nothing in the page but its own value: the page does not follow it" };
+  if (page(r.elevated) === page(r.anon) || page(r.elevated) === page(r.opaque)) return { verdict: "denied", reason: "the token with the changed claim is answered as a request without a token is: it opens nothing" };
+  if (!ok2xx(r.elevated.status)) return { verdict: "lead", reason: `the token with the changed claim is answered HTTP ${r.elevated.status}: a page of its own, but not one that was served` };
+  if (page(r.nobody) === page(r.elevated)) return { verdict: "lead", reason: "a value that cannot exist is served the same page as the value asked for: the page changes with any change of the claim, not with this value" };
+  if (![r.valid, r.anon, r.opaque].some((o) => page(o) === page(r.nobody))) return { verdict: "lead", reason: "a value that cannot exist is served a page of its own: the page may only print the claim, review by hand" };
+  return { verdict: "proven", reason: `the account's token with a changed claim, under a signature that no longer matches, is served a page (HTTP ${r.elevated.status}) that is neither the account's own, nor a visitor's, nor the one a non-token gets, even with every claim value taken out; the account's own claims under a wrong signature are served the account's page, and the same claim with a value that cannot exist opens nothing: the signature is not verified and the claim alone decides` };
+}
+
 export { headerOf, payloadOf };

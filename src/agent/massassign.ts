@@ -32,7 +32,7 @@ export function fieldValue(body: string, field: string): string | undefined {
 /** The scalar itself (typed: true stays a boolean), for restoring it. Pure. */
 export function fieldRaw(body: string, field: string): string | number | boolean | null | undefined {
   let root: unknown;
-  try { root = JSON.parse(body); } catch { return formField(body, field); }
+  try { root = JSON.parse(body); } catch { return formField(body, field) ?? labelledValue(body, field); }
   // A dotted name ("user.admin") is a path from the root; an answer that wraps or unwraps differently is searched for its last part.
   if (field.includes(".")) {
     let at: unknown = root;
@@ -61,6 +61,23 @@ export function fieldRaw(body: string, field: string): string | number | boolean
 }
 
 const unescapeHtml = (t: string) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (m: string, d: string | undefined, h: string | undefined, n: string | undefined) => d || h ? ((c) => (c <= 0x10ffff ? String.fromCodePoint(c) : m))(d ? Number(d) : parseInt(h!, 16)) : ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[n!.toLowerCase()]!);
+
+/** A page that shows an object as text prints a value after its label: "Email : ana@example.test" in one run of text,
+ * or the run that follows the one holding the label ("<b>Email:</b> ana@example.test", a table's row, a definition
+ * list). The label is `field`, whatever its case. Undefined when the page is not HTML, when no label reads so, or
+ * when two are followed by different values (which one is the object's cannot be told). Pure. */
+export function labelledValue(html: string, field: string): string | undefined {
+  if (!/<[a-z!/]/i.test(html) || !field) return undefined;
+  const runs = html.replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, "<x>").replace(/<!--[\s\S]*?-->/g, "<x>").split(/<[^>]*>|\r?\n/).map((t) => unescapeHtml(t.replace(/&nbsp;/gi, " ")).trim()).filter(Boolean);
+  const name = field.toLowerCase(), found: string[] = [];
+  for (const [i, run] of runs.entries()) {
+    const sep = run.search(/[:=]/), label = (sep < 0 ? run : run.slice(0, sep)).trim().toLowerCase();
+    if (label !== name) continue;
+    const v = (sep < 0 ? "" : run.slice(sep + 1).trim()) || runs[i + 1];
+    if (v !== undefined) found.push(v);
+  }
+  return found.length && found.every((v) => v === found[0]) ? found[0] : undefined;
+}
 
 /** A server-rendered page shows an object to its owner as a form: the value of the control named `field` (an input's
  * value, a textarea's text, a select's chosen option). Undefined when no control has that name, or when two hold

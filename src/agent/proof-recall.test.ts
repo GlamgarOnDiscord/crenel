@@ -542,6 +542,10 @@ test("csrf: SameSite and a bearer session decide what a browser sends from anoth
     assert.equal((await validateClaim(claim("explore.csrf", note), formLoginAt(env, "/lax-session"))).refuted, true);
     const lax = await validateClaim(claim("explore.csrf", byGet), formLoginAt(env, "/lax-session"));
     assert.equal(lax.state, "proven", lax.reason);
+    // A form sent by GET carries its fields in the address: the same write given as a body is the same request.
+    const byGetBody = await validateClaim(claim("explore.csrf", { url: "/get-notes", method: "GET", body: { text: "note__UNIQUE__" }, readUrl: "/get-notes", as: "a" }), formLoginAt(env, "/lax-session"));
+    assert.equal(byGetBody.state, "proven", byGetBody.reason);
+    assert.match(byGetBody.evidence?.request ?? "", /^GET \/get-notes/);
     const none = await validateClaim(claim("explore.csrf", note), formLoginAt(env, "/none-session"));
     assert.equal(none.state, "proven", none.reason);
     assert.doesNotMatch(none.reason, /no SameSite attribute/);

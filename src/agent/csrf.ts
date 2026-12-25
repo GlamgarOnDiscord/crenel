@@ -74,8 +74,10 @@ export function crossSiteCookies(setCookies: string[], method: "GET" | "POST", f
 
 /** A field whose name says it holds what a page gives its own forms. */
 const TOKEN_NAME = /csrf|xsrf|token|nonce|authenticity|secret|signature|(?:sess(?:ion)?|form|api|auth)[_-]?(?:key|id)/i;
-/** A value that reads as a secret or an identifier a page gave its form: long, one run of token characters, not a plain word. */
-const tokenish = (v: string): boolean => /^[A-Za-z0-9+/_=.:%~-]{16,}$/.test(v) && (/[0-9]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v)));
+/** A name written as words: letters only, each capital opening a word of its own (ChangePassword, updateEmailAddress), the words joined or set apart by - _ ., with or without a file's extension. A random token of sixteen letters and more reads that way about once in fifty, and has no digit about once in twenty. */
+const worded = (v: string): boolean => v.replace(/\.[a-z][a-z0-9]{1,4}$/, "").split(/[-_.]/).every((w) => /^[A-Za-z][a-z]+(?:[A-Z][a-z]+)*$/.test(w));
+/** A value that reads as a secret or an identifier a page gave its form: long, one run of token characters, not a plain word nor a name made of words. */
+const tokenish = (v: string): boolean => /^[A-Za-z0-9+/_=.:%~-]{16,}$/.test(v) && (/[0-9]/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v))) && !worded(v);
 /** What a foreign page cannot be taken to know: a value under a token's name whatever its shape, or one that reads as a token under any name. */
 const unknowable = (key: string, value: string): boolean => value !== "" && (TOKEN_NAME.test(key) || tokenish(value));
 type Random = (length: number) => string;

@@ -30,7 +30,7 @@ import { cookieHeader, fixationOracle, heldCookies, readerOf, type Jar, type Pag
 import { BURST, guessList, guessOracle, maskPassword, throttleOracle, loginTells, answeredAsAccepted, answeredAsRefused, type Attempt } from "./authguard.js";
 import { browserAvailable, proveDomXss, domXssPayloads, spellInAddress, type AddressSpelling, type BrowserSession } from "./domxss.js";
 import { traversalPayloads, pathTraversalPayloads, lfiOracle, fileText, fileCopies } from "./lfi.js";
-import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, jwtUnverifiedOracle, withClaims, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
+import { forgeNoneToken, jwtNoneOracle, forgeNoneVariants, forgeHs256, jwkToPems, WEAK_SECRETS, jwtForgeOracle, jwtUnverifiedOracle, jwtClaimOracle, jwtCookie, withCookie, payloadOf, type Observed as TokenAnswer, withClaims, corruptSig, headerOf, isRsaAlg, isHmacAlg } from "./jwt.js";
 import { ownerFieldValues, tokenIdentity } from "./markers.js";
 import { crossWriteOracle } from "./xwrite.js";
 import { userEnumOracle } from "./userenum.js";
@@ -2641,8 +2641,14 @@ async function fetchJwkPems(base: string, scope: Scope, jwksUrl?: string): Promi
   return [...new Set(pems)];
 }
 
+/** Reads the page with a token where the account carries it (none: the request goes without one). */
+type TokenReader = (tok?: string) => Promise<TokenAnswer>;
+const bearerReader = (url: string, scope: Scope): TokenReader => async (tok) => { const r = await safeFetch(url, scope, { method: "GET", headers: tok ? { authorization: `Bearer ${tok}` } : {}, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
+/** The same with the token in the cookie at `index` of the account's own Cookie header: every other cookie goes as it was, and without a token that one cookie is left out. */
+const cookieReader = (url: string, scope: Scope, jar: string, index: number): TokenReader => async (tok) => { const cookie = withCookie(jar, index, tok); const r = await safeFetch(url, scope, { method: "GET", headers: cookie ? { cookie } : {}, maxBytes: 256 * 1024, followRedirects: false }); return { status: r.status, body: `${r.headers.get("location") ?? ""}\n${r.body}` }; };
+
 /** A token forged from `token` that the target accepts at `url` while the same token with a corrupted signature is refused; otherwise what was met on the way. */
-async function acceptedForgery(token: string, url: string, scope: Scope, override?: Record<string, unknown>, jwksUrl?: string): Promise<{ how: string; token: string; reason: string } | { leads: string[]; none?: boolean }> {
+async function acceptedForgery(token: string, url: string, scope: Scope, override?: Record<string, unknown>, jwksUrl?: string, send?: TokenReader): Promise<{ how: string; token: string; reason: string } | { leads: string[]; none?: boolean }> {
   const base = new URL(url).origin;
   const hdr = headerOf(token);
   const candidates: { how: string; token: string }[] = [];
@@ -2655,7 +2661,7 @@ async function acceptedForgery(token: string, url: string, scope: Scope, overrid
     for (const s of WEAK_SECRETS) { const t = forgeHs256(token, s, override); if (t) candidates.push({ how: `weak secret "${s}"`, token: t }); }
   }
   if (!candidates.length) return { leads: [], none: true };
-  const read = async (tok: string) => { const r = await safeFetch(url, scope, { method: "GET", headers: { authorization: `Bearer ${tok}` }, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
+  const read = send ?? bearerReader(url, scope);
   const leads: string[] = [];
   for (const c of candidates.slice(0, 28)) {
     try {
@@ -2675,9 +2681,9 @@ async function acceptedForgery(token: string, url: string, scope: Scope, overrid
  * token, then the same token with a wrong signature (or, where the real token is refused, with the claims the model
  * asks for under the old signature). The three others are sent only when that second one is accepted.
  */
-async function unverifiedSignature(token: string, url: string, scope: Scope, override?: Record<string, unknown>): Promise<{ verdict: "proven" | "lead" | "denied"; reason: string; gate: boolean } | null> {
+async function unverifiedSignature(token: string, url: string, scope: Scope, override?: Record<string, unknown>, send?: TokenReader): Promise<{ verdict: "proven" | "lead" | "denied"; reason: string; gate: boolean; reads?: { anon: TokenAnswer; opaque: TokenAnswer; valid: TokenAnswer; wrongSig: TokenAnswer } } | null> {
   if (token.split(".").length !== 3 || typeof headerOf(token)?.alg !== "string") return null;
-  const read = async (tok?: string) => { const r = await safeFetch(url, scope, { method: "GET", headers: tok ? { authorization: `Bearer ${tok}` } : {}, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
+  const read = send ?? bearerReader(url, scope);
   const valid = await read(token);
   const gate = !ok2xx(valid.status);
   if (gate && !override) return null;
@@ -2690,7 +2696,24 @@ async function unverifiedSignature(token: string, url: string, scope: Scope, ove
   if (!gate && !ok2xx(wrongSig.status)) return verified;
   const changed = await read(changedToken);
   if (gate && !ok2xx(changed.status)) return verified;
-  return { ...jwtUnverifiedOracle({ anon: await read(), opaque: await read(`crenel-${randomBytes(12).toString("hex")}`), valid, wrongSig, changed }), gate };
+  const anon = await read(), opaque = await read(`crenel-${randomBytes(12).toString("hex")}`);
+  return { ...jwtUnverifiedOracle({ anon, opaque, valid, wrongSig, changed }), gate, reads: { anon, opaque, valid, wrongSig } };
+}
+
+/**
+ * A claim the page follows under a signature that does not match, on a page that answers everybody (jwtClaimOracle):
+ * four more reads after the four `reads` already made. The control gives the same claims a value that cannot exist.
+ */
+async function claimFollowed(token: string, send: TokenReader, override: Record<string, unknown>, reads: { anon: TokenAnswer; opaque: TokenAnswer; valid: TokenAnswer; wrongSig: TokenAnswer }): Promise<{ verdict: "proven" | "lead" | "denied"; reason: string } | null> {
+  const nowhere = Object.fromEntries(Object.entries(override).map(([k, v]) => [k, typeof v === "number" ? 900_000_000 + randomBytes(3).readUIntBE(0, 3) : `crenel-nobody-${randomBytes(4).toString("hex")}`]));
+  const elevatedToken = withClaims(token, override), nobodyToken = withClaims(token, nowhere);
+  if (!elevatedToken || !nobodyToken || elevatedToken === token) return null;
+  const was = payloadOf(token) ?? {};
+  const text = (v: unknown) => (typeof v === "string" ? v : v === undefined || v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
+  const values = Object.keys(override).flatMap((k) => [text(was[k]), text(override[k]), text(nowhere[k])]);
+  // The control is read between the two reads of the claim asked for, and the account's own page last: an answer that moves in the meantime shows.
+  const elevated = await send(elevatedToken), nobody = await send(nobodyToken), elevatedAgain = await send(elevatedToken), validAgain = await send(token);
+  return jwtClaimOracle({ ...reads, validAgain, elevated, elevatedAgain, nobody, values });
 }
 
 const exploreJwtForgeValidator: Validator = {
@@ -2702,20 +2725,39 @@ const exploreJwtForgeValidator: Validator = {
     if (typeof d.url !== "string") return no("need detail.url");
     // The model never sees account tokens: take a real JWT from the configured actor
     // (like cross-actor), or accept an explicit detail.token for tests.
-    const token = typeof d.token === "string" ? d.token : actorToken(env.options, parseActor(d.as) ?? "a");
-    if (!token) return no("no JWT available: set detail.as to a configured account (or detail.token)");
     const url = resolveExploreUrl(d.url, env.stagingUrl);
     if (!url) return no("not an http(s) URL");
     if (!env.scope.isHostAllowed(url)) return no("off-scope host");
+    const actor = parseActor(d.as) ?? "a";
+    let token = typeof d.token === "string" ? d.token : actorToken(env.options, actor);
+    // An account whose session is a cookie may carry its token in one of them: it is then read, and sent back, there,
+    // with the account's other cookies as they were (to the origin the session belongs to, and no other).
+    let send: TokenReader | undefined, where = "";
+    if (actor !== "anon" && !actorToken(env.options, actor)) {
+      const accounts = ((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { login?: LoginSpec; token?: string }> | undefined;
+      await ensureSessions(accounts, env.scope, env.stagingUrl);
+      const jar = sessionCookie(accounts?.[actor], Date.now(), url, env.stagingUrl), held = jar ? jwtCookie(jar) : null;
+      if (jar && held && (!token || token === held.value)) { token = held.value; send = cookieReader(url, env.scope, jar, held.index); where = ` in the cookie "${held.name}"`; }
+    }
+    if (!token) return no("no JWT available: the account holds no bearer token and none of its cookies is a signed token (set detail.as to a configured account, or detail.token)");
     const override = d.override && typeof d.override === "object" ? (d.override as Record<string, unknown>) : undefined;
     // A server that checks no signature accepts every forgery below AND its corrupted control: it is asked first.
     let unverified: Awaited<ReturnType<typeof unverifiedSignature>> = null;
-    try { unverified = await unverifiedSignature(token, url, env.scope, override); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
-    if (unverified?.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT signature not verified at ${pathOnly(url)}: ${unverified.reason}`, evidence: { request: unverified.gate ? `GET ${pathOnly(url)} with the account's token, its claims changed (${Object.keys(override ?? {}).join(", ")}) under the signature of the old ones` : `GET ${pathOnly(url)} with the account's token under a signature that does not match`, response: unverified.reason, control: `GET ${pathOnly(url)} without a token, and with a bearer that is not a token` }, ceiling: "critical" };
-    const got = await acceptedForgery(token, url, env.scope, override, typeof d.jwksUrl === "string" ? d.jwksUrl : undefined);
-    if ("token" in got) return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT forgery (${got.how}) at ${pathOnly(url)}: ${got.reason}`, evidence: { request: `GET ${pathOnly(url)} with a ${got.how} token`, response: got.reason }, ceiling: "critical" };
+    try { unverified = await unverifiedSignature(token, url, env.scope, override, send); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    if (unverified?.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT signature not verified at ${pathOnly(url)}: ${unverified.reason}`, evidence: { request: unverified.gate ? `GET ${pathOnly(url)} with the account's token${where}, its claims changed (${Object.keys(override ?? {}).join(", ")}) under the signature of the old ones` : `GET ${pathOnly(url)} with the account's token${where} under a signature that does not match`, response: unverified.reason, control: `GET ${pathOnly(url)} without a token, and with a bearer that is not a token` }, ceiling: "critical" };
+    // A page that answers everybody cannot be judged by a status: the claim asked for is judged by what is served.
+    let followed: Awaited<ReturnType<typeof claimFollowed>> = null;
+    if (override && unverified?.reads && !unverified.gate && unverified.reads.anon.status >= 200 && unverified.reads.anon.status < 300) {
+      try { followed = await claimFollowed(token, send ?? bearerReader(url, env.scope), override, unverified.reads); } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+      if (followed?.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT claim followed without a verified signature at ${pathOnly(url)}: ${followed.reason}`, evidence: { request: `GET ${pathOnly(url)} with the account's token${where}, its claims changed (${Object.keys(override).join(", ")}) under the signature of the old ones`, response: followed.reason, control: `GET ${pathOnly(url)} with the account's own token (twice), without a token, with a value that is not a token, with the own claims under a wrong signature, with the same claims given values that cannot exist, and with the changed claims a second time` }, ceiling: "critical" };
+    }
+    // A page that answers 2xx without a token, to a value that is not one and to a wrong signature: a status says nothing
+    // there, every forgery and its corrupted control would be "accepted" alike, and none is sent.
+    if (unverified?.reads && !unverified.gate && [unverified.reads.anon, unverified.reads.opaque, unverified.reads.wrongSig].every((o) => o.status >= 200 && o.status < 300)) return no(`not proven; leads: ${[...(followed ? [followed.reason] : []), unverified.reason, ...(override ? [] : ["the page answers everybody: give detail.override, the claim that should open something, to have it judged by what is served"])].join("; ")}`);
+    const got = await acceptedForgery(token, url, env.scope, override, typeof d.jwksUrl === "string" ? d.jwksUrl : undefined, send);
+    if ("token" in got) return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT forgery (${got.how}) at ${pathOnly(url)}: ${got.reason}`, evidence: { request: `GET ${pathOnly(url)} with a ${got.how} token${where}`, response: got.reason }, ceiling: "critical" };
     if (got.none) return no("no forgery candidate (need an RSA token for confusion, an HS token for weak-secret, or any for alg:none)");
-    const leads = unverified?.verdict === "lead" ? [unverified.reason, ...got.leads] : got.leads;
+    const leads = [...(followed ? [followed.reason] : []), ...(unverified?.verdict === "lead" ? [unverified.reason] : []), ...got.leads];
     return no(leads.length ? `not proven; leads: ${leads.slice(0, 2).join("; ")}` : "no forged token was accepted");
   },
 };
@@ -2976,8 +3018,12 @@ const exploreCsrfValidator: Validator = {
       : typeof d.body === "string" ? [...new URLSearchParams(d.body)]
       : d.body && typeof d.body === "object" && !Array.isArray(d.body) ? Object.entries(d.body as Record<string, unknown>).map(([k, v]): [string, string] => [k, String(v ?? "")]) : [];
     const plain = text ? (typeof d.body === "string" ? d.body : JSON.stringify(d.body ?? "")) : "";
-    if (![d.url, plain, ...(fields ?? []).map(([, v]) => v)].some((x) => x.includes("__UNIQUE__"))) return no('put "__UNIQUE__" where the written value goes (a field of detail.body, or detail.url for a GET): the proof reads it back');
-    const readUrl = resolveExploreUrl(d.readUrl, env.stagingUrl), probe = resolveExploreUrl(d.url.split("__UNIQUE__").join("x"), env.stagingUrl);
+    // A form sent by GET carries its fields in the address: a body given with a GET is read that way.
+    const inQuery = method !== "GET" || text ? "" : typeof d.body === "string" ? d.body.replace(/^\?/, "")
+      : d.body && typeof d.body === "object" && !Array.isArray(d.body) ? Object.entries(d.body as Record<string, unknown>).map(([k, v]) => `${encodeURIComponent(k)}=${String(v ?? "").split("__UNIQUE__").map(encodeURIComponent).join("__UNIQUE__")}`).join("&") : "";
+    const writeUrl = inQuery ? `${d.url}${d.url.includes("?") ? "&" : "?"}${inQuery}` : d.url;
+    if (![writeUrl, plain, ...(fields ?? []).map(([, v]) => v)].some((x) => x.includes("__UNIQUE__"))) return no('put "__UNIQUE__" where the written value goes (a field of detail.body, or detail.url for a GET): the proof reads it back');
+    const readUrl = resolveExploreUrl(d.readUrl, env.stagingUrl), probe = resolveExploreUrl(writeUrl.split("__UNIQUE__").join("x"), env.stagingUrl);
     if (!readUrl || !probe || !env.stagingUrl || new URL(probe).origin !== new URL(env.stagingUrl).origin || new URL(readUrl).origin !== new URL(probe).origin) return no("the write and the read go only to the declared stagingUrl's origin");
     // What a browser would add: the cookies the account's own login sets, by their SameSite attribute.
     const acct = ((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[actor] as { login?: LoginSpec; cookie?: string; token?: string } | undefined;
@@ -3005,7 +3051,7 @@ const exploreCsrfValidator: Validator = {
     const random = (n: number) => randomBytes(n).toString("hex").slice(0, n);
     const send = async (unique: string, cookie?: string) => {
       // What the foreign page cannot know is replaced wherever the claim put it: the URL, the form, the text.
-      const u = forgedUrl(d.url as string, unique, random), url = resolveExploreUrl(u.url, env.stagingUrl)!;
+      const u = forgedUrl(writeUrl, unique, random), url = resolveExploreUrl(u.url, env.stagingUrl)!;
       const f = fields ? forgedFields(fields, unique, random) : null, t = text ? forgedText(plain, unique, random) : null;
       const body = f ? new URLSearchParams(f.fields).toString() : t?.text;
       replaced = [...new Set([...u.replaced, ...(f?.replaced ?? []), ...(t?.replaced ?? [])])];
