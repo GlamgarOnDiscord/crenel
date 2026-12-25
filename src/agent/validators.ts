@@ -1567,11 +1567,11 @@ const exploreStoredXssValidator: Validator = {
     };
     let got = await round(actor);
     if ("failed" in got) return no(got.failed);
-    // A claim that names no account is sent with no session. Where that stored nothing (the marker is nowhere on the
+    // A claim that names no account, or a visitor, is sent with no session. Where that stored nothing (the marker is nowhere on the
     // page read) and the store was refused or sent elsewhere (401, 403, a redirect: a login), the form is one an
     // account fills: it is sent once more as account A, and the result says so.
     let fellBack = "";
-    if (!actor && !got.body.includes(t) && (got.storeStatus === 401 || got.storeStatus === 403 || (got.storeStatus >= 300 && got.storeStatus < 400)) && actorCred(env.options, "a")) {
+    if ((!actor || actor === "anon") && !got.body.includes(t) && (got.storeStatus === 401 || got.storeStatus === 403 || (got.storeStatus >= 300 && got.storeStatus < 400)) && actorCred(env.options, "a")) {
       fellBack = ` (sent with no session the store was answered HTTP ${got.storeStatus} and stored nothing: sent as account A)`;
       actor = "a"; got = await round(actor);
       if ("failed" in got) return no(got.failed);
@@ -2216,11 +2216,22 @@ const exploreCrossWriteValidator: Validator = {
 // model must point at a login or an availability check, not a mailer). A sign-up is
 // the exception that writes: an unknown name it accepts is an account created, so the
 // probe stops at the first one and reports it instead of proving. See userenum.test.ts.
-/** A name that cannot exist, of a given length where that leaves it random enough (letters and digits, a letter first). */
-export function absentName(length: number): string {
-  const n = Math.max(4, Math.min(64, Math.floor(length))), mark = "crenel-none-";
-  const rnd = (k: number) => { const bytes = randomBytes(k); let out = ""; for (let i = 0; i < k; i++) out += (i === 0 ? "abcdefghijklmnopqrstuvwxyz" : "abcdefghijklmnopqrstuvwxyz0123456789")[bytes[i]! % (i === 0 ? 26 : 36)]; return out; };
-  return n >= mark.length + 8 ? `${mark}${rnd(n - mark.length)}` : rnd(n);
+/**
+ * A name no account bears, in the shape of a known one: the same length, a digit where it has a digit, a capital where
+ * it has a capital, a letter where it has a letter, every other character kept where it stands. What follows the "@"
+ * of an e-mail is kept. Null when the name has nothing to vary. A name this short may be one an account bears: the two
+ * controls then answer differently, which the oracle reads as noise, never as a proof.
+ */
+export function absentName(known: string): string | null {
+  const at = known.indexOf("@"), local = at >= 0 ? known.slice(0, at) : known, rest = at >= 0 ? known.slice(at) : "";
+  if (!/[a-z0-9]/i.test(local)) return null;
+  const pick = (set: string, b: number) => set[b % set.length]!;
+  for (let tries = 0; tries < 8; tries++) {
+    const bytes = randomBytes(local.length);
+    const made = [...local].map((ch, k) => (/[0-9]/.test(ch) ? pick("0123456789", bytes[k]!) : /[A-Z]/.test(ch) ? pick("ABCDEFGHIJKLMNOPQRSTUVWXYZ", bytes[k]!) : /[a-z]/.test(ch) ? pick("abcdefghijklmnopqrstuvwxyz", bytes[k]!) : ch)).join("");
+    if (made !== local) return `${made}${rest}`;
+  }
+  return null;
 }
 const exploreUserEnumValidator: Validator = {
   class: "explore.user-enum",
@@ -2242,10 +2253,10 @@ const exploreUserEnumValidator: Validator = {
     // A POST login is an auth attempt (it can lock accounts, trip rate limits, log a failure): a write, not a read.
     if (method !== "GET" && method !== "HEAD" && !env.scope.allowActiveTesting) return no(`a ${method} login probe sends auth attempts: needs allowActiveTesting, or point at a GET availability check`);
     const existing = d.existing;
-    // Fresh usernames that cannot exist, keeping the existing one's shape (an e-mail stays an e-mail) and its length:
-    // a page that shows anything of the request it was sent (its size, in an error page) would else differ by that alone.
-    const mk = () => { const at = existing.indexOf("@"), n = at > 0 ? at : existing.length; return `${absentName(n)}${at > 0 ? existing.slice(at) : ""}`; };
-    const a1 = mk(), a2 = mk();
+    // Two names no account bears, in the known one's shape and of its length: a page that shows anything of the
+    // request it was sent (its size, in an error page) would else differ by that alone.
+    const a1 = absentName(existing), a2 = absentName(existing);
+    if (!a1 || !a2 || a1 === a2) return no("detail.existing has too little to vary (no letter or digit, or a single character drawn twice alike): no control name of its shape can be made");
     const build = (user: string): ExploreRequest => {
       if (template) return { url: d.url as string, method, headers: { "content-type": "application/json" }, body: template.replace(/__USER__/g, user) };
       const pass = typeof d.password === "string" ? d.password : `crenel-wrong-${nonce("pw")}`;

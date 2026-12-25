@@ -11,14 +11,14 @@ import { Scope } from "../core/scope.js";
 import { userEnumOracle } from "./userenum.js";
 import { absentName, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 
-async function withApp(fn: (env: ValidatorEnv, seen: string[]) => Promise<void>): Promise<void> {
-  const seen: string[] = [], notes: string[] = [];
+async function withApp(fn: (env: ValidatorEnv, seen: string[], names: string[]) => Promise<void>): Promise<void> {
+  const seen: string[] = [], notes: string[] = [], names: string[] = [];
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x"), who = req.headers.cookie?.includes("sid=s-a") ? "a" : null;
     const send = (st: number, b: string, h: Record<string, string> = {}) => { res.writeHead(st, { "content-type": "text/html", ...h }); res.end(b); };
     let raw = ""; req.on("data", (c) => (raw += c)); req.on("end", () => {
       const f = new URLSearchParams(raw);
-      if (req.method === "POST") seen.push(`${u.pathname} ${[...f.keys()].sort().join(",")} ${who ?? "-"}`);
+      if (req.method === "POST") { seen.push(`${u.pathname} ${[...f.keys()].sort().join(",")} ${who ?? "-"}`); if (f.has("member[login]")) names.push(f.get("member[login]")!); }
       // A login that fails on a missing field with a page showing the request it was sent, its size included, and
       // that answers a known and an unknown name alike once the form is whole.
       if (u.pathname === "/strict/login" || u.pathname === "/loose/login") {
@@ -42,14 +42,18 @@ async function withApp(fn: (env: ValidatorEnv, seen: string[]) => Promise<void>)
   const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
   const dir = mkdtempSync(join(tmpdir(), "crenel-echo-"));
   try {
-    await fn({ scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { cookie: "sid=s-a-4410aa93be" } } } } }, seen);
+    await fn({ scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { cookie: "sid=s-a-4410aa93be" } } } } }, seen, names);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
-test("absentName: the length asked for, a letter first, never twice the same", () => {
-  for (const n of [4, 9, 20, 31]) { const a = absentName(n), b = absentName(n); assert.equal(a.length, n); assert.match(a, /^[a-z][a-z0-9-]*$/); assert.notEqual(a, b); }
-  assert.equal(absentName(2).length, 4, "a name too short to be random is not made shorter");
-  assert.match(absentName(24), /^crenel-none-/);
+test("absentName: the known name's shape and length, what follows the @ kept, never the name itself", () => {
+  for (const known of ["dana@shop.test", "Jo.Hart-42@corp.test", "x9", "USER_0007", "a"]) {
+    const made = absentName(known)!, shape = (v: string) => v.replace(/[0-9]/g, "9").replace(/[A-Z]/g, "A").replace(/[a-z]/g, "a");
+    assert.equal(made.length, known.length); assert.equal(shape(made), shape(known)); assert.notEqual(made, known);
+    const at = known.indexOf("@"); if (at > 0) assert.equal(made.slice(at), known.slice(at));
+  }
+  assert.equal(absentName("___"), null, "nothing to vary");
+  assert.equal(absentName("@corp.test"), null);
 });
 
 test("user-enum oracle: three server errors are three failures of the request, whatever their bodies", () => {
@@ -60,7 +64,7 @@ test("user-enum oracle: three server errors are three failures of the request, w
 });
 
 test("user-enum: the password goes next to a nested name, the controls keep the name's length, and an error page's echo of the request proves nothing", async () => {
-  await withApp(async (env, seen) => {
+  await withApp(async (env, seen, names) => {
     const claim = (url: string): Claim => ({ id: "u", class: "explore.user-enum", source: "llm", detail: { url, existing: "dana@shop.test", field: "member[login]", where: "body", method: "POST" } });
     // Sent as the form sends it, the login answers a known and an unknown name alike.
     const strict = await validateClaim(claim("/strict/login"), env);
@@ -68,6 +72,10 @@ test("user-enum: the password goes next to a nested name, the controls keep the 
     assert.equal(strict.refuted, true, strict.reason);
     assert.match(strict.reason, /get the same answer: no enumeration/);
     assert.ok(seen.every((s) => s.includes("member[login],member[password]")), seen.join(" | "));
+    // The names sent: the known one, then two others of its length and shape, on its own domain.
+    assert.equal(names.length, 3); assert.equal(names[0], "dana@shop.test");
+    for (const made of names.slice(1)) { assert.match(made, /^[a-z]{4}@shop\.test$/); assert.notEqual(made, "dana@shop.test"); }
+    assert.notEqual(names[1], names[2]);
     // A real difference in the same nested form is still proven.
     const leaky = await validateClaim(claim("/leaky/login"), env);
     assert.equal(leaky.state, "proven", leaky.reason);
@@ -82,6 +90,10 @@ test("stored-xss: a claim that names no account, sent to the login with no sessi
     assert.match(v.evidence?.request ?? "", /as A$/);
     assert.deepEqual(seen.filter((s) => s.startsWith("/notes")).map((s) => s.split(" ")[2]), ["-", "a"]);
     // With no account to fall back on, the result says the page was not tested, not that it escapes.
+    // A claim that names a visitor is sent the same way.
+    const visitor = await validateClaim({ id: "s", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/notes", storeParam: "text", retrieveUrl: "/notes", as: "anon" } }, env);
+    assert.equal(visitor.state, "proven", visitor.reason);
+    assert.match(visitor.reason, /sent as account A/);
     const alone = await validateClaim({ id: "s", class: "explore.stored-xss", source: "llm", detail: { storeUrl: "/notes", storeParam: "text", retrieveUrl: "/notes" } }, { ...env, options: {} });
     assert.equal(alone.state, "unproven", alone.reason);
     assert.match(alone.reason, /sent with no session and answered HTTP 302.*the page was not tested\. Set detail\.as/);
