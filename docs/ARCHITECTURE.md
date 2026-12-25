@@ -182,9 +182,12 @@ still proven. The decision is pure (`shownByDesign` in `src/agent/published.ts`)
 Linked pages are asked with the cookies the entry page set, next to the account's
 session. A page that could not be asked, or that came back cut short, may link
 what was not seen: the claim then stays a lead that names it. A link the
-application itself redirects to another site is not one of its pages: the scoped
-client refuses to follow it, the link is asked once more without following, and
-when the redirect is seen to point at another origin nothing is held back for it.
+application itself redirects straight to another site is not one of its pages: the
+scoped client refuses to follow it, the link is asked once more without following
+(same cookies, two such links at most for one account, which the request budget
+reserves), and when its own answer points at another origin nothing is held back
+for it. A link that first goes through a page of the application before leaving
+is still named.
 An entry that is no HTML page (an API) links nothing and changes nothing.
 
 **Ownership without a marker.** `explore.cross-actor` with no marker rests on "the

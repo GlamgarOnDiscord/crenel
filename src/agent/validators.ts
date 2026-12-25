@@ -1036,6 +1036,8 @@ async function shownToVisitors(marker: string, env: Pick<ValidatorEnv, "scope" |
 const pagesSeen = new WeakMap<object, Map<string, Promise<{ pages: Linked[]; failed?: string; unread?: string }>>>();
 /** Pages read for one account at most: the entry page and the pages it links. */
 const PAGES_PER_ACCOUNT = 9;
+/** Links that could not be followed and are asked once more, without following, for one account (readPages). */
+export const LEAVES_ASKS = 2;
 /** Whether the pages of `actor` are already held for this run: a later read between accounts spends nothing on them. */
 export const pagesHeld = (scope: object, actor: string, stagingUrl: string | undefined): boolean => pagesSeen.get(scope)?.has(`${actor} ${stagingUrl ?? ""}`) ?? false;
 /** The pages of one account, read once per run (its scope is the key): every later claim reuses them, a page that
@@ -1059,10 +1061,14 @@ async function readPages(actor: Actor, env: Pick<ValidatorEnv, "scope" | "option
   };
   // A link the application itself sends to another site (a redirect out of the declared perimeter, which the scoped
   // client refuses to follow) is not one of its pages: nothing of the application was left unread behind it. Asked
-  // once more without following: only a redirect seen to point at another origin says so.
-  const leaves = async (url: string): Promise<boolean> => {
+  // once more without following, with the same cookies: only a redirect whose own answer points at another origin
+  // says so (one that first goes through a page of the application stays named). LEAVES_ASKS such links at most
+  // are asked again for one account, which is what the request budget reserves for them.
+  let asks = LEAVES_ASKS;
+  const leaves = async (url: string, cookies: Record<string, string>): Promise<boolean> => {
+    if (asks-- <= 0) return false;
     try {
-      const r = await sendAs({ url }, actor, env, url, undefined, false), to = r.headers.get("location");
+      const r = await sendAs({ url, ...(Object.keys(cookies).length ? { cookies } : {}) }, actor, env, url, undefined, false), to = r.headers.get("location");
       return r.status >= 300 && r.status < 400 && !!to && new URL(to, url).origin !== origin;
     } catch { return false; }
   };
@@ -1073,11 +1079,12 @@ async function readPages(actor: Actor, env: Pick<ValidatorEnv, "scope" | "option
   // A page cut short, or one that could not be asked, may link what was not seen: it is named, and nothing is concluded from its silence.
   let unread = entry.whole ? undefined : pathOnly(entry.page);
   for (const u of entry.links.filter((u) => !actingPath(u)).slice(0, Math.max(0, (env.pagesPerAccount ?? PAGES_PER_ACCOUNT) - 1))) {
+    // As the account's browser would ask it: with the cookies the entry page set for it, next to its session.
+    const cookies = Object.fromEntries([...heldCookies(entry.set, entry.page, [u]).values()].map((c) => [c.name, c.value]));
     try {
-      // As the account's browser would ask it: with the cookies the entry page set for it, next to its session.
-      const p = await read(u, Object.fromEntries([...heldCookies(entry.set, entry.page, [u]).values()].map((c) => [c.name, c.value])));
+      const p = await read(u, cookies);
       if (p) { pages.push({ page: p.page, links: p.links }); if (!p.whole) unread ??= pathOnly(u); }
-    } catch { if (!(await leaves(u))) unread ??= pathOnly(u); }
+    } catch { if (!(await leaves(u, cookies))) unread ??= pathOnly(u); }
   }
   return { pages, ...(unread ? { unread } : {}) };
 }
