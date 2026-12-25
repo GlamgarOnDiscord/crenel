@@ -4,13 +4,13 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Scope } from "../core/scope.js";
 import { validateClaim, INJECTION_KIND_COST, INJECTION_READ_COST, type Claim, type ValidatorEnv } from "./validators.js";
-import { claimUrls } from "./explore.js";
+import { claimUrls, claimWriteMethod } from "./explore.js";
 
 /* A profile whose "about" field is stored by one request and shown by other pages. /profile shows it as text;
  * /posts/1 hands it to a template engine ({{a*b}} is computed); /safe/1 shows it as text; /thumb hands the stored
  * file name to a shell (the arithmetic after "; echo" is computed). The write answers with a redirect and shows nothing. */
 async function withApp(fn: (env: ValidatorEnv, hits: { n: number }) => Promise<void>, active = true): Promise<void> {
-  const store = { about: "hello", file: "a.png" };
+  const store = { about: "hello", file: "a.png", formula: "1+1" };
   const hits = { n: 0 };
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const engine = (s: string) => s.replace(/\{\{\s*(\d+)\s*\*\s*(\d+)\s*\}\}/g, (_m, a: string, b: string) => String(Number(a) * Number(b)));
@@ -28,6 +28,11 @@ async function withApp(fn: (env: ValidatorEnv, hits: { n: number }) => Promise<v
       if (u.pathname === "/posts/1") return send(200, `<article><p>A post</p><footer>${esc(engine(store.about))}</footer></article>`);
       if (u.pathname === "/safe/1") return send(200, `<article><p>A post</p><footer>${esc(store.about)}</footer></article>`);
       if (u.pathname === "/thumb") return send(200, `<pre>resized ${esc(shell(store.file))}</pre>`);
+      // A write that redirects to the page that evaluates the value; a GET that stores; a stored value handed to eval.
+      if (u.pathname === "/bio" && req.method === "POST") { store.about = f.get("about") ?? ""; return send(302, "", { location: "/posts/1" }); }
+      if (u.pathname === "/set") { store.about = u.searchParams.get("about") ?? ""; return send(200, "saved"); }
+      if (u.pathname === "/formula" && req.method === "POST") { store.formula = f.get("f") ?? ""; return send(302, "", { location: "/profile" }); }
+      if (u.pathname === "/report") { const m = /popen\('echo (\S*?)\$\(\((\d+)\*(\d+)\)\)'\)/.exec(store.formula); return send(200, `<pre>${m ? esc(`${m[1]}${Number(m[2]) * Number(m[3])}`) : "0"}</pre>`); }
       send(404, "nope");
     });
   });
@@ -67,6 +72,7 @@ test("stored command injection: a stored file name a later page hands to a shell
     const v = await validateClaim(claim({ url: "/file", param: "name", where: "body", method: "POST", value: "a.png", kind: "command", readUrl: "/thumb" }), env);
     assert.equal(v.state, "proven", v.reason);
     assert.match(v.reason, /^Stored OS command injection in name: written at \/file, evaluated on \/thumb/);
+    assert.match(v.reason, /the probe values stored were left in place/);
     assert.equal(v.ceiling, "critical");
   });
 });
@@ -81,4 +87,24 @@ test("stored injection: the guards (family named, same origin, active mode) and 
   await withApp(async (env) => {
     assert.match((await validateClaim(claim(about({ kind: "template", readUrl: "/posts/1" })), env)).reason, /needs allowActiveTesting/);
   }, false);
+});
+
+test("stored injection: a write that redirects to the evaluating page, a GET that stores, a stored value handed to eval", async () => {
+  await withApp(async (env) => {
+    // The answer to the write is already the page that evaluates: proven, and the residue is still said.
+    const redirected = await validateClaim(claim({ url: "/bio", param: "about", where: "body", method: "POST", kind: "template", readUrl: "/posts/1" }), env);
+    assert.equal(redirected.state, "proven", redirected.reason);
+    assert.match(redirected.reason, /the probe values stored were left in place/);
+    // A GET that stores is a write for the gate.
+    assert.equal(claimWriteMethod("injection", { url: "/set", param: "about", kind: "template", readUrl: "/posts/1" }), "GET");
+    assert.equal(claimWriteMethod("injection", { url: "/set", param: "about", kind: "template" }), null);
+    const byGet = await validateClaim(claim({ url: "/set", param: "about", kind: "template", readUrl: "/posts/1" }), env);
+    assert.equal(byGet.state, "proven", byGet.reason);
+    // The code-evaluation probes of the command family are read on the second page too.
+    const code = await validateClaim(claim({ url: "/formula", param: "f", where: "body", method: "POST", kind: "command", readUrl: "/report" }), env);
+    assert.equal(code.state, "proven", code.reason);
+    assert.match(code.reason, /^Stored code injection in f: written at \/formula, evaluated on \/report: the value is evaluated as Python code/);
+    // The write itself stays on the staging origin.
+    assert.match((await validateClaim(claim({ url: "http://127.0.0.2/profile", param: "about", where: "body", method: "POST", kind: "template", readUrl: "/posts/1" }), env)).reason, /written only to the declared stagingUrl's origin|not on a declared host|off-scope/);
+  });
 });

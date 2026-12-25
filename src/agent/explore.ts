@@ -1014,7 +1014,10 @@ export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<stri
     case "injection": case "ssrf": case "lfi":
       // A request the model wrote itself (ssrf, lfi): its own method, POST when it has a body.
       if ((cls === "ssrf" || cls === "lfi") && d.request && typeof d.request === "object") { const r = d.request as { method?: unknown; body?: unknown }; method = m(r.method) ?? (r.body !== undefined ? "POST" : "GET"); break; }
-      method = m(d.method) ?? (typeof d.gql === "string" || typeof d.bodyTemplate === "string" || d.where === "body" || d.where === "json" ? "POST" : "GET"); break;
+      method = m(d.method) ?? (typeof d.gql === "string" || typeof d.bodyTemplate === "string" || d.where === "body" || d.where === "json" ? "POST" : "GET");
+      // A second-order injection stores its probe values, whatever carries them: a GET that stores is gated as a write.
+      if (cls === "injection" && typeof d.readUrl === "string") return method;
+      break;
     // GET reads; the replay validator refuses any write but a read-only POST, and the GraphQL probes are read-only queries.
     default: return null;
   }
