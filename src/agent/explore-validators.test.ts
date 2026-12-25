@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, familiesWithin, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_TIMING_COST, type Claim, type ValidatorEnv } from "./validators.js";
+import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, familiesWithin, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_READ_COST, INJECTION_TIMING_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -2864,6 +2864,14 @@ test("injection: on a route whose answer redirects, the probe families are packe
     const known = await run({ url: "/hop", kind: "xss" }, 6, { scope });
     assert.match(known.v.reason, /request budget too low for the xss probes: each request to \/hop costs 2 .*they need 8 requests and 6 are left/);
     assert.equal(known.sent, 0, "refused before any request");
+    // A stored value read back on another page (detail.readUrl): those reads are counted with the probes.
+    const need = INJECTION_KIND_COST.template * 2 + INJECTION_READ_COST.template!;
+    const short = await run({ url: "/hop", kind: "template", readUrl: "/shown" }, need - 1, { scope });
+    assert.match(short.v.reason, new RegExp(`request budget too low for the template probes: .*they need ${need} requests, the ${INJECTION_READ_COST.template} reads of /shown included, and ${need - 1} are left`));
+    assert.equal(short.sent, 0);
+    const enough = await run({ url: "/hop", kind: "template", readUrl: "/shown" }, need, { scope });
+    assert.doesNotMatch(enough.v.reason, /budget too low/);
+    assert.ok(enough.sent <= need, `the family and its reads stay within what was left (${enough.sent} sent)`);
     // The reflection probes alone, packed by the loop: the route is measured first, and they are sent only if they fit.
     const few = await run({ url: "/hop" }, 20, { held: ["xss", "template"] });
     assert.ok(few.sent <= 20, `packed families stay within what was left (${few.sent} sent)`);

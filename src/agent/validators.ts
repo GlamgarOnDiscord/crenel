@@ -1335,7 +1335,9 @@ const exploreInjectionValidator: Validator = {
       const why = `each request to ${pathOnly(url0)} costs ${hop} (its answer redirects, and every hop followed is a request)`;
       if (kind) {
         const cost = INJECTION_KIND_COST[kind] + (kind === "sql" && d.timing === true ? INJECTION_TIMING_COST : 0);
-        if (cost > room) return no(`request budget too low for the ${kind} probes: ${why}, so they need ${cost * hop} requests and ${left} are left`);
+        // A stored value is read back after each probe, on another route: at what that one was seen to cost, else one.
+        const reads = readAt ? INJECTION_READ_COST[kind] ?? 0 : 0, need = cost * hop + reads * (readAt ? hopSeen.get(env.scope)?.get(`GET ${pathOnly(readAt).split("?")[0]}`) ?? 1 : 1);
+        if (need > left) return no(`request budget too low for the ${kind} probes: ${why}, so they need ${need} requests${reads ? `, the ${reads} reads of ${pathOnly(readAt!)} included,` : ""} and ${left} are left`);
       } else {
         const fit = familiesWithin(room, d.timing === true, where === "cookie" ? ["xss"] : []), was: readonly InjectionKind[] = held ?? INJECTION_KINDS;
         if (was.length !== fit.length || was.some((k) => !fit.includes(k))) { held = fit; hopNote = hop > 1 ? `: ${why}` : ""; describe(); }
