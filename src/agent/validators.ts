@@ -50,6 +50,7 @@ import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } fro
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { writeLikeBrowser } from "./formtoken.js";
 import { linkedPages, shownOn } from "./published.js";
+import { forgeCookies, forgeOracle, type ForgedCookie } from "./sessionforge.js";
 import { looksHtml } from "./pageview.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
@@ -2698,6 +2699,65 @@ const exploreJwtForgeValidator: Validator = {
   },
 };
 
+/* explore.session-forge: a session cookie that names its account where the client can rewrite it. Nothing comes
+   from the model but the page. The validator takes the attacker's own cookie, writes the victim's name in place of
+   the attacker's in the one cookie that carries it readable, and reads the page: it must be the victim's page, while
+   the attacker's own read, a visitor's and the same cookie with a name that cannot exist are not. Reads only. */
+const exploreSessionForgeValidator: Validator = {
+  class: "explore.session-forge",
+  name: "forged session cookie (the other account's name in the attacker's own cookie, with a nobody control)",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; as?: unknown; victim?: unknown };
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    const attacker = parseActor(d.as) ?? "a";
+    if (attacker === "anon") return no('need detail.as: the declared account whose cookie is rewritten ("a", "b" or "c")');
+    if (d.victim !== undefined && !parseActor(d.victim)) return no('detail.victim names a declared account ("a", "b" or "c"), not a user of the application');
+    // Named, or the other of A and B. A third account has no other: its victim is named.
+    const victim = parseActor(d.victim) ?? (attacker === "a" ? "b" : attacker === "b" ? "a" : undefined);
+    if (!victim) return no(`with as "${attacker}", name the victim: detail.victim is a declared account ("a", "b" or "c")`);
+    if (victim === "anon" || victim === attacker) return no("need two declared accounts: the one whose cookie is rewritten (as) and the one it is made to name (victim)");
+    if (typeof d.url !== "string") return no("need detail.url: a page that shows the signed-in account its own data");
+    const url = resolveExploreUrl(d.url, env.stagingUrl);
+    if (!url) return no("not an http(s) URL");
+    if (!env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the page is read only on the declared stagingUrl's origin");
+    const A = attacker.toUpperCase(), B = victim.toUpperCase();
+    const accounts = ((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { login?: LoginSpec; token?: string }> | undefined;
+    await ensureSessions(accounts, env.scope, env.stagingUrl);
+    const own = sessionCookie(accounts?.[attacker], Date.now(), url, env.stagingUrl);
+    if (!own) return no(`account ${A}'s session is not a cookie: there is none to rewrite (a signed token is explore.jwt-forge's)`);
+    if (!sessionCookie(accounts?.[victim], Date.now(), url, env.stagingUrl)) return no(`account ${B}'s session is not a cookie: its own page cannot be read to compare`);
+    // What each account is known by: its login name, then its ids. A name is first tried against the one in the
+    // same place (login name for login name), then against the others; each way to write it is tried, four at most.
+    const names = (x: Actor): string[] => { const spec = accounts?.[x]?.login, u = spec?.usernameEnv ? process.env[spec.usernameEnv] : spec?.username; return [...new Set([...(u ? [u] : []), ...actorIds(env.options, x)])]; };
+    const from = names(attacker), to = names(victim);
+    const pairs = [...from.flatMap((f, i) => (to[i] !== undefined ? [[f, to[i]!] as const] : [])), ...from.flatMap((f, i) => to.filter((_, k) => k !== i).map((t) => [f, t] as const))].filter(([f, t]) => f !== t);
+    const ways: { forged: ForgedCookie; from: string; to: string }[] = [];
+    for (const [f, t] of pairs) for (const forged of forgeCookies(own, f, t)) if (!ways.some((w) => w.forged.header === forged.header)) ways.push({ forged, from: f, to: t });
+    if (!ways.length) return no(`no cookie of account ${A} carries its name or id readable (as it is, URL-encoded or base64): there is nothing to rewrite. A cookie that is only a random identifier is not forged this way`);
+    const page = (r: SafeResponse) => `${r.status} ${r.headers.get("location") ?? ""}\n${r.body}`;
+    const withCookie = (cookie?: string) => sendAs({ url }, "anon", env, url, cookie ? { cookie } : undefined, false);
+    const attackerRes = await sendAs({ url }, attacker, env, url, undefined, false), victimRes = await sendAs({ url }, victim, env, url, undefined, false);
+    const visitorRes = await withCookie(), victimAgain = await sendAs({ url }, victim, env, url, undefined, false);
+    const how = (f: ForgedCookie) => (f.coding === "plain" ? "as it is" : `as ${f.coding}`);
+    let first: ClaimVerdict | undefined;
+    for (const w of ways.slice(0, 4)) {
+      // The control is written the same way, in the same cookie, with a name that cannot exist.
+      const nobody = forgeCookies(own, w.from, /^\d+$/.test(w.from) ? `9${randomBytes(4).readUInt32BE(0)}` : `crenel-nobody-${randomBytes(4).toString("hex")}`).find((n) => n.index === w.forged.index && n.coding === w.forged.coding);
+      if (!nobody) continue;
+      const forgedRes = await withCookie(w.forged.header), nobodyRes = await withCookie(nobody.header);
+      const o = forgeOracle({ attacker: page(attackerRes), victim: page(victimRes), victimAgain: page(victimAgain), visitor: page(visitorRes), forged: page(forgedRes), nobody: page(nobodyRes), marker: actorMarker(env.options, victim), written: w.to, replaced: w.from });
+      const evidence: Evidence = {
+        request: `GET ${pathOnly(url)} | cookie: account ${A}'s own, with account ${B}'s name in place of its own in "${w.forged.cookie}" (read ${how(w.forged)})`,
+        response: `HTTP ${forgedRes.status}\n${excerpt(forgedRes.body)}`, sha256: sha(forgedRes.body),
+        control: `the same cookie with a name that cannot exist -> HTTP ${nobodyRes.status}; no cookie -> HTTP ${visitorRes.status}; account ${A}'s own cookie -> HTTP ${attackerRes.status}; account ${B}'s own -> HTTP ${victimRes.status}, sha256 ${sha(victimRes.body).slice(0, 12)}`,
+      };
+      if (o.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `forged session cookie at ${pathOnly(url)}: ${o.reason}. The cookie "${w.forged.cookie}" names its account where the client can rewrite it (${how(w.forged)}), and the server follows it without a signature`, evidence, ceiling: "critical" };
+      first ??= no(`${pathOnly(url)}: ${o.reason}`, evidence);
+    }
+    return first ?? no("no control could be written for the rewritten cookie");
+  },
+};
+
 // Flag capture: the model reached a CTF flag through a vulnerability and submits the
 // request that retrieved it. We replay that request and confirm a flag-format token
 // is in the real response (and was not one we sent): the capture is the exploitation
@@ -3025,7 +3085,7 @@ const exploreWeakCredentialValidator: Validator = {
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator, exploreFixationValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreSessionForgeValidator, exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator, exploreFixationValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 
