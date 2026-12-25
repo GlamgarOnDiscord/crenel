@@ -100,11 +100,12 @@ const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const RISKY_PATH = /\/(log[-_]?out|sign[-_]?out|log[-_]?off|delete|destroy|remove|reset|unsubscribe|revoke|deactivate|cancel|purge|drop)(\/|$|\?)/i;
 /** Whether an address reads as one of those routes. The path is judged decoded, as a router reads it, one escape at
  *  a time: an escape that is no character (a probe meant for the server's decoder) is left as it is and the rest is
- *  still judged. What is no address at all is taken for one. */
+ *  still judged. A backslash separates segments as a slash does, since some servers read it so. What is no address
+ *  at all is taken for one. */
 export function actingPath(url: string): boolean {
   let path: string;
   try { path = new URL(url).pathname; } catch { return true; }
-  return RISKY_PATH.test(path.replace(/%([0-7][0-9a-f])/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))));
+  return RISKY_PATH.test(path.replace(/%([0-7][0-9a-f])/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))).replace(/\\/g, "/"));
 }
 
 function hostOf(url: string): string | null {
