@@ -144,9 +144,11 @@ is dropped, and the claim is judged as if the owner had none.
 
 **A marker the application publishes.** A read with no token is told from
 public content by the owner's marker, so the marker must be the owner's alone.
-When a staging URL is configured, before `explore.cross-actor` proves an
-anonymous read it reads the page at that URL without a token and, if it is
-HTML, the pages of the same origin it links to (twelve at most). If one of them
+When a staging URL is configured, before `explore.cross-actor` proves a read
+with no token (claimed for a visitor, or for an account whose read a visitor
+repeats) it reads the page at that URL without a token and, if it is HTML, the
+pages of the same origin it links to (twelve at most), each with the cookies the
+first page set for it. If one of them
 shows the marker, the application publishes it (a post on a public wall, a
 public profile): the claim stays a lead that names the page, whether the claimed
 address is that page or another route to the same data. It also stays a lead

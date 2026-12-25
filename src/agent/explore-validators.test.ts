@@ -1256,8 +1256,8 @@ test("cross-actor: a marker the application shows to any visitor through its own
   // A public wall: the entry page redirects to /wall, which links each member's page; a member's page and its JSON
   // twin show that member's posts to everyone. /private/6 is B's too, and nothing public leads to its marker.
   // `mode` changes what the entry leads to: a page too long to be read whole, a link that answers from another
-  // origin, or an entry that is JSON with a link-shaped string in it.
-  let mode: "wall" | "long" | "away" | "json" = "wall";
+  // origin, an entry that is JSON with a link-shaped string in it, or a page shown only to a visitor the entry greeted.
+  let mode: "wall" | "long" | "away" | "json" | "greeted" = "wall";
   const other = createServer((_req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<p>secret_of_bob_mk</p>"); });
   await new Promise<void>((r) => other.listen(0, "127.0.0.1", r));
   const elsewhere = `http://127.0.0.1:${(other.address() as AddressInfo).port}`;
@@ -1265,7 +1265,9 @@ test("cross-actor: a marker the application shows to any visitor through its own
     const u = new URL(req.url!, "http://x");
     const send = (s: number, type: string, b: string, h: Record<string, string> = {}) => { res.writeHead(s, { "content-type": type, ...h }); res.end(b); };
     const html = (b: string) => send(200, "text/html", `<!doctype html><html><body>${b}</body></html>`);
+    if (u.pathname === "/" && mode === "greeted") return send(200, "text/html", `<!doctype html><html><body><a href="/members">members</a></body></html>`, { "set-cookie": "greeted=1; Path=/" });
     if (u.pathname === "/") return mode === "json" ? send(200, "application/json", JSON.stringify({ menu: `<a href="/shown">shown</a>` })) : send(302, "text/html", "", { location: "/wall" });
+    if (u.pathname === "/members") return html(/(?:^|;\s*)greeted=1(?:;|$)/.test(req.headers.cookie ?? "") ? "<p>secret_of_bob_mk</p>" : "<p>start at the home page</p>");
     if (u.pathname === "/wall" && mode === "long") return html(`<a href="/long">a long page</a>`);
     if (u.pathname === "/wall" && mode === "away") return html(`<a href="/go">moved</a>`);
     if (u.pathname === "/wall") return html(`<h1>Wall</h1><a href="/about">About</a> <a href="https://elsewhere.invalid/x">Elsewhere</a> <a href="/wall/bob">bob</a> <a href="/wall/ana">ana</a>`);
@@ -1314,6 +1316,11 @@ test("cross-actor: a marker the application shows to any visitor through its own
     mode = "json";
     const json = await priv();
     assert.equal(json.state, "proven", json.reason);
+    // A page the application shows only to a visitor its entry page greeted with a cookie is still one it publishes.
+    mode = "greeted";
+    const greeted = await priv();
+    assert.equal(greeted.state, "unproven", greeted.reason);
+    assert.match(greeted.reason, /B's marker is shown to any visitor at \/members/);
   } finally { srv.close(); other.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

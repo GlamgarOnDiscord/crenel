@@ -951,14 +951,15 @@ const pathOnly = (url: string) => { try { const u = new URL(url); return u.pathn
  * staging URL, or a page of its origin that one links to. Read without a token, a few pages at most. `at` names the
  * page that shows it. `unread` names one that could not be read whole (cut, or the connection closed early): the
  * marker was not seen, and neither was the page. A page that answers from another origin is not the application's.
+ * A linked page is asked with the cookies the entry page set for it, as the visitor's browser would ask.
  */
 async function shownToVisitors(marker: string, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor">): Promise<{ at?: string; unread?: string }> {
   if (!env.stagingUrl) return {};
   const origin = new URL(env.stagingUrl).origin;
-  const read = async (url: string) => {
+  const read = async (url: string, cookie = "") => {
     try {
-      const r = await sendAs({ url }, "anon", env, url), at = r.url || url;
-      return ok2xx(r.status) && new URL(at).origin === origin ? { url: at, body: r.body, html: looksHtml(r.body, r.headers.get("content-type")), whole: !r.truncated && !r.short } : undefined;
+      const r = await sendAs({ url }, "anon", env, url, cookie ? { cookie } : undefined), at = r.url || url;
+      return ok2xx(r.status) && new URL(at).origin === origin ? { url: at, body: r.body, html: looksHtml(r.body, r.headers.get("content-type")), whole: !r.truncated && !r.short, set: r.headers.getSetCookie() } : undefined;
     } catch { return undefined; }
   };
   const entry = await read(env.stagingUrl);
@@ -966,7 +967,7 @@ async function shownToVisitors(marker: string, env: Pick<ValidatorEnv, "scope" |
   if (shownOn(marker, [entry])) return { at: pathOnly(entry.url) };
   let unread = entry.whole ? undefined : pathOnly(entry.url);
   for (const u of entry.html ? linkedPages(entry.body, entry.url) : []) {
-    const page = await read(u);
+    const page = await read(u, cookieHeader(heldCookies(entry.set, entry.url, [u])));
     if (page && shownOn(marker, [page])) return { at: pathOnly(u) };
     if (page && !page.whole) unread ??= pathOnly(u);
   }
