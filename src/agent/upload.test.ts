@@ -1,0 +1,60 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { codeFile, markupFile, servedCandidates, serverKind, uploadOracle, type Served } from "./upload.js";
+
+const s = (status: number, body: string, contentType = "text/html", extra: Partial<Served> = {}): Served => ({ status, body, contentType, ...extra });
+const gone = s(404, "not found");
+
+test("upload: a file the server runs is executed; served as text, echoed, or matched by any address, it is not", () => {
+  const f = codeFile("php", "crtok", 1234, 5678);
+  assert.equal(f.expected, "crtok7006652x");
+  assert.equal(uploadOracle({ served: s(200, "crtok7006652x"), control: gone, expected: f.expected, source: f.source }).verdict, "executed");
+  assert.equal(uploadOracle({ served: s(200, f.content, "text/plain"), control: gone, expected: f.expected, source: f.source }).verdict, "lead", "served as written");
+  assert.equal(uploadOracle({ served: s(200, `crtok7006652x from 1234*5678`), control: gone, expected: f.expected, source: f.source }).verdict, "lead", "product and expression together");
+  assert.equal(uploadOracle({ served: s(200, "crtok7006652x"), control: s(200, "crtok7006652x"), expected: f.expected, source: f.source }).verdict, "lead", "any address answers it");
+  assert.equal(uploadOracle({ served: s(404, ""), control: gone, expected: f.expected, source: f.source }).verdict, "no");
+  assert.equal(uploadOracle({ served: s(200, "<h1>home</h1>"), control: gone, expected: f.expected, source: f.source }).verdict, "no");
+  assert.match(codeFile("jsp", "t", 2, 3).content, /<%= "t" \+ \(2\*3\) \+ "x" %>/);
+});
+
+test("upload: an .html file served as a page by the origin is active; a download, another type or a forbidding policy is not", () => {
+  const f = markupFile("crtok");
+  const page = (extra: Partial<Served> = {}, type = "text/html; charset=utf-8") => uploadOracle({ served: s(200, f.content, type, extra), control: gone, marker: f.marker });
+  assert.equal(page().verdict, "active");
+  assert.equal(page({}, "image/svg+xml").verdict, "active");
+  assert.equal(page({ disposition: 'attachment; filename="x.html"' }).verdict, "lead");
+  assert.equal(page({}, "application/octet-stream").verdict, "lead");
+  assert.equal(page({}, "image/png").verdict, "lead");
+  assert.equal(page({ csp: "default-src 'self'" }).verdict, "lead");
+  assert.equal(page({ csp: "sandbox" }).verdict, "lead");
+  assert.equal(page({ csp: "img-src *" }).verdict, "active", "a policy that says nothing of script forbids nothing");
+  // Escaped on the way: not the file as written.
+  assert.equal(uploadOracle({ served: s(200, "&lt;svg/onload=1&gt;crtok"), control: gone, marker: f.marker }).verdict, "no");
+  // A catch-all that echoes the address would carry the marker at any address.
+  assert.equal(uploadOracle({ served: s(200, f.content), control: s(200, f.content), marker: f.marker }).verdict, "lead");
+});
+
+test("serverKind: read from what the responses show, never guessed", () => {
+  assert.equal(serverKind({ poweredBy: "PHP/8.1.2" }), "php");
+  assert.equal(serverKind({ cookies: ["PHPSESSID"] }), "php");
+  assert.equal(serverKind({ cookies: ["JSESSIONID"] }), "jsp");
+  assert.equal(serverKind({ poweredBy: "ASP.NET" }), "aspx");
+  assert.equal(serverKind({ urls: ["/app/upload.jsp?x=1"] }), "jsp");
+  assert.equal(serverKind({ server: "nginx/1.25", cookies: ["sid"], urls: ["/upload", "/photos/a.png"] }), undefined);
+  assert.equal(serverKind({ urls: ["/docs/php-guide", "/x.phps"] }), undefined, "a word in a path is not an extension");
+});
+
+test("servedCandidates: the address that names the file, then what the page carries anew, then the folder named", () => {
+  const up = "http://t/account/avatar/3";
+  // The server keeps the name and says where.
+  assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: "saved to ../../store/files/cr1.html ok" } }), ["http://t/store/files/cr1.html"]);
+  assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: `{"path":"/files/cr1.html"}` } }), ["http://t/files/cr1.html"]);
+  // The server renames: the page read after the upload carries an address it did not carry before, with the extension kept.
+  const before = `<img src="/img/logo.png"><a href="/account">me</a>`, after = `<img src="/img/logo.png"><a href="/account">me</a><img src="uploads/avatars/9f3c.html"><a href="/account/avatar/delete/3">Remove</a>`;
+  assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: "" }, before, after, afterUrl: "http://t/account" }), ["http://t/uploads/avatars/9f3c.html", "http://t/account/avatar/delete/3"]);
+  // Nothing new and nothing named: only the folder the claim gives.
+  assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: "ok" }, before, after: before, afterUrl: "http://t/account", dir: "/uploads" }), ["http://t/uploads/cr1.html"]);
+  // Another origin is never a candidate.
+  assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: `<a href="https://cdn.example/cr1.html">x</a>` } }), []);
+  assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: "", location: "/files/77.html" } }), ["http://t/files/77.html"]);
+});

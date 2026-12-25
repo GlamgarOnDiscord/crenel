@@ -46,6 +46,7 @@ import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, holdSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle, routeId } from "./takeover.js";
+import { uploadOracle, servedCandidates, serverKind, markupFile, codeFile, CODE_KINDS, type Served } from "./upload.js";
 import { login, loginAttempt, loginShape, loginUrl, sessionHeaders, type LoginSpec, type Session } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
@@ -3316,7 +3317,94 @@ const exploreWeakCredentialValidator: Validator = {
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreSessionForgeValidator, exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreSignupPrivValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator, exploreFixationValidator];
+/* ---------------- explore.upload ---------------- */
+// Unrestricted file upload: a form stores a file where the application serves it. The model names the route, the
+// file field and, when the address of the stored file shows only on another page, that page. Every file is the
+// validator's own: an inert .html first, then, only where that one was taken and only in the language the
+// responses themselves show (or the claim names), a file that prints the product of two random numbers. Each is
+// looked for where the server says it is (the upload's answer, the page read before and after, the folder named),
+// read without a session first, and judged with an address next to it that names nothing. uploadOracle decides
+// (upload.ts). Writes to the staging origin only, active mode; the files stay and the result says where.
+const exploreUploadValidator: Validator = {
+  class: "explore.upload",
+  name: "file upload (a file of the validator's own, served as a page or run by the server, with a control)",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; field?: unknown; fields?: unknown; method?: unknown; as?: unknown; readUrl?: unknown; servedDir?: unknown; ext?: unknown };
+    const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence });
+    if (!env.scope.allowActiveTesting) return no("an upload stores a file: needs allowActiveTesting");
+    if (typeof d.url !== "string" || typeof d.field !== "string" || !d.field) return no("need detail.url (the route that takes the file) and detail.field (the name of the file field)");
+    const url = resolveExploreUrl(d.url, env.stagingUrl);
+    if (!url || !env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the upload goes only to the declared stagingUrl's origin");
+    const origin = new URL(url).origin;
+    const onOrigin = (x: unknown): string | null | undefined => { if (typeof x !== "string") return undefined; const u = resolveExploreUrl(x, env.stagingUrl); return u && new URL(u).origin === origin ? u : null; };
+    const readUrl = onOrigin(d.readUrl), dir = onOrigin(d.servedDir);
+    if (readUrl === null || dir === null) return no("detail.readUrl and detail.servedDir must be on the declared stagingUrl's origin");
+    const actor = parseActor(d.as);
+    const cred = actor && actor !== "anon" ? actorCred(env.options, actor) : undefined;
+    if (actor && actor !== "anon" && !cred) return no(`no session for account ${actor.toUpperCase()}`);
+    const method = typeof d.method === "string" && d.method.toUpperCase() === "PUT" ? "PUT" : "POST";
+    const fields = d.fields && typeof d.fields === "object" && !Array.isArray(d.fields) ? Object.entries(d.fields as Record<string, unknown>).map(([k, x]) => [k, String(x ?? "")] as const) : [];
+    const plain = (x: string) => x.replace(/["\r\n]/g, "");
+    const multipart = (name: string, type: string, content: string) => {
+      const b = `----crenel${randomBytes(12).toString("hex")}`;
+      const parts = fields.map(([k, x]) => `--${b}\r\nContent-Disposition: form-data; name="${plain(k)}"\r\n\r\n${x}\r\n`);
+      parts.push(`--${b}\r\nContent-Disposition: form-data; name="${plain(d.field as string)}"; filename="${name}"\r\nContent-Type: ${type}\r\n\r\n${content}\r\n--${b}--\r\n`);
+      return { body: parts.join(""), contentType: `multipart/form-data; boundary=${b}` };
+    };
+    const page = async () => (readUrl ? (await sendAs({ url: readUrl, method: "GET" }, actor, env, readUrl)).body : undefined);
+    const get = async (u: string, as: Actor | undefined): Promise<Served> => { const r = await sendAs({ url: u, method: "GET" }, as, env, u, undefined, false); return { status: r.status, body: r.body, contentType: r.headers.get("content-type") ?? "", disposition: r.headers.get("content-disposition"), csp: r.headers.get("content-security-policy") }; };
+    // What the responses show of the server's language. The name of the account's session cookie is one sign; its value is never read.
+    const cookieName = cred ? /^cookie\s+([^=;\s]+)=/.exec(cred)?.[1] : undefined;
+    const signs = { poweredBy: null as string | null, server: null as string | null, cookies: cookieName ? [cookieName] : [] as string[], urls: [url, ...(readUrl ? [readUrl] : [])] };
+    type Put = { verdict: "executed" | "active" | "lead" | "no"; reason: string; at?: string; status: number; declared: string; name: string };
+    // One file: sent, looked for, read with its control. The type a client declares is its own to choose: a server
+    // that did not take the file under its honest type is sent the same file once more as an image.
+    const put = async (file: { ext: string; type: string; content: string }, judge: (served: Served, control: Served) => ReturnType<typeof uploadOracle>, types: string[] = [file.type, "image/png"]): Promise<Put> => {
+      const name = `cr${randomBytes(6).toString("hex")}.${file.ext}`;
+      let last: Put = { verdict: "no", reason: "", status: 0, declared: file.type, name };
+      for (const declared of types) {
+        const before = await page();
+        const m = multipart(name, declared, file.content);
+        const res = await sendAs({ url, method, headers: { "content-type": m.contentType }, body: m.body }, actor, env, url, undefined, false);
+        signs.poweredBy ??= res.headers.get("x-powered-by"); signs.server ??= res.headers.get("server");
+        const after = await page();
+        const cands = servedCandidates({ name, uploadUrl: url, response: { body: res.body, location: res.headers.get("location") }, before, after, afterUrl: readUrl ?? undefined, dir: dir ?? undefined }).filter((u) => env.scope.isHostAllowed(u));
+        last = { verdict: "no", status: res.status, declared, name, reason: res.status >= 400 ? `the upload was refused (HTTP ${res.status})` : cands.length ? "none of the addresses the upload gave serves the file" : `the upload was answered HTTP ${res.status} and no address of the file was found: give detail.readUrl (a page that shows it afterwards) or detail.servedDir (the folder it is served from)` };
+        for (const at of cands) {
+          let who: Actor | undefined = "anon", served = await get(at, who);
+          if (!ok2xx(served.status) && actor && actor !== "anon") { who = actor; served = await get(at, who); }
+          const next = new URL(at); next.pathname = next.pathname.replace(/[^/]*$/, `crenel-nothing-${randomBytes(6).toString("hex")}.${file.ext}`);
+          const r = judge(served, await get(next.toString(), who));
+          if (r.verdict !== "no") { last = { ...r, at, status: res.status, declared, name }; break; }
+        }
+        if (last.verdict !== "no") break;
+      }
+      return last;
+    };
+    try {
+      const mf = markupFile(nonce("up"));
+      const m = await put(mf, (served, control) => uploadOracle({ served, control, marker: mf.marker }));
+      // A file that computes is sent only where the first one was taken, in one language: the one the claim names,
+      // else the one the responses show.
+      const kind = CODE_KINDS.find((k) => k === d.ext) ?? serverKind(signs);
+      const rnd = () => 1000 + (randomBytes(2).readUInt16BE(0) % 9000);
+      const cf = kind && m.status > 0 && m.status < 400 ? codeFile(kind, nonce("ux"), rnd(), rnd()) : undefined;
+      // Where the first file was found, the second goes the way that one was taken (its honest type, or as an image).
+      const c = cf ? await put(cf, (served, control) => uploadOracle({ served, control, expected: cf.expected, source: cf.source }), m.at ? [m.declared === mf.type ? cf.type : "image/png"] : undefined) : undefined;
+      const kept = [m, c].flatMap((x) => (x?.at ? [pathOnly(x.at)] : []));
+      const stays = kept.length ? `; ${kept.join(" and ")} stay${kept.length > 1 ? "" : "s"} on the server, in the place the upload fills: delete ${kept.length > 1 ? "them" : "it"}` : "";
+      const as = (x: Put, honest: string) => (x.declared !== honest ? `, declared as ${x.declared} (the type a client declares is its own to choose)` : "");
+      const by = actor && actor !== "anon" ? `account ${actor.toUpperCase()}` : "a caller with no session";
+      const evidence: Evidence = { request: `${method} ${pathOnly(url)} as ${actor && actor !== "anon" ? actor.toUpperCase() : "anon"}, multipart, file field "${d.field.slice(0, 60)}": ${m.name}${c ? `, then ${c.name}` : ""}`, response: `${m.name}: HTTP ${m.status}${m.at ? `, served at ${pathOnly(m.at)}` : ""}${c ? `\n${c.name}: HTTP ${c.status}${c.at ? `, served at ${pathOnly(c.at)}` : ""}` : ""}`, control: "for each file, an address next to it that names nothing is read the same way" };
+      if (c?.verdict === "executed") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Unrestricted file upload at ${pathOnly(url)}: the .${kind} file ${by} uploaded${as(c, cf!.type)} is run by the server at ${pathOnly(c.at!)}: ${c.reason}${stays}`, evidence, ceiling: "critical" };
+      const code = c ? `; the .${kind} file was not shown to run (${c.reason})` : kind ? "" : "; no server-side language shows in the responses, so no file that computes was sent (detail.ext names one: php, jsp, aspx)";
+      if (m.verdict === "active") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Unrestricted file upload at ${pathOnly(url)}: the .html file ${by} uploaded${as(m, mf.type)} is served as a page at ${pathOnly(m.at!)}: ${m.reason}${code}${stays}`, evidence, ceiling: "high" };
+      return no(`${m.reason}${code}${stays}`, evidence);
+    } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+  },
+};
+
+export const GENERIC_VALIDATORS: Validator[] = [exploreUploadValidator, exploreSessionForgeValidator, exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreSignupPrivValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator, exploreFixationValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 
