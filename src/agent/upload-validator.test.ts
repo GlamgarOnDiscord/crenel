@@ -37,6 +37,8 @@ async function withUploads(fn: (env: ValidatorEnv, app: { files: Map<string, { t
         if (u.pathname === "/gallery" && field === "photo") { if (!declared.startsWith("image/")) return send(415, "images only"); files.set(`/media/${name}`, { type: ext === "html" ? "text/html" : "text/plain", body }); return send(200, `ok: media/${name}`); }
         if (u.pathname === "/vault" && field === "file") { files.set(`vault:${name}`, { type: "none", body }); return send(200, "<p>Thank you.</p>"); }
         if (u.pathname === "/shell" && field === "file") return send(200, `<p>received ${name}</p>`);
+        // Files only a signed-in account reads: anybody else gets the login page, with a 200.
+        if (u.pathname === "/private" && field === "file") { files.set(`/priv/${name}`, { type: "members", body }); return send(200, `<a href="/priv/${name}">${name}</a>`); }
         return send(404, "nope");
       }
       if (u.pathname === "/me") return who ? send(200, `<h1>Me</h1><img src="/img/logo.png">${avatar ? `<img src="${avatar.slice(1)}">` : ""}<form action="/avatar" method="post" enctype="multipart/form-data"><input type="file" name="avatar"></form>`) : send(302, "", { location: "/login" });
@@ -45,6 +47,7 @@ async function withUploads(fn: (env: ValidatorEnv, app: { files: Map<string, { t
       const f = files.get(u.pathname);
       if (!f) return send(404, "not found");
       if (f.type === "run") return send(200, run(f.body));
+      if (f.type === "members") return who ? send(200, f.body) : send(200, "<h1>Sign in</h1><form action=/login method=post></form>");
       if (f.type === "download") return send(200, f.body, { "content-type": "text/html", "content-disposition": `attachment; filename="x"` });
       return send(200, f.body, { "content-type": f.type });
     });
@@ -66,6 +69,9 @@ test("upload: a renamed file found on the page read after the upload is proven e
     assert.match(v.reason, /stay on the server/);
     assert.equal(v.ceiling, "critical");
     assert.equal(app.posts.length, 2, "one .html, one .php, each sent once");
+    // The answer that decided is kept: its body, capped, and its hash.
+    assert.match(v.evidence?.response ?? "", /GET \/uploads\/avatars\/\w+\.php -> HTTP 200 \(text\/html\)\ncr\w+\d+x/);
+    assert.match(v.evidence?.sha256 ?? "", /^[0-9a-f]{64}$/);
     assert.ok(app.posts.every((p) => !p.includes("image/png")), "the honest type was enough");
   });
 });
@@ -77,7 +83,7 @@ test("upload: with no sign of a server-side language only the .html is sent; ser
     assert.match(g.reason, /the \.html file account A uploaded, declared as image\/png \(the type a client declares is its own to choose\) is served as a page at \/media\/cr\w+\.html/);
     assert.match(g.reason, /no server-side language shows in the responses/);
     assert.equal(g.ceiling, "high");
-    assert.equal(app.posts.filter((p) => p.startsWith("/gallery")).length, 2, "refused as text/html, taken as image/png, and nothing else sent");
+    assert.deepEqual(app.posts.filter((p) => p.startsWith("/gallery")).map((p) => p.split(" ")[2]), ["text/html", "image/png"], "sent under its honest type first, then as an image, and nothing else");
     const dl = await validateClaim(claim({ url: "/docs", field: "doc", as: "a" }), env);
     assert.equal(dl.state, "unproven", dl.reason);
     assert.match(dl.reason, /as a download \(Content-Disposition: attachment\)/);
@@ -85,6 +91,10 @@ test("upload: with no sign of a server-side language only the .html is sent; ser
     const named = await validateClaim(claim({ url: "/gallery", field: "photo", as: "a", ext: "php" }), env);
     assert.equal(named.state, "proven", named.reason);
     assert.match(named.reason, /the \.php file was not shown to run \(the file is stored and served as it was written/);
+    // A file only an account reads: the address answers a visitor 200 with the login page, and is read again as the account.
+    const priv = await validateClaim(claim({ url: "/private", field: "file", as: "a" }), env);
+    assert.equal(priv.state, "proven", priv.reason);
+    assert.match(priv.reason, /served as a page at \/priv\/cr\w+\.html/);
   });
 });
 
@@ -94,7 +104,14 @@ test("upload: a file kept outside what is served, an application that echoes eve
     assert.equal(vault.state, "unproven", vault.reason);
     assert.match(vault.reason, /none of the addresses the upload gave serves the file/);
     const blind = await validateClaim(claim({ url: "/vault", field: "file", as: "a" }), env);
+    assert.equal(blind.state, "unproven", blind.reason);
     assert.match(blind.reason, /no address of the file was found: give detail\.readUrl/);
+    // A language named, and a first file never found: no file that computes is left in a store nothing was read back from.
+    const before = app.posts.length;
+    const kept = await validateClaim(claim({ url: "/vault", field: "file", as: "a", ext: "php" }), env);
+    assert.equal(kept.state, "unproven", kept.reason);
+    assert.match(kept.reason, /the first file was not found served, so no file that computes was sent/);
+    assert.ok(app.posts.slice(before).every((p) => / cr\w+\.html /.test(p)), "only the inert file was sent");
     // Every address under /shell answers with a page naming it: the file's own name comes back at any address, never its markup.
     const shell = await validateClaim(claim({ url: "/shell", field: "file", as: "a", servedDir: "/shell/" }), env);
     assert.equal(shell.state, "unproven", shell.reason);
@@ -102,11 +119,16 @@ test("upload: a file kept outside what is served, an application that echoes eve
     assert.equal(anon.state, "unproven", anon.reason);
     assert.equal(app.files.size >= 1, true);
     const off = await validateClaim(claim({ url: "http://127.0.0.1:1/avatar", field: "avatar", as: "a" }), env);
+    assert.equal(off.state, "unproven", off.reason);
     assert.match(off.reason, /only to the declared stagingUrl's origin/);
-    assert.match((await validateClaim(claim({ url: "/avatar", as: "a" }), env)).reason, /need detail\.url .* and detail\.field/);
+    const bare = await validateClaim(claim({ url: "/avatar", as: "a" }), env);
+    assert.equal(bare.state, "unproven", bare.reason);
+    assert.match(bare.reason, /need detail\.url .* and detail\.field/);
   });
   await withUploads(async (env, app) => {
-    assert.match((await validateClaim(claim({ url: "/avatar", field: "avatar", as: "a", readUrl: "/me" }), env)).reason, /needs allowActiveTesting/);
+    const passive = await validateClaim(claim({ url: "/avatar", field: "avatar", as: "a", readUrl: "/me" }), env);
+    assert.equal(passive.state, "unproven", passive.reason);
+    assert.match(passive.reason, /needs allowActiveTesting/);
     assert.equal(app.posts.length, 0);
   }, false);
 });

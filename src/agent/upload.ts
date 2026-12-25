@@ -13,6 +13,7 @@
 // the same (an application that answers every address with a page that echoes it
 // would). Mechanism only, no target names. Pure, so it is tested without a network.
 
+import { actingPath } from "./gate.js";
 import { cspForbidsInline } from "./inject.js";
 
 export interface Served { status: number; body: string; contentType: string; disposition?: string | null; csp?: string | null }
@@ -50,13 +51,15 @@ export function serverKind(signs: { poweredBy?: string | null; server?: string |
 
 /**
  * Where the file may be served: the addresses that name it in the upload's answer or in the page read after it, then
- * the addresses that page carries and did not carry before (a server that renames what it stores), then the folder the
- * claim names. Same origin as the upload only, the file's own extension first, a handful at most.
+ * what that page carries and did not carry before (a server that renames what it stores), then the folder the claim
+ * names. Of what is new on the page, only what a browser reads by itself when it shows it (a `src`) and a link that
+ * ends with the file's own extension: a new link is as often the action that removes the file, and it is not followed.
+ * No address that reads as an action is a candidate. Same origin as the upload only, a handful at most.
  */
 export function servedCandidates(input: { name: string; uploadUrl: string; response: { body: string; location?: string | null }; before?: string; after?: string; afterUrl?: string; dir?: string }): string[] {
   const origin = new URL(input.uploadUrl).origin, ext = input.name.slice(input.name.lastIndexOf("."));
   const out: string[] = [];
-  const add = (raw: string, base: string) => { try { const u = new URL(raw.replace(/&amp;/g, "&"), base); u.hash = ""; if (u.origin === origin && !out.includes(u.toString())) out.push(u.toString()); } catch { /* not an address */ } };
+  const add = (raw: string, base: string) => { try { const u = new URL(raw.replace(/&amp;/g, "&"), base); u.hash = ""; if (u.origin === origin && !actingPath(u.toString()) && !out.includes(u.toString())) out.push(u.toString()); } catch { /* not an address */ } };
   // An address is what stands in an attribute, or a run of path characters around the name.
   const addresses = (text: string): string[] => [...text.matchAll(/(?:href|src|action|data-[\w-]+|content|value)\s*=\s*["']([^"'<>\s]{1,400})["']/gi)].map((m) => m[1] ?? "")
     .concat([...text.matchAll(/[A-Za-z0-9_.~%:/\\-]{0,300}/g)].map((m) => m[0]).filter((x) => x.includes("/") || x.includes(".")));
@@ -66,10 +69,12 @@ export function servedCandidates(input: { name: string; uploadUrl: string; respo
   if (input.after !== undefined) {
     const base = input.afterUrl ?? input.uploadUrl;
     named(input.after, base);
-    const had = new Set(input.before === undefined ? [] : [...input.before.matchAll(/(?:href|src)\s*=\s*["']([^"'<>\s]{1,400})["']/gi)].map((m) => m[1]));
-    const fresh = input.before === undefined ? [] : [...input.after.matchAll(/(?:href|src)\s*=\s*["']([^"'<>\s]{1,400})["']/gi)].map((m) => m[1] ?? "").filter((x) => x && !had.has(x) && !/^(?:#|javascript:|mailto:|data:)/i.test(x));
-    for (const x of fresh.filter((x) => x.split(/[?#]/)[0]!.toLowerCase().endsWith(ext))) add(x, base);
-    for (const x of fresh) add(x, base);
+    const attrs = (text: string) => [...text.matchAll(/\b(href|src)\s*=\s*["']([^"'<>\s]{1,400})["']/gi)].map((m) => ({ attr: m[1]!.toLowerCase(), at: m[2] ?? "" }));
+    const had = new Set(input.before === undefined ? [] : attrs(input.before).map((x) => x.at));
+    const fresh = input.before === undefined ? [] : attrs(input.after).filter((x) => x.at && !had.has(x.at) && !/^(?:#|javascript:|mailto:|data:)/i.test(x.at));
+    const sameExt = (x: string) => x.split(/[?#]/)[0]!.toLowerCase().endsWith(ext);
+    for (const x of fresh.filter((x) => sameExt(x.at))) add(x.at, base);
+    for (const x of fresh.filter((x) => x.attr === "src")) add(x.at, base);
   }
   if (input.dir) add(input.name, new URL(input.dir.endsWith("/") ? input.dir : `${input.dir}/`, input.uploadUrl).toString());
   return out.slice(0, 4);

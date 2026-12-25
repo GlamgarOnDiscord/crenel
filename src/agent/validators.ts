@@ -3323,8 +3323,10 @@ const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 // validator's own: an inert .html first, then, only where that one was taken and only in the language the
 // responses themselves show (or the claim names), a file that prints the product of two random numbers. Each is
 // looked for where the server says it is (the upload's answer, the page read before and after, the folder named),
-// read without a session first, and judged with an address next to it that names nothing. uploadOracle decides
-// (upload.ts). Writes to the staging origin only, active mode; the files stay and the result says where.
+// read without a session first then as the account, and, where its own content came back, judged with an address
+// next to it that names nothing. uploadOracle decides (upload.ts). Writes to the staging origin only, active mode;
+// the files stay and the result says where. At most 36 requests: for a file and a declared type, the page twice,
+// the upload, four addresses read twice and one control; two types for the first file, one for the second.
 const exploreUploadValidator: Validator = {
   class: "explore.upload",
   name: "file upload (a file of the validator's own, served as a page or run by the server, with a control)",
@@ -3352,14 +3354,16 @@ const exploreUploadValidator: Validator = {
       return { body: parts.join(""), contentType: `multipart/form-data; boundary=${b}` };
     };
     const page = async () => (readUrl ? (await sendAs({ url: readUrl, method: "GET" }, actor, env, readUrl)).body : undefined);
-    const get = async (u: string, as: Actor | undefined): Promise<Served> => { const r = await sendAs({ url: u, method: "GET" }, as, env, u, undefined, false); return { status: r.status, body: r.body, contentType: r.headers.get("content-type") ?? "", disposition: r.headers.get("content-disposition"), csp: r.headers.get("content-security-policy") }; };
+    const get = async (u: string, as: Actor | undefined): Promise<Served> => { const r = await sendAs({ url: u, method: "GET" }, as, env, u, undefined, false); signs.poweredBy ??= r.headers.get("x-powered-by"); signs.server ??= r.headers.get("server"); return { status: r.status, body: r.body, contentType: r.headers.get("content-type") ?? "", disposition: r.headers.get("content-disposition"), csp: r.headers.get("content-security-policy") }; };
     // What the responses show of the server's language. The name of the account's session cookie is one sign; its value is never read.
     const cookieName = cred ? /^cookie\s+([^=;\s]+)=/.exec(cred)?.[1] : undefined;
     const signs = { poweredBy: null as string | null, server: null as string | null, cookies: cookieName ? [cookieName] : [] as string[], urls: [url, ...(readUrl ? [readUrl] : [])] };
-    type Put = { verdict: "executed" | "active" | "lead" | "no"; reason: string; at?: string; status: number; declared: string; name: string };
+    type Put = { verdict: "executed" | "active" | "lead" | "no"; reason: string; at?: string; status: number; declared: string; name: string; served?: Served };
     // One file: sent, looked for, read with its control. The type a client declares is its own to choose: a server
     // that did not take the file under its honest type is sent the same file once more as an image.
-    const put = async (file: { ext: string; type: string; content: string }, judge: (served: Served, control: Served) => ReturnType<typeof uploadOracle>, types: string[] = [file.type, "image/png"]): Promise<Put> => {
+    // An address is read without a session, then as the account where that showed nothing of the file (a login page
+    // answers 200 too); the control is read only where the file's own content came back.
+    const put = async (file: { ext: string; type: string; content: string }, carries: (body: string) => boolean, judge: (served: Served, control: Served) => ReturnType<typeof uploadOracle>, types: string[] = [file.type, "image/png"]): Promise<Put> => {
       const name = `cr${randomBytes(6).toString("hex")}.${file.ext}`;
       let last: Put = { verdict: "no", reason: "", status: 0, declared: file.type, name };
       for (const declared of types) {
@@ -3371,11 +3375,14 @@ const exploreUploadValidator: Validator = {
         const cands = servedCandidates({ name, uploadUrl: url, response: { body: res.body, location: res.headers.get("location") }, before, after, afterUrl: readUrl ?? undefined, dir: dir ?? undefined }).filter((u) => env.scope.isHostAllowed(u));
         last = { verdict: "no", status: res.status, declared, name, reason: res.status >= 400 ? `the upload was refused (HTTP ${res.status})` : cands.length ? "none of the addresses the upload gave serves the file" : `the upload was answered HTTP ${res.status} and no address of the file was found: give detail.readUrl (a page that shows it afterwards) or detail.servedDir (the folder it is served from)` };
         for (const at of cands) {
-          let who: Actor | undefined = "anon", served = await get(at, who);
-          if (!ok2xx(served.status) && actor && actor !== "anon") { who = actor; served = await get(at, who); }
-          const next = new URL(at); next.pathname = next.pathname.replace(/[^/]*$/, `crenel-nothing-${randomBytes(6).toString("hex")}.${file.ext}`);
-          const r = judge(served, await get(next.toString(), who));
-          if (r.verdict !== "no") { last = { ...r, at, status: res.status, declared, name }; break; }
+          for (const who of ["anon", ...(actor && actor !== "anon" ? [actor] : [])] as Actor[]) {
+            const served = await get(at, who);
+            if (!ok2xx(served.status) || !carries(served.body)) continue;
+            const next = new URL(at); next.pathname = next.pathname.replace(/[^/]*$/, `crenel-nothing-${randomBytes(6).toString("hex")}.${file.ext}`);
+            const r = judge(served, await get(next.toString(), who));
+            if (r.verdict !== "no") { last = { ...r, at, status: res.status, declared, name, served }; break; }
+          }
+          if (last.verdict !== "no") break;
         }
         if (last.verdict !== "no") break;
       }
@@ -3383,21 +3390,25 @@ const exploreUploadValidator: Validator = {
     };
     try {
       const mf = markupFile(nonce("up"));
-      const m = await put(mf, (served, control) => uploadOracle({ served, control, marker: mf.marker }));
-      // A file that computes is sent only where the first one was taken, in one language: the one the claim names,
-      // else the one the responses show.
+      const m = await put(mf, (body) => body.includes(mf.marker), (served, control) => uploadOracle({ served, control, marker: mf.marker }));
+      // A file that computes is sent only where the first one was found served, in one language: the one the claim
+      // names, else the one the responses show. An upload merely answered 2xx is not enough: a file that computes is
+      // not left in a store nothing was read back from.
       const kind = CODE_KINDS.find((k) => k === d.ext) ?? serverKind(signs);
       const rnd = () => 1000 + (randomBytes(2).readUInt16BE(0) % 9000);
-      const cf = kind && m.status > 0 && m.status < 400 ? codeFile(kind, nonce("ux"), rnd(), rnd()) : undefined;
-      // Where the first file was found, the second goes the way that one was taken (its honest type, or as an image).
-      const c = cf ? await put(cf, (served, control) => uploadOracle({ served, control, expected: cf.expected, source: cf.source }), m.at ? [m.declared === mf.type ? cf.type : "image/png"] : undefined) : undefined;
+      const cf = kind && m.at ? codeFile(kind, nonce("ux"), rnd(), rnd()) : undefined;
+      // The second file goes the way the first was taken (its honest type, or as an image).
+      const c = cf ? await put(cf, (body) => body.includes(cf.expected) || body.includes(cf.source), (served, control) => uploadOracle({ served, control, expected: cf.expected, source: cf.source }), [m.declared === mf.type ? cf.type : "image/png"]) : undefined;
       const kept = [m, c].flatMap((x) => (x?.at ? [pathOnly(x.at)] : []));
       const stays = kept.length ? `; ${kept.join(" and ")} stay${kept.length > 1 ? "" : "s"} on the server, in the place the upload fills: delete ${kept.length > 1 ? "them" : "it"}` : "";
       const as = (x: Put, honest: string) => (x.declared !== honest ? `, declared as ${x.declared} (the type a client declares is its own to choose)` : "");
       const by = actor && actor !== "anon" ? `account ${actor.toUpperCase()}` : "a caller with no session";
-      const evidence: Evidence = { request: `${method} ${pathOnly(url)} as ${actor && actor !== "anon" ? actor.toUpperCase() : "anon"}, multipart, file field "${d.field.slice(0, 60)}": ${m.name}${c ? `, then ${c.name}` : ""}`, response: `${m.name}: HTTP ${m.status}${m.at ? `, served at ${pathOnly(m.at)}` : ""}${c ? `\n${c.name}: HTTP ${c.status}${c.at ? `, served at ${pathOnly(c.at)}` : ""}` : ""}`, control: "for each file, an address next to it that names nothing is read the same way" };
+      // The answer that decides: the file that ran, else the page served. Its body is kept, capped, with its hash.
+      const shown = (x: Put | undefined) => (x?.served ? `\nGET ${pathOnly(x.at!)} -> HTTP ${x.served.status} (${x.served.contentType.split(";")[0] || "no type"})\n${excerpt(x.served.body)}` : "");
+      const decisive = c?.verdict === "executed" ? c : m;
+      const evidence: Evidence = { request: `${method} ${pathOnly(url)} as ${actor && actor !== "anon" ? actor.toUpperCase() : "anon"}, multipart, file field "${d.field.slice(0, 60)}": ${m.name}${c ? `, then ${c.name}` : ""}`, response: `${m.name}: HTTP ${m.status}${m.at ? `, served at ${pathOnly(m.at)}` : ""}${c ? `\n${c.name}: HTTP ${c.status}${c.at ? `, served at ${pathOnly(c.at)}` : ""}` : ""}${shown(decisive)}`, ...(decisive.served ? { sha256: sha(decisive.served.body) } : {}), control: "for each file found, an address next to it that names nothing is read the same way" };
       if (c?.verdict === "executed") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Unrestricted file upload at ${pathOnly(url)}: the .${kind} file ${by} uploaded${as(c, cf!.type)} is run by the server at ${pathOnly(c.at!)}: ${c.reason}${stays}`, evidence, ceiling: "critical" };
-      const code = c ? `; the .${kind} file was not shown to run (${c.reason})` : kind ? "" : "; no server-side language shows in the responses, so no file that computes was sent (detail.ext names one: php, jsp, aspx)";
+      const code = c ? `; the .${kind} file was not shown to run (${c.reason})` : kind ? "; the first file was not found served, so no file that computes was sent" : "; no server-side language shows in the responses, so no file that computes was sent (detail.ext names one: php, jsp, aspx)";
       if (m.verdict === "active") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Unrestricted file upload at ${pathOnly(url)}: the .html file ${by} uploaded${as(m, mf.type)} is served as a page at ${pathOnly(m.at!)}: ${m.reason}${code}${stays}`, evidence, ceiling: "high" };
       return no(`${m.reason}${code}${stays}`, evidence);
     } catch (e) { return no(`request failed: ${(e as Error).message}`); }
