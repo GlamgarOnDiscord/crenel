@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
+import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, familiesWithin, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -2754,4 +2754,16 @@ test("one session per account: a proof that logs a declared account in does not 
     srv.close(); rmSync(dir, { recursive: true, force: true });
     for (const [k, v] of [["CRENEL_T_ONE_A", prev.a], ["CRENEL_T_ONE_B", prev.b]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
+});
+
+test("familiesWithin: each family whole or not at all, in the validator's order, within what is left", () => {
+  const sum = (ks: readonly (typeof INJECTION_KINDS)[number][]) => ks.reduce((n, k) => n + INJECTION_KIND_COST[k], 0);
+  assert.deepEqual(familiesWithin(3), []);
+  assert.deepEqual(familiesWithin(22), ["xss", "template", "command"]);
+  assert.deepEqual(familiesWithin(INJECTION_KIND_COST.sql), ["sql"]);
+  assert.deepEqual(familiesWithin(INJECTION_KIND_COST.sql + INJECTION_KIND_COST.xss), ["sql", "xss"]);
+  // The time-based probes go with the SQL family: asked for, they are reserved with it or the family is left out.
+  assert.deepEqual(familiesWithin(INJECTION_KIND_COST.sql, true), ["xss", "template", "command", "nosql"]);
+  for (let left = 0; left <= 120; left++) assert.ok(sum(familiesWithin(left)) <= left, `never more than the ${left} left`);
+  assert.deepEqual(familiesWithin(1000).slice().sort(), [...INJECTION_KINDS].sort());
 });
