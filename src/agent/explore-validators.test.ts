@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { createHmac } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
@@ -1322,6 +1323,70 @@ test("cross-actor: a marker the application shows to any visitor through its own
     assert.equal(greeted.state, "unproven", greeted.reason);
     assert.match(greeted.reason, /B's marker is shown to any visitor at \/members/);
   } finally { srv.close(); other.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("session-forge: a cookie that names its account unsigned is proven by the other account's page, a signed or a display cookie is not", async () => {
+  const b64 = (v: string) => Buffer.from(v, "utf8").toString("base64");
+  const sign = (name: string) => createHmac("sha256", "server-side-key").update(name).digest("hex").slice(0, 24);
+  const notes: Record<string, string> = { ana: "note-of-ana-3k", bob: "note-of-bob-7f" }, sids: Record<string, string> = { "sid-a-91c2": "ana", "sid-b-44e7": "bob" };
+  let n = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    const jar = Object.fromEntries((req.headers.cookie ?? "").split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="); return [c.slice(0, i), c.slice(i + 1)]; })) as Record<string, string>;
+    const html = (b: string) => { res.writeHead(200, { "content-type": "text/html" }); res.end(`<!doctype html><html><body>${b}</body></html>`); };
+    const login = () => { res.writeHead(302, { location: "/login" }); res.end(); };
+    const mine = (name: string) => `<p>${name} (you)</p><p>${notes[name] ?? "no notes yet"}</p>`;
+    // The name is read from an unsigned base64 JSON cookie, as it comes: any name is believed.
+    let trusted: string | undefined;
+    try { trusted = jar.vs ? (JSON.parse(Buffer.from(decodeURIComponent(jar.vs), "base64").toString("utf8")) as { username?: string }).username : undefined; } catch { trusted = undefined; }
+    if (u.pathname === "/me") return trusted ? html(mine(trusted)) : login();
+    if (u.pathname === "/clock/me") return trusted ? html(`<p>request ${++n}</p>${mine(trusted)}`) : login();
+    if (u.pathname === "/about") return trusted ? html("<p>about this site</p>") : login();
+    // The name is readable but signed: a name the signature does not match is no session.
+    if (u.pathname === "/signed/me") { const [name = "", sig = ""] = (jar.ss ?? "").split("."); return name && sig === sign(name) ? html(mine(name)) : login(); }
+    // The session is a random identifier; a second cookie only says what name to print.
+    if (u.pathname === "/display/me") { const who = sids[jar.sid ?? ""]; return who ? html(`<p>${jar.user ?? who} (you)</p><p>${notes[who]}</p>`) : login(); }
+    res.writeHead(404); res.end("nope");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-forge-"));
+  try {
+    const env = (cookie: (name: string) => string): ValidatorEnv => ({
+      scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }),
+      projectDir: dir, stagingUrl: base, checks: [],
+      options: { "authz-matrix": { accounts: { a: { cookie: cookie("ana"), id: "ana", marker: notes.ana }, b: { cookie: cookie("bob"), id: "bob", marker: notes.bob } } } },
+    });
+    const unsigned = env((name) => `theme=dark; vs=${encodeURIComponent(b64(JSON.stringify({ username: name })))}`);
+    const forge = (url: string, e: ValidatorEnv, extra: Record<string, unknown> = {}) => validateClaim(claim("explore.session-forge", { url, ...extra }), e);
+    // The whole page: A's cookie with B's name is served B's page, byte for byte.
+    const whole = await forge("/me", unsigned);
+    assert.equal(whole.state, "proven", whole.reason);
+    assert.match(whole.reason, /served the victim's page, byte for byte.*The cookie "vs" names its account.*\((?:URL-encoded, )?base64\)/);
+    assert.equal(whole.ceiling, "critical");
+    assert.doesNotMatch(JSON.stringify(whole), new RegExp(b64(JSON.stringify({ username: "bob" })).slice(0, 16)), "no cookie value is written in the verdict");
+    // The other way round, and a page that changes at every read: judged by the victim's marker.
+    assert.equal((await forge("/me", unsigned, { as: "b" })).state, "proven");
+    const moving = await forge("/clock/me", unsigned);
+    assert.equal(moving.state, "proven", moving.reason);
+    assert.match(moving.reason, /carries the victim's marker/);
+    // A page that is the same for both accounts tells nothing.
+    const same = await forge("/about", unsigned);
+    assert.equal(same.state, "unproven", same.reason);
+    assert.match(same.reason, /the same for both accounts/);
+    // A readable but signed name: the rewritten cookie is no session.
+    const signed = await forge("/signed/me", env((name) => `ss=${name}.${sign(name)}`));
+    assert.equal(signed.state, "unproven", signed.reason);
+    assert.match(signed.reason, /served neither the victim's page nor its marker/);
+    // A cookie that only says what name to print: the page prints B's name over A's data.
+    const display = await forge("/display/me", env((name) => `user=${name}; sid=${name === "ana" ? "sid-a-91c2" : "sid-b-44e7"}`));
+    assert.equal(display.state, "unproven", display.reason);
+    assert.match(display.reason, /served neither the victim's page nor its marker/);
+    // A session that is only a random identifier gives nothing to rewrite.
+    const opaque = await forge("/display/me", env((name) => `sid=${name === "ana" ? "sid-a-91c2" : "sid-b-44e7"}`));
+    assert.equal(opaque.state, "unproven", opaque.reason);
+    assert.match(opaque.reason, /no cookie of account A carries its name or id readable/);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("injection: NoSQL operator injection on a single-param endpoint is proven via the boolean differential", async () => {
