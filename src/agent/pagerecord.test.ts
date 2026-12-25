@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Scope } from "../core/scope.js";
-import { createShownOracle, htmlRecord } from "./pagerecord.js";
+import { createShownOracle, htmlRecord, showsWhole } from "./pagerecord.js";
 import { validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 
 test("htmlRecord: the outermost element that holds one unique value and not the other", () => {
@@ -21,8 +21,11 @@ test("htmlRecord: the outermost element that holds one unique value and not the 
   // Both in one text, or one missing: nothing.
   assert.equal(htmlRecord(`<p>uAAA1 and uBBB2</p>`, "uAAA1", "uBBB2"), undefined);
   assert.equal(htmlRecord(`<p>uAAA1</p>`, "uAAA1", "uBBB2"), undefined);
-  // A value inside a script or a comment is in no element of the page.
-  assert.equal(htmlRecord(`<div><script>var a="uAAA1";</script></div><div><p>uAAA1</p><i>x</i></div><div>uBBB2</div>`, "uAAA1", "uBBB2"), `<div><script>var a="uAAA1";</script></div>`);
+  // A value inside a script, a comment or an attribute is no record: the one the page renders is.
+  assert.equal(htmlRecord(`<div><script>var a="uAAA1";</script></div><div data-k="uAAA1"><!-- uAAA1 --></div><div><p>uAAA1</p><i>x</i></div><div>uBBB2</div>`, "uAAA1", "uBBB2"), `<div><p>uAAA1</p><i>x</i></div>`);
+  assert.equal(htmlRecord(`<div><script>var a="uAAA1";</script></div><div>uBBB2</div>`, "uAAA1", "uBBB2"), undefined);
+  // A ">" inside a quoted attribute does not end the tag: the record keeps what follows it.
+  assert.equal(htmlRecord(`<ul><li title="a > b"><b data-x='</li>'>uAAA1</b> ana</li><li>uBBB2 ben</li></ul>`, "uAAA1", "uBBB2"), `<li title="a > b"><b data-x='</li>'>uAAA1</b> ana</li>`);
 });
 
 test("createShownOracle: set only when the injected record shows the value and the control record does not", () => {
@@ -32,6 +35,11 @@ test("createShownOracle: set only when the injected record shows the value and t
   assert.equal(createShownOracle({ field: "author", injected: "ben@x.io", controlRecord: rec("ben@x.io"), injectedRecord: rec("ben@x.io") }).verdict, "lead");
   assert.equal(createShownOracle({ field: "author", injected: "ben@x.io", controlRecord: rec("someone"), injectedRecord: rec("someone") }).verdict, "lead");
   assert.equal(createShownOracle({ field: "score", injected: "5", controlRecord: rec("3"), injectedRecord: rec("5") }).verdict, "lead");
+  // A part of a longer address is another value.
+  assert.equal(createShownOracle({ field: "author", injected: "ben@x.io", controlRecord: rec("ana@x.io"), injectedRecord: rec("reuben@x.io") }).verdict, "lead");
+  assert.ok(showsWhole(`<p>by ben@x.io.</p>`, "ben@x.io") && showsWhole(`<p>O&#39;Neil</p>`, "O'Neil") && !showsWhole(`<p>ben@x.io2</p>`, "ben@x.io") && !showsWhole(`<p title="ben@x.io">x</p>`, "ben@x.io"));
+  // The form's own value is compared, never written in the reason.
+  assert.doesNotMatch(createShownOracle({ field: "author", injected: "ben@x.io", own: "ana@x.io", controlRecord: rec("ana@x.io"), injectedRecord: rec("ben@x.io") }).reason, /ana@x\.io/);
   // In an attribute the page does not show it.
   assert.equal(createShownOracle({ field: "author", injected: "ben@x.io", controlRecord: rec("ana"), injectedRecord: `<li data-by="ben@x.io"><p>text</p></li>` }).verdict, "lead");
 });
@@ -41,7 +49,7 @@ test("createShownOracle: set only when the injected record shows the value and t
 const PW = { a: "pw-a-Hn64-salt", b: "pw-b-Vd29-wren" };
 async function withShop(fn: (env: ValidatorEnv) => Promise<void>): Promise<void> {
   const accts = [{ email: "ana@x.io", password: PW.a }, { email: "ben@x.io", password: PW.b }];
-  const sessions = new Map<string, { email: string }>(), reviews: Record<string, { body: string; by: string }[]> = { potion: [], safe: [] };
+  const sessions = new Map<string, { email: string }>(), reviews: Record<string, { body: string; by: string }[]> = { potion: [], safe: [], split: [] };
   let n = 0;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
@@ -56,9 +64,12 @@ async function withShop(fn: (env: ValidatorEnv) => Promise<void>): Promise<void>
         const id = `s${++n}`; sessions.set(id, acct);
         return send(302, "", { location: "/potion/1", "set-cookie": `sid=${id}; Path=/` });
       }
-      const m = /^\/(potion|safe)\/1$/.exec(u.pathname);
+      // split: the listing has no form, which is served on a page of its own.
+      const form = (route: string) => `<form action="/${route}/1" method="post"><textarea name="review[body]"></textarea><input type="hidden" name="review[email]" value="${me!.email}"></form>`;
+      if (u.pathname === "/split/1/new") return me ? send(200, form("split")) : send(302, "", { location: "/login" });
+      const m = /^\/(potion|safe|split)\/1$/.exec(u.pathname);
       if (m && req.method === "GET") return send(200, `<h1>Potion</h1><div class="reviews">${reviews[m[1]!]!.map((r) => `<div class="review"><p>${r.body}</p><small>by ${r.by}</small></div>`).join("")}</div>`
-        + (me ? `<form action="/${m[1]}/1" method="post"><textarea name="review[body]"></textarea><input type="hidden" name="review[email]" value="${me.email}"></form>` : ""));
+        + (me && m[1] !== "split" ? form(m[1]!) : ""));
       if (m && req.method === "POST") {
         if (!me) return send(302, "", { location: "/login" });
         if (!(req.headers["content-type"] ?? "").includes("x-www-form-urlencoded")) return send(400, "bad request");
@@ -90,7 +101,9 @@ test("mass-assignment create on a page: a review created by A under the author t
   await withShop(async (env) => {
     const v = await validateClaim(claim(d("potion")), env);
     assert.equal(v.state, "proven", v.reason);
-    assert.match(v.reason, /shows ben@x\.io in the listing, while the one created with the form's own value shows ana@x\.io/);
+    assert.match(v.reason, /shows ben@x\.io in the listing, while the one created with the form's own value shows that value/);
+    assert.doesNotMatch(v.reason + JSON.stringify(v.evidence), /ana@x\.io/, "the account's own value is not written in the verdict");
+    assert.match(v.evidence!.sha256!, /^[0-9a-f]{64}$/);
     assert.match(v.reason, /the value written is the one it fills for account B: the record account A created reads as B's/);
     assert.equal(v.ceiling, "high");
     assert.match(v.evidence!.response, /by ben@x\.io/);
@@ -101,7 +114,7 @@ test("mass-assignment create on a page: an author taken from the session is not 
   await withShop(async (env) => {
     const v = await validateClaim(claim(d("safe")), env);
     assert.equal(v.state, "unproven");
-    assert.match(v.reason, /shows the form's own value \(ana@x\.io\): the field was not taken from the body/);
+    assert.match(v.reason, /shows the form's own value: the field was not taken from the body/);
   });
 });
 
@@ -109,8 +122,19 @@ test("mass-assignment create on a page: the account's own value, or a JSON body 
   await withShop(async (env) => {
     const own = await validateClaim(claim(d("potion", { value: "ana@x.io" })), env);
     assert.equal(own.state, "unproven");
-    assert.match(own.reason, /already carries "review\[email\]": ana@x\.io for this account/);
+    assert.match(own.reason, /already carries that value of "review\[email\]" for this account/);
     const json = await validateClaim(claim(d("potion", { bodyType: undefined })), env);
     assert.equal(json.state, "unproven");
+  });
+});
+
+test("mass-assignment create on a page: a form served on another page than the listing is read where the claim says", async () => {
+  await withShop(async (env) => {
+    // Without it the form is not found, the control goes without the field, and the application refuses it.
+    assert.equal((await validateClaim(claim(d("split")), env)).state, "unproven");
+    const v = await validateClaim(claim(d("split", { formUrl: "/split/1/new" })), env);
+    assert.equal(v.state, "proven", v.reason);
+    assert.match(v.reason, /the record account A created reads as B's/);
+    assert.match((await validateClaim(claim(d("split", { formUrl: "http://127.0.0.2/x" })), env)).reason, /detail\.formUrl is read only on the declared stagingUrl's origin/);
   });
 });

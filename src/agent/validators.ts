@@ -1973,7 +1973,7 @@ export function recordWith(body: string, unique: string): string | undefined {
 }
 
 async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): Promise<ClaimVerdict> {
-  const d = claim.detail as { url?: unknown; field?: unknown; value?: unknown; update?: unknown; readUrl?: unknown; as?: unknown; bodyType?: unknown };
+  const d = claim.detail as { url?: unknown; field?: unknown; value?: unknown; update?: unknown; readUrl?: unknown; as?: unknown; bodyType?: unknown; formUrl?: unknown };
   const no = (reason: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: name, reason });
   if (typeof d.url !== "string" || typeof d.field !== "string" || !d.field || d.value === undefined) return no("create mode needs detail.url, field and value");
   if (typeof d.readUrl !== "string" || !d.readUrl) return no('create mode needs detail.readUrl: with ":id" where the new object\'s id goes, or a listing that returns the created records');
@@ -2005,7 +2005,7 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
       const rec = ok2xx(rr.status) ? recordWith(rr.body, u) : undefined;
       if (rec) return { status: rr.status, body: rec, id: u };
       // Not JSON: a page that lists the record by its unique value. Its part of the page is cut once both exist.
-      if (ok2xx(rr.status) && rr.body.includes(u)) return { status: rr.status, body: rr.body, id: u, page: true };
+      if (ok2xx(rr.status) && shows(rr.body, u)) return { status: rr.status, body: rr.body, id: u, page: true };
       return { status: ok2xx(rr.status) ? 404 : rr.status, body: "", id: undefined };
     }
     const id = ok2xx(r.status) ? createdId(r.body) : undefined;
@@ -2020,10 +2020,13 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   let own: string | undefined, asOther: Actor | undefined;
   if (form) {
     try {
-      const at = listUrl ?? url;
+      // The page that serves the form: the one the claim names, else the listing (a form under what it lists), else the create's own address.
+      const named = typeof d.formUrl === "string" ? resolveExploreUrl(d.formUrl, env.stagingUrl) : null;
+      if (typeof d.formUrl === "string" && (!named || new URL(named).origin !== new URL(url).origin)) return no("detail.formUrl is read only on the declared stagingUrl's origin");
+      const at = named ?? listUrl ?? url;
       const carried = (body: string) => { const v = fieldRaw(body, d.field as string); return typeof v === "string" && v !== "" ? v : undefined; };
       own = carried((await sendAs({ url: at, method: "GET", as: actor }, actor, env, at)).body);
-      if (own === String(d.value)) return no(`the form at ${pathOnly(at)} already carries "${d.field}": ${own} for this account: give the value another account's form carries, or one that differs`);
+      if (own === String(d.value)) return no(`the form at ${pathOnly(at)} already carries that value of "${d.field}" for this account: give the value another account's form carries, or one that differs`);
       // The value written may be the one the same form carries for another account: the record is then that account's.
       if (own !== undefined) for (const k of ["a", "b", "c"] as const) {
         if (k === actor || asOther || !actorCred(env.options, k)) continue;
@@ -2037,8 +2040,8 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
   const left = `; two objects were created (${control.page || injected.page ? "found by the values" : "ids"} ${control.id} and ${injected.id}) and left in place: delete them`;
   if (control.page || injected.page) {
     // Both records are in the page now: each is the part of it that holds its own unique value and not the other's.
-    let page: string;
-    try { const rr = await sendAs({ url: listUrl!, method: "GET", as: actor }, actor, env, listUrl!); page = ok2xx(rr.status) ? rr.body : ""; } catch (e) { return no(`request failed: ${(e as Error).message}`); }
+    let page: string, pageStatus: number;
+    try { const rr = await sendAs({ url: listUrl!, method: "GET", as: actor }, actor, env, listUrl!); pageStatus = rr.status; page = ok2xx(rr.status) ? rr.body : ""; } catch (e) { return no(`request failed: ${(e as Error).message}`); }
     const recC = htmlRecord(page, control.id, injected.id), recI = htmlRecord(page, injected.id, control.id);
     if (!recC || !recI) return no(`the two created records could not be told apart in the page at ${pathOnly(listUrl!)}: nothing to read back${left}`);
     const s = createShownOracle({ field: d.field, injected: String(d.value), ...(own !== undefined ? { own } : {}), controlRecord: recC, injectedRecord: recI });
@@ -2046,7 +2049,7 @@ async function createAssignment(claim: Claim, env: ValidatorEnv, name: string): 
     const A = actor && actor !== "anon" ? `account ${actor.toUpperCase()}` : "a visitor";
     const who = asOther ? `; the form fills "${d.field}" with the account's own value, and the value written is the one it fills for account ${asOther.toUpperCase()}: the record ${A} created reads as ${asOther.toUpperCase()}'s` : "";
     const reading = asOther ? "" : ` (${privilegeField(String(d.field)) ? `whether "${d.field}" should be client-settable is the model's reading` : `"${d.field}" does not name a right, a role or a balance: a field its owner may write is not a flaw by itself`})`;
-    return { claimId: claim.id, state: "proven", validator: name, reason: `Mass-assignment on create at ${pathOnly(url)}: ${s.reason}${who}${reading}${left}`, evidence: { request: `POST ${pathOnly(url)} as ${A}, a form with "${d.field}": ${JSON.stringify(d.value)}, read back in the page at ${pathOnly(listUrl!)}`, response: `HTTP ${injected.status}\n${excerpt(recI)}`, sha256: sha(recI), control: `created with ${own !== undefined ? `the form's own value (${own})` : "no such field"}: its record ${shows(recC, String(d.value)) ? "shows" : "does not show"} the value written` }, ceiling: asOther || privilegeField(String(d.field)) ? "high" : "low" };
+    return { claimId: claim.id, state: "proven", validator: name, reason: `Mass-assignment on create at ${pathOnly(url)}: ${s.reason}${who}${reading}${left}`, evidence: { request: `POST ${pathOnly(url)} as ${A}, a form with "${d.field}": ${JSON.stringify(d.value)}, read back in the page at ${pathOnly(listUrl!)}`, response: `HTTP ${pageStatus}\n${excerpt(recI)}`, sha256: sha(page), control: `created with ${own !== undefined ? "the form's own value" : "no such field"}: its record ${shows(recC, String(d.value)) ? "shows" : "does not show"} the value written` }, ceiling: asOther || privilegeField(String(d.field)) ? "high" : "low" };
   }
   const r = createAssignOracle({ field: d.field, injected: d.value, controlRead: control, injectedRead: injected });
   if (r.verdict === "set") return { claimId: claim.id, state: "proven", validator: name, reason: `Mass-assignment on create at ${pathOnly(url)}: ${r.reason} (${privilegeField(String(d.field)) ? `whether "${d.field}" should be client-settable is the model's reading` : `"${d.field}" does not name a right, a role or a balance: a field its owner may write is not a flaw by itself`})${left}`, evidence: { request: `POST ${pathOnly(url)} with {"${d.field}": ${JSON.stringify(d.value)}}, read back at ${String(d.readUrl).replace(":id", injected.id)}`, response: `HTTP ${injected.status}\n${excerpt(injected.body)}`, sha256: sha(injected.body), control: `created without the field: id ${control.id}, read back HTTP ${control.status}` }, ceiling: privilegeField(String(d.field)) ? "high" : "low" };
