@@ -168,7 +168,8 @@ export function jwtCookie(header: string): { index: number; name: string; value:
   const pairs = header.split(";").map((c) => c.trim()).filter(Boolean);
   for (const [index, pair] of pairs.entries()) {
     const i = pair.indexOf("="), value = i > 0 ? pair.slice(i + 1) : "";
-    if (value.split(".").length === 3 && typeof headerOf(value)?.alg === "string" && payloadOf(value)) return { index, name: pair.slice(0, i), value };
+    const payload = payloadOf(value);
+    if (value.split(".").length === 3 && typeof headerOf(value)?.alg === "string" && payload !== null && typeof payload === "object" && !Array.isArray(payload)) return { index, name: pair.slice(0, i), value };
   }
   return null;
 }
@@ -196,10 +197,14 @@ export interface ClaimReads {
  * all of them (a page that prints the claim proves nothing); and the same claims with values that cannot exist
  * must be served a page already seen (the account's, a visitor's, a non-token's), not a new one: only the value
  * asked for opens something. The page the claim opens is read twice and must be a 2xx both times, the same: an
- * error a server gives now and then is a page of its own too. Pure: it decides from the eight answers alone.
+ * error a server gives now and then is a page of its own too. A value is taken out as it is written, URL-encoded,
+ * and with its slashes escaped; one that holds a character a page writes in more ways than that (markup, a quote,
+ * a backslash, anything outside printable ASCII) cannot be told from its own reflection, and nothing is concluded.
+ * Pure: it decides from the eight answers alone.
  */
 export function jwtClaimOracle(r: ClaimReads): { verdict: "proven" | "lead" | "denied"; reason: string } {
-  const values = [...new Set(r.values.filter(Boolean))].sort((x, y) => y.length - x.length);
+  if (r.values.some((v) => /[^\x20-\x7e]|[<>&"'`\\]/.test(v))) return { verdict: "lead", reason: "a claim value holds a character a page may write in several ways (markup, a quote, a letter outside ASCII): its reflection cannot be told from a page that follows it, give a plain value" };
+  const values = [...new Set(r.values.filter(Boolean).flatMap((v) => [v, encodeURIComponent(v), encodeURIComponent(v).replace(/%20/g, "+"), v.replace(/\//g, "\\/")]))].sort((x, y) => y.length - x.length);
   const strip = (t: string) => values.reduce((acc, v) => acc.replace(new RegExp(v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), ""), t);
   const page = (o: Observed) => `${o.status}\n${strip(o.body)}`;
   if (page(r.valid) !== page(r.validAgain)) return { verdict: "lead", reason: "the page is not the same at two reads with the account's own token: nothing to compare a changed claim against" };

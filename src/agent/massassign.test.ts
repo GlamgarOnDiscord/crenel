@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { massAssignOracle, fieldValue, labelledValue, canonical, buildBody } from "./massassign.js";
+import { massAssignOracle, fieldValue, labelledValue, typedLike, canonical, buildBody } from "./massassign.js";
 
 test("fieldValue reads a value a page prints after its label, when no form control holds it", () => {
   const page = `<html><body><ul><li><a href="/mail">Email</a></li></ul><h2>Profile</h2>UserName : ana<br>Email : a&amp;b@example.test<br/>About :<br>
@@ -14,6 +14,22 @@ test("fieldValue reads a value a page prints after its label, when no form contr
   assert.equal(labelledValue("<p>Email : a@example.test</p><p>Email: a@example.test</p>", "email"), "a@example.test");
   assert.equal(labelledValue("Email : a@example.test", "email"), undefined, "plain text is not a page");
   assert.equal(fieldValue(`<p>phone : 0102</p><form><input name="phone" value="0304"></form>`, "phone"), "0304", "a form control comes first");
+  assert.equal(fieldValue(`<p>q : c</p><input name="q" value="a"><input name="q" value="b">`, "q"), undefined, "two controls that disagree are not settled by a label");
+  // A separator in a run of its own is stepped over, and a run that ends on one is another label.
+  assert.equal(labelledValue("<p><span>Email</span>: ana@example.test</p>", "email"), "ana@example.test");
+  assert.equal(labelledValue("<p><b>Email</b> : <i>ana@example.test</i></p>", "email"), "ana@example.test");
+  assert.equal(labelledValue("<dl><dt>Email</dt><dt>Phone:</dt><dd>0102</dd></dl>", "email"), undefined);
+  assert.equal(labelledValue("<p>Email :</p><p>Phone :</p><p>0102</p>", "email"), undefined);
+});
+
+test("typedLike: a value read from a page is put back as the kind the write gave", () => {
+  assert.equal(typedLike("100", 5), 100);
+  assert.equal(typedLike("True", false), true);
+  assert.equal(typedLike("100", "x"), "100");
+  assert.equal(typedLike("abc", 5), "abc", "text that is no number stays text");
+  assert.equal(typedLike("", 5), "");
+  assert.equal(typedLike(7, "x"), 7, "a value read from JSON keeps its type");
+  assert.equal(typedLike(null, 5), null);
 });
 
 test("fieldValue reads a server-rendered form: the control named like the field", () => {

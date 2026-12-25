@@ -38,7 +38,7 @@ import { timingOracle } from "./timing.js";
 import { gateDenied, privEscOracle } from "./privesc.js";
 import { signupControls, signupPrivOracle } from "./signup.js";
 import { bflaOracle } from "./bfla.js";
-import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle, privilegeField } from "./massassign.js";
+import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, typedLike, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
 import { stackTrace, traceOracle } from "./trace.js";
 import { ADDRESS_HEADERS, bypassOracle, throttled, type ThrottleResp } from "./throttle.js";
@@ -1779,7 +1779,7 @@ const exploreMassAssignValidator: Validator = {
       injectedRead = await readBack();
       // Put the field back as it was (best effort; the result says if it did not stick).
       try {
-        await writeThen({ [setAs]: v0 });
+        await writeThen({ [setAs]: typedLike(v0, d.value) });
         const after = await readBack();
         restore = fieldValue(after.body, d.field) === String(v0) ? `; "${d.field}" restored to ${String(v0)}` : `; WARNING: "${d.field}" could not be restored to ${String(v0)}, reset it by hand`;
       } catch (e) { restore = `; WARNING: restoring "${d.field}" failed (${(e as Error).message}), reset it to ${String(v0)} by hand`; }
@@ -2026,7 +2026,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     const v = crossWriteOracle({ method: method as "PUT" | "PATCH" | "POST", field, value, before, afterAnon, attacker: att, after });
     let left = "";
     if (fieldRaw(after.body, field) !== v0) {
-      try { await write(owner, v0); left = fieldRaw((await read()).body, field) === v0 ? `; the owner put "${field}" back` : `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; } catch { left = `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; }
+      try { await write(owner, typedLike(v0, value)); left = fieldRaw((await read()).body, field) === v0 ? `; the owner put "${field}" back` : `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; } catch { left = `; WARNING: "${field}" of ${owner.toUpperCase()}'s object could not be put back`; }
     }
     const sent = buildBody(base, { [field]: value }, bodyType).body;
     const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}\n${sent.slice(0, 300)}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `${owner.toUpperCase()} read ${pathOnly(readUrl)} before: HTTP ${before.status}; after the same write with no credentials: HTTP ${afterAnon.status}; after the attacker's: HTTP ${after.status}` };
@@ -2644,8 +2644,8 @@ async function fetchJwkPems(base: string, scope: Scope, jwksUrl?: string): Promi
 /** Reads the page with a token where the account carries it (none: the request goes without one). */
 type TokenReader = (tok?: string) => Promise<TokenAnswer>;
 const bearerReader = (url: string, scope: Scope): TokenReader => async (tok) => { const r = await safeFetch(url, scope, { method: "GET", headers: tok ? { authorization: `Bearer ${tok}` } : {}, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
-/** The same with the token in the cookie at `index` of the account's own Cookie header: every other cookie goes as it was, and without a token that one cookie is left out. */
-const cookieReader = (url: string, scope: Scope, jar: string, index: number): TokenReader => async (tok) => { const cookie = withCookie(jar, index, tok); const r = await safeFetch(url, scope, { method: "GET", headers: cookie ? { cookie } : {}, maxBytes: 256 * 1024, followRedirects: false }); return { status: r.status, body: `${r.headers.get("location") ?? ""}\n${r.body}` }; };
+/** The same with the token in the cookie at `index` of the account's own Cookie header: every other cookie goes as it was, and without a token that one cookie is left out. Redirects are followed as for a bearer: a page that sends a visitor to its login is then that login's page. */
+const cookieReader = (url: string, scope: Scope, jar: string, index: number): TokenReader => async (tok) => { const cookie = withCookie(jar, index, tok); const r = await safeFetch(url, scope, { method: "GET", headers: cookie ? { cookie } : {}, maxBytes: 256 * 1024 }); return { status: r.status, body: r.body }; };
 
 /** A token forged from `token` that the target accepts at `url` while the same token with a corrupted signature is refused; otherwise what was met on the way. */
 async function acceptedForgery(token: string, url: string, scope: Scope, override?: Record<string, unknown>, jwksUrl?: string, send?: TokenReader): Promise<{ how: string; token: string; reason: string } | { leads: string[]; none?: boolean }> {
@@ -2752,7 +2752,8 @@ const exploreJwtForgeValidator: Validator = {
       if (followed?.verdict === "proven") return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT claim followed without a verified signature at ${pathOnly(url)}: ${followed.reason}`, evidence: { request: `GET ${pathOnly(url)} with the account's token${where}, its claims changed (${Object.keys(override).join(", ")}) under the signature of the old ones`, response: followed.reason, control: `GET ${pathOnly(url)} with the account's own token (twice), without a token, with a value that is not a token, with the own claims under a wrong signature, with the same claims given values that cannot exist, and with the changed claims a second time` }, ceiling: "critical" };
     }
     // A page that answers 2xx without a token, to a value that is not one and to a wrong signature: a status says nothing
-    // there, every forgery and its corrupted control would be "accepted" alike, and none is sent.
+    // there. The tokens forged below (alg:none, confusion, weak secret) and their corrupted controls would be "accepted"
+    // alike, and none of them is sent; what was sent is the account's token under a wrong signature and with one claim more.
     if (unverified?.reads && !unverified.gate && [unverified.reads.anon, unverified.reads.opaque, unverified.reads.wrongSig].every((o) => o.status >= 200 && o.status < 300)) return no(`not proven; leads: ${[...(followed ? [followed.reason] : []), unverified.reason, ...(override ? [] : ["the page answers everybody: give detail.override, the claim that should open something, to have it judged by what is served"])].join("; ")}`);
     const got = await acceptedForgery(token, url, env.scope, override, typeof d.jwksUrl === "string" ? d.jwksUrl : undefined, send);
     if ("token" in got) return { claimId: claim.id, state: "proven", validator: this.name, reason: `JWT forgery (${got.how}) at ${pathOnly(url)}: ${got.reason}`, evidence: { request: `GET ${pathOnly(url)} with a ${got.how} token${where}`, response: got.reason }, ceiling: "critical" };

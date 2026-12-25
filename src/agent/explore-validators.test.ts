@@ -2157,13 +2157,16 @@ test("jwt-forge: a token held in a cookie is read and sent back there, and a pag
   const strong = "k".repeat(48);
   const sign = (payload: object) => { const input = `${Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}`; return `${input}.${createHmac("sha256", strong).update(input).digest("base64url")}`; };
   const read = (t: string | undefined, check: boolean): Record<string, unknown> | null => { try { const p = (t ?? "").split("."); if (p.length !== 3 || (check && createHmac("sha256", strong).update(`${p[0]}.${p[1]}`).digest("base64url") !== p[2])) return null; return JSON.parse(Buffer.from(p[1]!, "base64url").toString("utf8")) as Record<string, unknown>; } catch { return null; } };
-  const seen: string[] = [];
+  const seen: string[] = [], sent: { path: string; token: string }[] = [];
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
     const jar = Object.fromEntries((req.headers.cookie ?? "").split(";").map((c) => c.trim()).filter(Boolean).map((c) => { const i = c.indexOf("="); return [c.slice(0, i), c.slice(i + 1)]; })) as Record<string, string>;
     seen.push(`${u.pathname} ${req.headers.authorization ? "bearer" : "-"} ${Object.keys(jar).sort().join(",")}`);
+    if (jar.jwt) sent.push({ path: u.pathname, token: jar.jwt });
     const html = (b: string, status = 200) => { res.writeHead(status, { "content-type": "text/html" }); res.end(`<!doctype html><html><body>${b}</body></html>`); };
     const admin = "<h1>Administration</h1><ul><li>ana</li><li>bob</li><li>carl</li></ul>", member = (c: Record<string, unknown>) => `<p>Member area of ${String(c.sub)}</p>`, visitor = "<p>Please sign in</p>";
+    // An ordinary redirect on the way to the page (a trailing slash, a moved address).
+    if (u.pathname === "/moved/panel") { res.writeHead(302, { location: "/loose/panel" }); return res.end(); }
     const m = /^\/(loose|strict|print|sid|any|gate)\/panel$/.exec(u.pathname);
     if (!m) return html("nope", 404);
     // Every page but /gate answers 200 to everybody; what it serves is all that tells who it took the request for.
@@ -2192,10 +2195,17 @@ test("jwt-forge: a token held in a cookie is read and sent back there, and a pag
     assert.ok(seen.every((l) => !l.includes("bearer")));
     assert.ok(seen.includes("/loose/panel - jwt,sid") && seen.includes("/loose/panel - sid"), seen.join(" | "));
     // Without a claim to change there is nothing to judge on a page that answers everybody, and no forgery is sent to it.
-    const before = seen.length, bare = await forge("/loose/panel");
+    const before = seen.length, from = sent.length, bare = await forge("/loose/panel");
     assert.equal(bare.state, "unproven");
     assert.match(bare.reason, /give detail\.override/);
     assert.ok(seen.length - before <= 5, `${seen.length - before} requests`);
+    // What went: the account's token, the same under a wrong signature, the same with one claim more, and a value
+    // that is no token. Never a token whose header was rewritten (alg:none) or that was signed again (a weak secret).
+    const [h, , sig] = token.split(".");
+    for (const s of sent.slice(from).map((x) => x.token).filter((x) => x.split(".").length === 3)) {
+      assert.equal(s.split(".")[0], h, "the header is the account's own");
+      assert.ok(s === token || s.split(".")[2] === sig || s.split(".")[1] === token.split(".")[1], "the account's token, its payload under a wrong signature, or one claim more under its own signature");
+    }
     // A server that checks the signature serves the changed token the visitor's page.
     const strict = await forge("/strict/panel", { override: { role: "admin" } });
     assert.equal(strict.state, "unproven", strict.reason);
@@ -2210,6 +2220,9 @@ test("jwt-forge: a token held in a cookie is read and sent back there, and a pag
     const any = await forge("/any/panel", { override: { role: "admin" } });
     assert.equal(any.state, "unproven", any.reason);
     assert.match(any.reason, /value that cannot exist is served the same page/);
+    // A page reached through a redirect is read where the redirect leads, as with a bearer.
+    const moved = await forge("/moved/panel", { override: { role: "admin" } });
+    assert.equal(moved.state, "proven", moved.reason);
     // A gated page with the token in a cookie: the existing oracle, through the cookie.
     const gate = await forge("/gate/panel");
     assert.equal(gate.state, "proven", gate.reason);

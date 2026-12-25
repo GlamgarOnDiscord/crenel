@@ -96,6 +96,8 @@ test("jwtCookie / withCookie: the one cookie that is a signed token is found, re
   const t = mkToken("HS256", { sub: "ana", role: "user" });
   assert.deepEqual(jwtCookie(`sid=9f8a7c6b; jwt=${t}; theme=dark`), { index: 1, name: "jwt", value: t });
   assert.equal(jwtCookie("sid=9f8a7c6b; v=1.2.3; x=a.b.c"), null, "three parts that are not a header and a payload are not a token");
+  // A payload that is a number, a string or a list is no token: the real one, further on, is the one found.
+  for (const p of [7, "x", [1, 2], null]) assert.deepEqual(jwtCookie(`trk=${b64({ alg: "HS256" })}.${b64(p)}.sig; jwt=${t}`), { index: 1, name: "jwt", value: t }, JSON.stringify(p));
   assert.equal(jwtCookie(""), null);
   assert.equal(withCookie(`sid=9f8a7c6b; jwt=${t}; theme=dark`, 1, "x.y.z"), "sid=9f8a7c6b; jwt=x.y.z; theme=dark");
   assert.equal(withCookie(`sid=9f8a7c6b; jwt=${t}; theme=dark`, 1), "sid=9f8a7c6b; theme=dark");
@@ -125,8 +127,14 @@ test("jwtClaimOracle: a claim followed under a wrong signature is proven by the 
   // Any change of the claim gives the page, or the value that cannot exist gets a page of its own: not this value's doing.
   assert.equal(jwtClaimOracle({ ...base, nobody: admin }).verdict, "lead");
   assert.equal(jwtClaimOracle({ ...base, nobody: p("<p>Unknown role</p>") }).verdict, "lead");
-  // A value with characters a pattern would read is taken out as it is written.
+  // A value with characters a pattern would read is taken out as it is written, and as an address writes it.
   assert.equal(jwtClaimOracle({ ...base, values: ["a.b(c", "x+y"], valid: p("m a.b(c"), validAgain: p("m a.b(c"), wrongSig: p("m a.b(c"), elevated: p("m x+y"), elevatedAgain: p("m x+y"), nobody: p("m ") }).verdict, "denied");
+  assert.equal(jwtClaimOracle({ ...base, values: ["read", "read:all write/all", "crenel-nobody-1a2b3c4d"], valid: p("s read"), validAgain: p("s read"), wrongSig: p("s read"), elevated: p("s read%3Aall%20write%2Fall"), elevatedAgain: p("s read%3Aall%20write%2Fall"), nobody: p("s crenel-nobody-1a2b3c4d") }).verdict, "denied");
+  // A value a page escapes (markup, a quote, a letter outside ASCII) is printed in ways nobody can list: its reflection
+  // would read as a page of its own, so nothing is concluded, whether it is the value asked for or the one replaced.
+  const escaped = { ...base, valid: printed("user"), validAgain: printed("user"), wrongSig: printed("user"), elevated: printed("&lt;admin&gt;"), elevatedAgain: printed("&lt;admin&gt;"), nobody: printed("crenel-nobody-1a2b3c4d") };
+  assert.equal(jwtClaimOracle({ ...escaped, values: ["user", "<admin>", "crenel-nobody-1a2b3c4d"] }).verdict, "lead");
+  for (const v of ["O'Brien", 'a"b', "a&b", "José", "a\\b"]) assert.equal(jwtClaimOracle({ ...base, values: [v, "admin", "crenel-nobody-1a2b3c4d"] }).verdict, "lead", v);
 });
 
 test("jwtNoneOracle: proven only when anon denied AND a corrupt-signature control is denied", () => {
