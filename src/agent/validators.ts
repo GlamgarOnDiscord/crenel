@@ -49,6 +49,8 @@ import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../ch
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { writeLikeBrowser } from "./formtoken.js";
+import { linkedPages, shownOn } from "./published.js";
+import { looksHtml } from "./pageview.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
 
@@ -797,6 +799,8 @@ const exploreCrossActorValidator: Validator = {
       evidence.control += `; anonymous -> HTTP ${anonRes.status}`;
       if (ok2xx(anonRes.status) && authzOracle({ attacker: anonRes, owner: ownerRes, control: controlRes, ownerMarkers: markers }).verdict === "leak") {
         if (marker && anonRes.body.includes(marker)) {
+          const published = publishedNote(owner, await shownToVisitors(marker, env));
+          if (published) return no(published, evidence);
           const again = await sendAs(req, "anon", env, url);
           if (ok2xx(again.status) && again.body.includes(marker)) {
             const ev2: Evidence = { request: reqLine("GET", url, "anon", env), response: `HTTP ${anonRes.status}\n${excerpt(anonRes.body)}`, sha256: sha(anonRes.body), control: `GET ${ctl} -> HTTP ${controlRes.status}; the anonymous body carries ${owner.toUpperCase()}'s marker` };
@@ -807,6 +811,9 @@ const exploreCrossActorValidator: Validator = {
       }
     } else if (!marker) {
       return no(shared ? `an anonymous read can only be told from public content by a marker that is the owner's alone.${sharedNote}` : "an anonymous read can only be told from public content by the owner's marker: declare accounts.b.marker", evidence);
+    } else if (attackerRes.body.includes(marker)) {
+      const published = publishedNote(owner, await shownToVisitors(marker, env));
+      if (published) return no(published, evidence);
     }
     // Stable: a second read gives the same verdict.
     const again = await sendAs(req, attacker, env, url);
@@ -938,6 +945,38 @@ export function insideProject(root: string, rel: string): string | null {
 }
 
 const pathOnly = (url: string) => { try { const u = new URL(url); return u.pathname + u.search; } catch { return url; } };
+
+/**
+ * A page that shows `marker` to a visitor who only follows the application's links: the page at the configured
+ * staging URL, or a page of its origin that one links to. Read without a token, a few pages at most. `at` names the
+ * page that shows it. `unread` names one that could not be read whole (cut, or the connection closed early): the
+ * marker was not seen, and neither was the page. A page that answers from another origin is not the application's.
+ * A linked page is asked with the cookies the entry page set for it, as the visitor's browser would ask.
+ */
+async function shownToVisitors(marker: string, env: Pick<ValidatorEnv, "scope" | "options" | "stagingUrl" | "onActor">): Promise<{ at?: string; unread?: string }> {
+  if (!env.stagingUrl) return {};
+  const origin = new URL(env.stagingUrl).origin;
+  const read = async (url: string, cookie = "") => {
+    try {
+      const r = await sendAs({ url }, "anon", env, url, cookie ? { cookie } : undefined), at = r.url || url;
+      return ok2xx(r.status) && new URL(at).origin === origin ? { url: at, body: r.body, html: looksHtml(r.body, r.headers.get("content-type")), whole: !r.truncated && !r.short, set: r.headers.getSetCookie() } : undefined;
+    } catch { return undefined; }
+  };
+  const entry = await read(env.stagingUrl);
+  if (!entry) return {};
+  if (shownOn(marker, [entry])) return { at: pathOnly(entry.url) };
+  let unread = entry.whole ? undefined : pathOnly(entry.url);
+  for (const u of entry.html ? linkedPages(entry.body, entry.url) : []) {
+    const page = await read(u, cookieHeader(heldCookies(entry.set, entry.url, [u])));
+    if (page && shownOn(marker, [page])) return { at: pathOnly(u) };
+    if (page && !page.whole) unread ??= pathOnly(u);
+  }
+  return { unread };
+}
+/** Why a marker a visitor is led to, or may be led to, proves no anonymous read; undefined when it is the owner's alone. */
+const publishedNote = (owner: string, seen: { at?: string; unread?: string }): string | undefined => seen.at
+  ? `${owner.toUpperCase()}'s marker is shown to any visitor at ${seen.at}, a page the application's own entry page leads to: the application publishes it, so reading it without a token does not show a broken access control. Check by hand whether it should be public`
+  : seen.unread ? `${seen.unread}, a page the application leads any visitor to, could not be read whole: ${owner.toUpperCase()}'s marker is not shown to be the owner's alone, so reading it without a token is not shown to be a broken access control. Check by hand` : undefined;
 
 /* ---------------- explore.injection ---------------- */
 // Proves an injection by a differential, a reflection or a computation the server
