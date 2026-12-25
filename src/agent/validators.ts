@@ -51,7 +51,7 @@ import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } fro
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { writeLikeBrowser } from "./formtoken.js";
 import { linkedPages, shownOn } from "./published.js";
-import { forgeCookies, forgeOracle, type ForgedCookie } from "./sessionforge.js";
+import { byPlace, forgeCookies, forgeOracle, type ForgedCookie } from "./sessionforge.js";
 import { looksHtml } from "./pageview.js";
 import { graphqlSuggestionsOracle, graphqlBatchOracle, SUGGESTION_PROBES } from "./graphql.js";
 import type { Severity } from "../core/types.js";
@@ -2843,7 +2843,7 @@ const exploreSessionForgeValidator: Validator = {
     const visitorRes = await withCookie(), victimAgain = await sendAs({ url }, victim, env, url, undefined, false);
     const how = (f: ForgedCookie) => (f.coding === "plain" ? "as it is" : `as ${f.coding}`);
     let first: ClaimVerdict | undefined;
-    for (const w of ways.slice(0, 4)) {
+    for (const w of byPlace(ways).slice(0, 4)) {
       // The control is written the same way, in the same cookie, with a name that cannot exist.
       const nobody = forgeCookies(own, w.from, /^\d+$/.test(w.from) ? `9${randomBytes(4).readUInt32BE(0)}` : `crenel-nobody-${randomBytes(4).toString("hex")}`).find((n) => n.index === w.forged.index && n.coding === w.forged.coding);
       if (!nobody) continue;

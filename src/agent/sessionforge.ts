@@ -19,7 +19,7 @@ const FIELD_SEPARATORS = ["&", "|", ":", ".", ","];
 function decoded(v: string): { kind: string; text: string; write: (t: string) => string }[] {
   const out: { kind: string; text: string; write: (t: string) => string }[] = [];
   for (const [kind, alphabet] of BASE64) {
-    if (v.length < 4 || !alphabet.test(v)) continue;
+    if (v.length < 2 || !alphabet.test(v)) continue;
     const text = Buffer.from(v, kind).toString("utf8"), raw = (t: string) => Buffer.from(t, "utf8").toString(kind);
     // The padding is kept as the value has it: whole, stripped, or added.
     const shape = [(b: string) => b, (b: string) => b.replace(/=+$/, ""), (b: string) => b.padEnd(Math.ceil(b.length / 4) * 4, "=")].find((f) => f(raw(text)) === v);
@@ -81,6 +81,16 @@ export function forgeCookies(header: string, from: string, to: string): ForgedCo
     }
   });
   return out;
+}
+/**
+ * The same ways, one per place (a cookie, a field of it, a layer of encoding) before a second way to write the same
+ * place: a caller that tries only the first few then covers every place before a second alphabet or a second name
+ * of one. `ways` are in the order found, and keep it within a turn. Pure.
+ */
+export function byPlace<T extends { forged: ForgedCookie }>(ways: T[]): T[] {
+  const place = (f: ForgedCookie) => `${f.index} ${f.coding.replace(/base64url$/, "base64")}`;
+  const turn = ways.map((w, i) => ways.slice(0, i).filter((o) => place(o.forged) === place(w.forged)).length);
+  return ways.map((w, i) => ({ w, i })).sort((x, y) => turn[x.i]! - turn[y.i]! || x.i - y.i).map((x) => x.w);
 }
 /** The first of them, or null when no cookie carries the name. Pure. */
 export const forgeCookie = (header: string, from: string, to: string): ForgedCookie | null => forgeCookies(header, from, to)[0] ?? null;

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { forgeCookie, forgeCookies, forgeOracle, readings, swapName } from "./sessionforge.js";
+import { byPlace, forgeCookie, forgeCookies, forgeOracle, readings, swapName } from "./sessionforge.js";
 
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 
@@ -32,6 +32,9 @@ test("readings: a value is read by the codings that write it back unchanged", ()
   const wrapped = readings(encodeURIComponent(`7|${b64("ana!")}`)).find((x) => x.coding === 'URL-encoded, field 2 of 2 split on "|", base64')!;
   assert.equal(wrapped.text, "ana!");
   assert.equal(wrapped.write("bob!"), encodeURIComponent(`7|${b64("bob!")}`));
+  // A short name without its padding is read too; a short field that is not the base64 of a text is not.
+  assert.deepEqual(readings("7&YWI").filter((x) => x.coding !== "plain").map((x) => [x.coding, x.text]), [['field 2 of 2 split on "&", base64', "ab"], ['field 2 of 2 split on "&", base64url', "ab"]]);
+  assert.deepEqual(readings("ab&10&x9").map((x) => x.coding), ["plain"]);
   // A random identifier is not text in any coding.
   assert.deepEqual(readings("9f8a7c6b5d4e3f2a1b0c9d8e7f6a5b4c").map((x) => x.coding), ["plain"]);
 });
@@ -58,6 +61,16 @@ test("forgeCookie: the one cookie that carries the name is rewritten, the others
   // Both alphabets are offered when they would write differently, once when they write the same.
   assert.equal(forgeCookies("u=YW5h", "ana", "bob").length, 1);
   assert.deepEqual(forgeCookies("u=YW5h", "ana", "b?>").map((x) => [x.coding, x.header]), [["base64", "u=Yj8+"], ["base64url", "u=Yj8-"]]);
+});
+
+test("byPlace: every place is tried once before a second way to write one of them", () => {
+  // Two names of the account, each found in three places: the ways come name by name, the turns place by place.
+  const header = "a=ana; b=7&YW5h&x; c=YW5hPz4";
+  const ways = [...forgeCookies(header, "ana", "b?>").map((forged) => ({ forged, to: "b?>" })), ...forgeCookies(header, "ana", "bob").map((forged) => ({ forged, to: "bob" }))];
+  assert.deepEqual(ways.slice(0, 4).map((w) => w.forged.cookie), ["a", "b", "b", "c"], "as found, the two alphabets of one field come before the third cookie");
+  const turns = byPlace(ways);
+  assert.deepEqual(turns.slice(0, 3).map((w) => [w.forged.cookie, w.to]), [["a", "b?>"], ["b", "b?>"], ["c", "b?>"]]);
+  assert.equal(turns.length, ways.length);
 });
 
 test("forgeOracle: proven only when the forged cookie is served the victim's page and the controls are not", () => {
