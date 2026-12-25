@@ -544,7 +544,7 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   const headers = { ...cleanHeaders(req.headers), ...(own ?? {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) };
   const method = (req.method ?? "GET").toUpperCase();
   // A write goes as a browser would send it: with the anti-forgery token of its form when the server asks for one.
-  const res = await writeLikeBrowser({ run: env.scope, who: actor ?? "anon", url, method, headers, body: req.body, fetchIt: (m, u, h, b) => safeFetch(u, env.scope, { method: m, headers: h, body: b, maxBytes: 512 * 1024, ...(followRedirects ? {} : { followRedirects: false }) }) });
+  const res = await writeLikeBrowser({ run: env.scope, who: actor ?? "anon", url, method, headers, body: req.body, ...(env.stagingUrl ? { site: { who: actor ?? "anon", entry: env.stagingUrl } } : {}), fetchIt: (m, u, h, b, manual) => safeFetch(u, env.scope, { method: m, headers: h, body: b, maxBytes: 512 * 1024, ...(followRedirects && !manual ? {} : { followRedirects: false }) }) });
   // Told once the request was answered, and as an account only if its bearer or a cookie valid for this origin went with it.
   env.onActor?.(actor && actor !== "anon" && (token || cookie) ? actor : "anon");
   return res;

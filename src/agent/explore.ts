@@ -572,7 +572,7 @@ export class Explorer {
     let res: SafeResponse;
     try {
       const cookie = as === "anon" ? undefined : sessionCookie(((this.d.config.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[as], Date.now(), url, this.d.config.scope.stagingUrl);
-      res = await writeLikeBrowser({ run: this.scope, who: as, url, method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, fetchIt: (m, u, h, b) => safeFetch(u, this.scope, { method: m, headers: h, body: b, maxBytes: 256 * 1024 }) });
+      res = await writeLikeBrowser({ run: this.scope, who: as, url, method, headers: { ...cleanHeaders(r.headers), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(cookie ? { cookie } : {}) }, body: r.body, ...(this.d.config.scope.stagingUrl ? { site: { who: as, entry: this.d.config.scope.stagingUrl } } : {}), fetchIt: (m, u, h, b, manual) => safeFetch(u, this.scope, { method: m, headers: h, body: b, maxBytes: 256 * 1024, ...(manual ? { followRedirects: false } : {}) }) });
     } catch (err) {
       this.log.push({ method, url, as, refused: (err as Error).message });
       const down = await this.targetDown(`${method} ${pathOf(url)}`);
