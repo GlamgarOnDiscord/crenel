@@ -551,6 +551,14 @@ export async function sendAs(req: ExploreRequest, actor: Actor | undefined, env:
   return res;
 }
 
+/** A login a proof sends itself with a declared account's own password. An application that keeps one session per
+ * account closes, at that moment, the one this run holds for it: every later request as the account would be answered
+ * as a visitor's, with nothing to say so. The held session is dropped, and the next request as the account logs in
+ * again. `declared` is the account's own login flow when the attempt is sent with a variant of it. */
+async function ownLogin(ctx: CheckContext, spec: LoginSpec, username: string, password: string, cookie?: string, declared: LoginSpec = spec): ReturnType<typeof loginAttempt> {
+  try { return await loginAttempt(ctx, spec, username, password, process.env, cookie); } finally { forgetSession(declared); }
+}
+
 const isReadRequest = (r: ExploreRequest, url: string) => {
   const m = (r.method ?? "GET").toUpperCase();
   return m === "GET" || m === "HEAD" || (m === "POST" && readOnlyPost(url, r.body) !== null);
@@ -1921,6 +1929,8 @@ const exploreTakeoverValidator: Validator = {
     };
     const write = (to: string, pw: string, as: Actor, target: Target = who) => sendAs({ url: to, method, headers: { "content-type": contentType }, body: body(pw, target), as }, as, env, to);
     const oldWorkedBefore = !!(await tryLogin(old)), newWorkedBefore = !!(await tryLogin(fresh));
+    // The login just sent with the victim's own password opened a new session for it: the one held is dropped.
+    if (!oldWorkedBefore || newWorkedBefore) forgetSession(spec);
     if (!oldWorkedBefore || newWorkedBefore) return no(takeoverOracle({ oldWorkedBefore, newWorkedBefore, controlStatus: 0, writeStatus: 0, newWorksAfter: false, oldWorksAfter: true }).reason);
     const control = await write(ctl, fresh, attacker, nobody);
     // From here the password may have changed: whatever fails, the restore below runs and is reported.
@@ -2521,7 +2531,7 @@ const exploreRedirectValidator: Validator = {
       // The same form with a password that cannot be right: where it leads tells whether the redirect needs the sign-in.
       try { const w = await loginAttempt(ctx, { ...spec, extra: { ...(spec.extra ?? {}), [param]: sentinel(s1, false) } }, username, `crenel-wrong-${nonce("rd")}`); anyPassword = redirectHost({ status: w.status, location: w.locationRaw ?? null, body: "" }, url0) === s1; }
       catch (e) { return no(`request failed: ${(e as Error).message}`); }
-      viaLogin = async (host, bare) => { const a = await loginAttempt(ctx, { ...spec, extra: { ...(spec.extra ?? {}), [param]: sentinel(host, bare) } }, username, real); return { status: a.status, location: a.locationRaw ?? null, body: "" }; };
+      viaLogin = async (host, bare) => { const a = await ownLogin(ctx, { ...spec, extra: { ...(spec.extra ?? {}), [param]: sentinel(host, bare) } }, username, real, undefined, spec); return { status: a.status, location: a.locationRaw ?? null, body: "" }; };
     }
     let u1 = inject(s1), u2 = inject(s2);
     if (!u1 || !u2) return no("could not build the probe URL");
@@ -2926,7 +2936,7 @@ const exploreFixationValidator: Validator = {
       const reader = readerOf([await mine(), await mine()], [before, strangerBefore], [username, ...(acct?.marker ? [acct.marker] : [])]);
       if (!reader) return no(`${pathOnly(url)} is answered alike to account ${A} and to a visitor, or shows the account no name of its own that a visitor does not see: give a page only the signed-in account reads and that names it`);
       // The account logs in with the visitor's cookie in its browser, which then holds whatever the login set over it.
-      const login = await loginAttempt(ctx, spec, username, pw, process.env, header(fixed));
+      const login = await ownLogin(ctx, spec, username, pw, header(fixed));
       // A session the client holds as a token is not an identifier a visitor's browser carries: nothing to fix.
       if (login.session?.token && !login.session.cookie) return refute(no(`account ${A}'s session is a token its client holds, not a cookie: a visitor's cookie does not become it`), true);
       const victim = await page(header(heldCookies(login.setCookie, at, [url], new Map(fixed))));
@@ -2980,7 +2990,7 @@ const exploreCsrfValidator: Validator = {
         const ctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext, at = loginUrl(ctx, acct.login);
         // The cookies are read from the login's answer and sent to the write: both on the one declared origin.
         if (new URL(at).origin !== new URL(probe).origin) return no(`account ${A} logs in on another origin than the write: its cookies are not followed there`);
-        const a = await loginAttempt(ctx, acct.login, username, pw);
+        const a = await ownLogin(ctx, acct.login, username, pw);
         if (!a.session?.cookie) return refute(no(a.session?.token ? bearer : `the login of account ${A} set no session cookie (HTTP ${a.status})`), a.session?.token);
         jar = crossSiteCookies(a.setCookie, method, at, probe);
         own = { ...(a.session.token ? { authorization: `Bearer ${a.session.token}` } : {}), cookie: a.session.cookie };
@@ -3145,9 +3155,9 @@ const exploreWeakCredentialValidator: Validator = {
         // are two, so that what a page says of one account is not taken for what it says of a session.
         const own = specs.filter((x) => loginUrl(ctx, x) === loginUrl(ctx, spec) && (x.format ?? "json") === (spec.format ?? "json")).map((x) => ({ spec: x, name: (x.usernameEnv ? process.env[x.usernameEnv] : x.username) ?? "", pw: process.env[x.passwordEnv ?? ""] ?? "" })).filter((x) => x.name && x.pw);
         if (own[0]) {
-          const real = await loginAttempt(ctx, own[0].spec, own[0].name, own[0].pw), again = own[1] ?? own[0];
+          const real = await ownLogin(ctx, own[0].spec, own[0].name, own[0].pw), again = own[1] ?? own[0];
           const page = loginShape(real) === loginShape(c1.raw);
-          accepted = acceptedLogin(page ? [real, await loginAttempt(ctx, again.spec, again.name, again.pw)] : [real], [c1.raw, c2!.raw], [d.username, ...declared]);
+          accepted = acceptedLogin(page ? [real, await ownLogin(ctx, again.spec, again.name, again.pw)] : [real], [c1.raw, c2!.raw], [d.username, ...declared]);
         }
         // Without an answer that tells a session, no guess can be judged: nothing was tested, so nothing is refuted.
         if (!accepted) return no("this login sets a cookie whatever the password and answers a declared account's own password as it answers a random one: a guess that works cannot be told from one that fails here");

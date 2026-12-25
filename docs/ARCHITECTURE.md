@@ -198,6 +198,14 @@ target never reuses it; whatever the login gives is carried: a bearer, a
 session cookie, or both. A cookie-only session has no token to read an
 identity from, and a write behind a CSRF token is not handled.
 
+**One session per account.** Some applications close an account's earlier session
+at each login. A proof that logs a declared account in itself (a guess judged by
+the declared accounts' own logins, the forged-write and session-fixation proofs,
+a redirect that follows a sign-in, a password change that is put back) therefore
+drops the session the run held for that account: the next request as the account
+logs in again. Without it every later request as the account is answered as a
+visitor's, and nothing says so.
+
 **A login form with an anti-forgery token.** The declared login is sent the same
 way (see the next paragraph): a login that refuses the form without the token of
 its own page is read once, and the form goes again with that token and the cookie

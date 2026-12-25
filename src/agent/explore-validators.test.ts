@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
+import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, INJECTION_KINDS, INJECTION_KIND_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -2457,4 +2457,61 @@ test("signup-privilege: two accounts signed up alike but for one field, and only
       } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
     }
   } finally { if (prev === undefined) delete process.env.CRENEL_T_SIGNUP_PW; else process.env.CRENEL_T_SIGNUP_PW = prev; }
+});
+
+test("one session per account: a proof that logs a declared account in does not leave the run holding a closed session", async () => {
+  // Each login of an account closes its earlier session. The login sets a cookie whatever the password (so a guess is
+  // judged by the declared accounts' own logins), /me names the signed-in account and answers 404 to anyone else.
+  const prev = { a: process.env.CRENEL_T_ONE_A, b: process.env.CRENEL_T_ONE_B };
+  process.env.CRENEL_T_ONE_A = "pw-of-a-Zq7"; process.env.CRENEL_T_ONE_B = "pw-of-b-Lm3";
+  const pw: Record<string, string> = { amelie: "pw-of-a-Zq7", basile: "pw-of-b-Lm3", carole: "not-in-any-list-9fK2" };
+  const live = new Map<string, string>(); // account -> its one session
+  let n = 0, logins = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url!, "http://x");
+    const sid = /(?:^|;\s*)sid=([^;]+)/.exec(req.headers.cookie ?? "")?.[1];
+    const who = [...live.entries()].find(([, s]) => s === sid)?.[0];
+    const send = (st: number, b: string, h: Record<string, string | string[]> = {}) => { res.writeHead(st, { "content-type": "text/html", ...h }); res.end(b); };
+    if (req.method === "GET" && u.pathname === "/") return send(200, `<html><a href="/login">in</a></html>`);
+    if (req.method === "GET" && u.pathname === "/login") return send(200, `<html><form method="post" action="/login"><input name="login"><input name="password" type="password"></form></html>`);
+    if (req.method === "GET" && u.pathname === "/me") return who ? send(200, `<html>signed in as ${who}</html>`) : send(404, "not found");
+    if (req.method === "POST" && u.pathname === "/note") return who ? send(200, "saved") : send(404, "not found");
+    if (req.method === "POST" && u.pathname === "/login") {
+      let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+        const f = new URLSearchParams(c), name = f.get("login") ?? "";
+        if (pw[name] === undefined || pw[name] !== f.get("password")) return send(200, "<html>Login failed!</html>", { "set-cookie": `pre=${++n}; Path=/` });
+        logins++;
+        const s = `s${++n}`; live.set(name, s);
+        return send(302, "", { location: "/", "set-cookie": [`pre=${n}; Path=/`, `sid=${s}; Path=/`] });
+      });
+      return;
+    }
+    return send(404, "not found");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-one-session-"));
+  try {
+    const flow = (username: string, passwordEnv: string) => ({ url: "/login", username, passwordEnv, usernameField: "login", passwordField: "password", format: "form" as const });
+    const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { login: flow("amelie", "CRENEL_T_ONE_A") }, b: { login: flow("basile", "CRENEL_T_ONE_B") } } } } };
+    const me = async (k: "a" | "b") => { const r = await sendAs({ url: "/me", method: "GET", as: k }, k, env); return `${r.status} ${r.body}`; };
+    assert.match(await me("a"), /^200 .*signed in as amelie/);
+    assert.match(await me("b"), /^200 .*signed in as basile/);
+    // A guess at another account's password: judged by the declared accounts' own logins, which open new sessions.
+    const before = logins;
+    const weak = await validateClaim(claim("explore.weak-credential", { username: "carole" }), env);
+    assert.equal(weak.state, "unproven", weak.reason);
+    assert.ok(logins > before, "the proof logged a declared account in");
+    assert.match(await me("a"), /^200 .*signed in as amelie/, "account A is logged in again, not left on a closed session");
+    assert.match(await me("b"), /^200 .*signed in as basile/);
+    // The forged-write proof logs the account in for its own browser: same care.
+    await validateClaim(claim("explore.csrf", { url: "/note", method: "POST", body: { text: "__UNIQUE__" }, bodyType: "form", readUrl: "/me", as: "a" }), env);
+    assert.match(await me("a"), /^200 .*signed in as amelie/);
+    // So does the proof that the login keeps a visitor's cookie.
+    await validateClaim(claim("explore.session-fixation", { as: "b", url: "/me" }), env);
+    assert.match(await me("b"), /^200 .*signed in as basile/);
+  } finally {
+    srv.close(); rmSync(dir, { recursive: true, force: true });
+    for (const [k, v] of [["CRENEL_T_ONE_A", prev.a], ["CRENEL_T_ONE_B", prev.b]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });
