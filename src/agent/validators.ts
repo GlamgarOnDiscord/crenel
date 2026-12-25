@@ -2072,8 +2072,45 @@ const exploreTakeoverValidator: Validator = {
 // the attacker sends the write that names it (objectUrl and body), the owner reads
 // again. The value written is the validator's own unless the model gave one that
 // the object does not already hold, and the owner puts the old value back.
+/**
+ * The cookies a cross-account write sets itself to name the owner's object, or why they are refused, or undefined
+ * when the claim gives none. Such a cookie may carry only what the attacker can know of the owner: one of the owner's
+ * declared or derived identities (its id, the name it logs in with), or a number of ten digits at most that is not
+ * what the owner's own session holds under that name. Anything else could be a credential of the owner the model
+ * read as the owner, and a write sent with it would be the owner's own. The cookie takes the place of its namesake
+ * in the attacker's jar (an application often sets the user's number next to the session at login); the control
+ * sent with no session carries it too, so a cookie that is the whole session shows as a write with no credentials.
+ * Four at most. Pure but for the session it reads.
+ */
+export function targetCookies(given: unknown, env: Pick<ValidatorEnv, "options" | "stagingUrl">, owner: Actor, url: string): Record<string, string> | string | undefined {
+  if (given === undefined || given === null) return undefined;
+  if (typeof given !== "object" || Array.isArray(given)) return "detail.cookies is an object of cookie names and values";
+  const entries = Object.entries(given as Record<string, unknown>);
+  if (!entries.length) return undefined;
+  if (entries.length > 4) return "detail.cookies: four cookies at most";
+  const O = owner.toUpperCase();
+  const acc = owner === "anon" ? undefined : ((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[owner];
+  const held = (sessionCookie(acc, Date.now(), url, env.stagingUrl) ?? "").split(/;\s*/).filter(Boolean);
+  const ospec = (acc as { login?: LoginSpec } | undefined)?.login;
+  const known = new Set([...actorIds(env.options, owner), ...(ospec ? [ospec.usernameEnv ? process.env[ospec.usernameEnv] : ospec.username] : [])].filter((x): x is string => typeof x === "string" && x.length > 0));
+  const out: Record<string, string> = {};
+  for (const [k, v] of entries) {
+    if (!/^[\w.!#$%&'*+^`|~-]{1,64}$/.test(k)) return `detail.cookies: "${k.slice(0, 40)}" is not a cookie name`;
+    if (typeof v !== "string" && typeof v !== "number") return `detail.cookies.${k}: a text or a number`;
+    const value = String(v);
+    if (/[;\s,"\\]/.test(value) || value.length > 256) return `detail.cookies.${k}: the value cannot be written in a Cookie header`;
+    if (!known.has(value)) {
+      const why = `A cookie the attacker could not know would be a credential of ${O}, and the write would be ${O}'s own. Declare accounts.${owner}.id if the value is its id`;
+      if (!/^\d{1,10}$/.test(value)) return `detail.cookies.${k}: the value is neither an identity of account ${O} this run knows (its id, the name it logs in with) nor a short number. ${why}`;
+      if (held.includes(`${k}=${value}`)) return `detail.cookies.${k}: the value is what ${O}'s own session holds under that name, and this run does not know it as an identity of ${O}. ${why}`;
+    }
+    out[k] = value;
+  }
+  return out;
+}
+
 async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string): Promise<ClaimVerdict> {
-  const d = claim.detail as { readUrl?: unknown; objectUrl?: unknown; method?: unknown; body?: unknown; bodyType?: unknown; field?: unknown; value?: unknown; owner?: unknown; attacker?: unknown };
+  const d = claim.detail as { readUrl?: unknown; objectUrl?: unknown; method?: unknown; body?: unknown; bodyType?: unknown; field?: unknown; value?: unknown; owner?: unknown; attacker?: unknown; cookies?: unknown };
   const no = (reason: string, evidence?: Evidence): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: name, reason, evidence });
   if (typeof d.readUrl !== "string" || typeof d.objectUrl !== "string") return no("need detail.readUrl (the owner's read of its object) and detail.objectUrl (where the write goes)");
   if (typeof d.field !== "string" || !d.field) return no("need detail.field: the field of the owner's object the write sets");
@@ -2090,8 +2127,15 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
   const bodyType: "json" | "form" = d.bodyType === "form" ? "form" : "json";
   const base = d.body && typeof d.body === "object" && !Array.isArray(d.body) ? (d.body as Record<string, unknown>) : {};
   const field = d.field;
+  // The write may name the owner's object by a cookie the client sets itself (a user number next to the session)
+  // rather than by its body. Such a cookie goes with the attacker's write and with the control sent with no session,
+  // never with the owner's own writes. It must be no credential: see targetCookies. The owner's session is taken
+  // first, so that what it holds is known when the cookies are judged.
+  if (d.cookies !== undefined) { try { await ensureSessions(((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts as Record<string, { token?: string }> | undefined, env.scope, env.stagingUrl); } catch { /* judged on what is held */ } }
+  const named = targetCookies(d.cookies, env, owner, objUrl);
+  if (typeof named === "string") return no(named);
   const read = async () => { const r = await sendAs({ url: readUrl, method: "GET" }, owner, env, readUrl); return { status: r.status, body: r.body }; };
-  const write = async (who: Actor, v: unknown) => { const { body, contentType } = buildBody(base, { [field]: v }, bodyType); const r = await sendAs({ url: objUrl, method, headers: { "content-type": contentType }, body }, who, env, objUrl); return { status: r.status, body: r.body }; };
+  const write = async (who: Actor, v: unknown) => { const { body, contentType } = buildBody(base, { [field]: v }, bodyType); const r = await sendAs({ url: objUrl, method, headers: { "content-type": contentType }, body, ...(named && who !== owner ? { cookies: named } : {}) }, who, env, objUrl); return { status: r.status, body: r.body }; };
   try {
     const before = await read();
     const v0 = ok2xx(before.status) ? fieldRaw(before.body, field) : undefined;
@@ -2138,7 +2182,7 @@ async function existingObjectWrite(claim: Claim, env: ValidatorEnv, name: string
     // Not put back, and the declared login is dead: the session the value opens is kept, as long as it lasts.
     if (renamed && left.includes("WARNING")) { try { if (await under(value as string)) left += " (the owner now logs in under the value written; that session is kept until it expires)"; } catch { /* the account is lost for this run */ } }
     const sent = buildBody(base, { [field]: value }, bodyType).body;
-    const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}\n${sent.slice(0, 300)}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `${owner.toUpperCase()} read ${pathOnly(readUrl)} before: HTTP ${before.status}; after the same write with no credentials: HTTP ${afterAnon.status}; after the attacker's: HTTP ${after.status}` };
+    const evidence: Evidence = { request: `${method} ${pathOnly(objUrl)} as ${attacker.toUpperCase()}${named ? `\ncookie set by the client: ${Object.entries(named).map(([k, v]) => `${k}=${v}`).join("; ")}` : ""}\n${sent.slice(0, 300)}`, response: `HTTP ${att.status}\n${excerpt(att.body)}`, sha256: sha(att.body), control: `${owner.toUpperCase()} read ${pathOnly(readUrl)} before: HTTP ${before.status}; after the same write with no credentials: HTTP ${afterAnon.status}; after the attacker's: HTTP ${after.status}` };
     if (v.verdict === "written") return { claimId: claim.id, state: "proven", validator: name, reason: `Account ${attacker.toUpperCase()} changes ${owner.toUpperCase()}'s existing object (${owner.toUpperCase()} reads it at ${pathOnly(readUrl)}) through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "high" };
     if (v.verdict === "anon-written") return { claimId: claim.id, state: "proven", validator: name, reason: `No credentials at all change ${owner.toUpperCase()}'s existing object through ${method} ${pathOnly(objUrl)}: ${v.reason}${left}`, evidence, ceiling: "critical" };
     return refute(no(v.reason + left, evidence), v.verdict === "denied" && DENY.has(att.status) && ok2xx(after.status));
