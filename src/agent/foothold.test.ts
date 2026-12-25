@@ -11,7 +11,7 @@ import type { AddressInfo } from "node:net";
 import { Scope } from "../core/scope.js";
 import { injectParam, templateText, validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 import { buildBody, fieldRaw, setPath, withoutField } from "./massassign.js";
-import { claimWriteMethod, footholdRequests } from "./explore.js";
+import { claimRequests, claimUrls, claimWriteMethod, footholdRequests } from "./explore.js";
 
 // A small application with two doors in front of one reflected parameter:
 //   GET /staff/greet?name=   reflects `name` unescaped, for a "staff" role only
@@ -244,6 +244,18 @@ test("claimWriteMethod: a write on an object that exists is gated with its own m
   assert.equal(claimWriteMethod("cross-actor-write", { readUrl: "/profile", objectUrl: "/profile", method: "patch" }), "PATCH");
   assert.equal(claimWriteMethod("cross-actor-write", { readUrl: "/profile", objectUrl: "/profile" }), "PUT");
   assert.equal(claimWriteMethod("cross-actor-write", { createUrl: "/notes", objectUrl: "/notes/:id" }), "POST");
+});
+
+test("signup-privilege: the gate is shown the sign-up and the login as the POSTs they are, the page as a read", () => {
+  const d = { url: "/register", gateUrl: "/admin", field: "is_admin", value: "1" };
+  const urls = claimUrls("signup-privilege", d, "http://t", () => "/login")!, write = claimWriteMethod("signup-privilege", d);
+  assert.equal(write, "POST");
+  assert.deepEqual(claimRequests("signup-privilege", urls, write, write!), [{ method: "POST", url: "http://t/register" }, { method: "GET", url: "http://t/admin" }, { method: "POST", url: "http://t/login" }]);
+  // No declared login: the two addresses of the claim, and the validator says what is missing.
+  assert.deepEqual(claimRequests("signup-privilege", claimUrls("signup-privilege", d, "http://t", () => undefined)!, write, write!).map((r) => r.method), ["POST", "GET"]);
+  // Another class: only the first address is the write.
+  assert.deepEqual(claimRequests("priv-escalation", ["http://t/me", "http://t/admin", "http://t/x"], "PUT", "PUT").map((r) => r.method), ["PUT", "GET", "GET"]);
+  assert.deepEqual(claimRequests("replay", ["http://t/a"], null, "GET"), [{ method: "GET", url: "http://t/a" }]);
 });
 
 test("lfi in a path segment: encoded traversal is proven with a control; a server that serves nothing outside is not", async () => {

@@ -846,7 +846,7 @@ export class Explorer {
     else if (writes && this.d.mode !== "full") verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state: only in "full" exploration` };
     else if (writes && !this.scope.allowActiveTesting) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: `this proof sends ${writes}, which changes state, and allowActiveTesting is off in the config` };
     // A proof that writes is approved as a write, with its real method, every time (never on a read's approval).
-    else if (urls.length && !(await this.gateFor(writes ? "explore.write" : "explore.http", [...(own ?? []).map((url, i) => ({ method: i === 0 && ownWrite ? sentMethod : "GET", url })), ...(foothold?.requests ?? [])]))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "the gate refused the replay: nothing was sent" };
+    else if (urls.length && !(await this.gateFor(writes ? "explore.write" : "explore.http", [...claimRequests(a.class, own ?? [], ownWrite, sentMethod), ...(foothold?.requests ?? [])]))) verdict = { claimId: claim.id, state: "unproven", validator: null, reason: "the gate refused the replay: nothing was sent" };
     else {
       if (!urls.length) env = { ...env, scope: offline };
       verdict = await validateClaim(claim, { ...env, onActor: (x) => actors.add(x) });
@@ -964,6 +964,12 @@ const claimCost = (cls: keyof typeof CLAIM_CLASSES, detail: Record<string, unkno
 const CLAIM_COST: Partial<Record<keyof typeof CLAIM_CLASSES, number>> = { injection: 53, graphql: 13, "cross-actor-write": 8, "user-enum": 4, "priv-escalation": 8, "data-exposure": 4, bfla: 6, "jwt-forge": 33, "mass-assignment": 9, "cross-actor": 6, "account-takeover": 16, "no-rate-limit": 26, "weak-credential": 28, "error-disclosure": 2, "throttle-bypass": 60, csrf: 12, "session-fixation": 18, "session-forge": 12, "signup-privilege": 26 };
 
 /** The state-changing method a claim's validator sends to its first URL, or null when it only reads. */
+/** What the gate is shown for a claim's own addresses, in the order claimUrls lists them: the first is the write,
+ * when the proof writes. A sign-up proof also posts to the login its new accounts go through (the third it lists). */
+export function claimRequests(cls: keyof typeof CLAIM_CLASSES, urls: string[], write: string | null, sent: string): { method: string; url: string }[] {
+  return urls.map((url, i) => ({ method: write && (i === 0 || (cls === "signup-privilege" && i === 2)) ? sent : "GET", url }));
+}
+
 export function claimWriteMethod(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>): string | null {
   const m = (x: unknown) => (typeof x === "string" && x ? x.toUpperCase() : null);
   const isWrite = (x: string) => x !== "GET" && x !== "HEAD";
@@ -1012,7 +1018,7 @@ export function footholdRequests(d: Record<string, unknown>, base?: string): { u
 }
 
 /** The URLs a claim's validator will request (null: nothing to replay; [] for a file). */
-function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, base?: string, loginOf?: (actor: unknown) => string | undefined): string[] | null {
+export function claimUrls(cls: keyof typeof CLAIM_CLASSES, d: Record<string, unknown>, base?: string, loginOf?: (actor: unknown) => string | undefined): string[] | null {
   if (cls === "file-match") return typeof d.file === "string" ? [] : null;
   // These two proofs talk to a login the config declares, never to a URL of the claim.
   if (cls === "no-rate-limit" || cls === "weak-credential") {

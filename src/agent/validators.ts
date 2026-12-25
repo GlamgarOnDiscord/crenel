@@ -2725,7 +2725,8 @@ const exploreSignupPrivValidator: Validator = {
     const url = resolveExploreUrl(d.url, env.stagingUrl), gate = resolveExploreUrl(d.gateUrl, env.stagingUrl);
     if (!url || !gate) return no("not http(s) URLs");
     if (!env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the sign-up goes only to the declared stagingUrl's origin");
-    if (!env.scope.isHostAllowed(gate)) return no("off-scope gate host");
+    // The gate is read with the sessions of the accounts just created: they go to the origin that opened them, and no other.
+    if (new URL(gate).origin !== new URL(env.stagingUrl).origin) return no("the gate is read only on the declared stagingUrl's origin: a new account's session is not sent anywhere else");
     const member = parseActor(d.as) ?? "a";
     if (member === "anon") return no("need detail.as: a declared account that holds no privilege");
     if (!actorCred(env.options, member)) return no(`no session for account ${member.toUpperCase()}`);

@@ -2444,8 +2444,12 @@ test("signup-privilege: two accounts signed up alike but for one field, and only
           const bad = await validateClaim(claim("explore.signup-privilege", { ...detail, body: { email: "__UNIQUE__@crenel.test", password: "__PASSWORD__" } }), env);
           assert.match(bad.reason, /^the sign-up was refused \(HTTP 422, sent as form\) before the field was added: nothing was tested/);
           assert.equal(bad.left, undefined);
-          // Without active mode nothing is sent.
+          // A gate on another origin, even an allowed one, is never read with a new account's session: nothing is sent.
           const before = signups;
+          const away = await validateClaim(claim("explore.signup-privilege", { ...detail, gateUrl: "http://127.0.0.1:9/admin" }), env);
+          assert.match(away.reason, /the gate is read only on the declared stagingUrl's origin/);
+          assert.equal(signups, before);
+          // Without active mode nothing is sent.
           const ro = await validateClaim(claim("explore.signup-privilege", detail), { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }) });
           assert.match(ro.reason, /needs allowActiveTesting/);
           assert.equal(signups, before);
