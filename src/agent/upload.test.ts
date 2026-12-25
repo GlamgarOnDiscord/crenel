@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { codeFile, markupFile, servedCandidates, serverKind, uploadOracle, type Served } from "./upload.js";
+import { codeFile, markupFile, servedCandidates, serverKind, uploadOracle, type Served, fileForm, emptiedFields } from "./upload.js";
 
 const s = (status: number, body: string, contentType = "text/html", extra: Partial<Served> = {}): Served => ({ status, body, contentType, ...extra });
 const gone = s(404, "not found");
@@ -60,4 +60,19 @@ test("servedCandidates: the address that names the file, then what the page carr
   // Another origin is never a candidate.
   assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: `<a href="https://cdn.example/cr1.html">x</a>` } }), []);
   assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: "", location: "/files/77.html" } }), ["http://t/files/77.html"]);
+});
+
+test("fileForm, emptiedFields: the form around the file field, how a browser sends it, and what a write emptied", () => {
+  const page = (name: string, bio: string, enctype = "") => `<form action="/search"><input name="q" value="x"></form><!-- <form><input type="file" name="pic"><input name="old" value="1"></form> --><form method="post"${enctype}><input name="name" value="${name}"><textarea name="bio">${bio}</textarea><input type="password" name="password" value="s3cret"><input type=file name=pic><input type="file" name="other"><button name="go">Save</button></form>`;
+  const before = fileForm(page("Ada &amp; Co", "Tea"), "pic");
+  assert.deepEqual(before, { multipart: false, values: { name: "Ada & Co", bio: "Tea" } }, "the other form, the commented one, the password and the files are left out");
+  assert.equal(fileForm(page("Ada", "Tea", ' enctype="multipart/form-data"'), "pic")?.multipart, true);
+  assert.equal(fileForm(page("Ada", "Tea"), "avatar"), null, "no form with that file field");
+  assert.equal(fileForm("<h1>Sign in</h1><form><input name=user></form>", "pic"), null);
+  assert.deepEqual(emptiedFields(before!.values, fileForm(page("", "Tea"), "pic")!.values), ["name"]);
+  assert.deepEqual(emptiedFields(before!.values, fileForm(page("", ""), "pic")!.values), ["name", "bio"]);
+  assert.deepEqual(emptiedFields(before!.values, fileForm(page("Bob", "Coffee"), "pic")!.values), [], "a changed value is not an emptied one");
+  assert.deepEqual(emptiedFields({ name: "", bio: "Tea" }, { name: "", bio: "Tea" }), [], "empty before is not emptied");
+  assert.deepEqual(emptiedFields(before!.values, undefined), [], "another page answered: nothing is concluded");
+  assert.deepEqual(emptiedFields(before!.values, { bio: "Tea" }), [], "a field the page no longer shows is not counted");
 });

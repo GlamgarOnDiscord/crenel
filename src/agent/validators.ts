@@ -47,7 +47,7 @@ import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, holdSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle, routeId } from "./takeover.js";
-import { uploadOracle, servedCandidates, serverKind, markupFile, codeFile, CODE_KINDS, type Served } from "./upload.js";
+import { uploadOracle, servedCandidates, serverKind, markupFile, codeFile, fileForm, emptiedFields, CODE_KINDS, type Served } from "./upload.js";
 import { login, loginAttempt, loginShape, loginUrl, sessionHeaders, type LoginSpec, type Session } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
@@ -3658,13 +3658,24 @@ const exploreUploadValidator: Validator = {
     const method = typeof d.method === "string" && d.method.toUpperCase() === "PUT" ? "PUT" : "POST";
     const fields = d.fields && typeof d.fields === "object" && !Array.isArray(d.fields) ? Object.entries(d.fields as Record<string, unknown>).map(([k, x]) => [k, String(x ?? "")] as const) : [];
     const plain = (x: string) => x.replace(/["\r\n]/g, "");
-    const multipart = (name: string, type: string, content: string) => {
+    // What the form showed in its other fields, once an upload was seen to empty them: sent along with the next file.
+    let shown: Record<string, string> = {}, wiped = "";
+    const multipart = (name: string, type: string, content: string, others: (readonly [string, string])[] = [...fields, ...Object.entries(shown).filter(([k]) => !fields.some(([f]) => f === k))]) => {
       const b = `----crenel${randomBytes(12).toString("hex")}`;
-      const parts = fields.map(([k, x]) => `--${b}\r\nContent-Disposition: form-data; name="${plain(k)}"\r\n\r\n${x}\r\n`);
+      const parts = others.map(([k, x]) => `--${b}\r\nContent-Disposition: form-data; name="${plain(k)}"\r\n\r\n${x}\r\n`);
       parts.push(`--${b}\r\nContent-Disposition: form-data; name="${plain(d.field as string)}"; filename="${name}"\r\nContent-Type: ${type}\r\n\r\n${content}\r\n--${b}--\r\n`);
       return { body: parts.join(""), contentType: `multipart/form-data; boundary=${b}` };
     };
     const page = async () => (readUrl ? (await sendAs({ url: readUrl, method: "GET" }, actor, env, readUrl)).body : undefined);
+    // A route that does not read a multipart body reads no field of it, and one that then saves the form saves it
+    // empty: the account's own record is wiped by the upload meant to test it. The form is sent back the way a
+    // browser sends it, with what the page showed before, and the page is read again.
+    const putBack = async (form: { multipart: boolean; values: Record<string, string> }): Promise<boolean> => {
+      const sent = form.multipart ? multipart("", "application/octet-stream", "", Object.entries(form.values)) : { body: new URLSearchParams(form.values).toString(), contentType: "application/x-www-form-urlencoded" };
+      await sendAs({ url, method, headers: { "content-type": sent.contentType }, body: sent.body }, actor, env, url, undefined, false);
+      const now = await page(), f = now === undefined ? null : fileForm(now, d.field as string);
+      return !!f && !emptiedFields(form.values, f.values).length;
+    };
     const get = async (u: string, as: Actor | undefined): Promise<Served> => { const r = await sendAs({ url: u, method: "GET" }, as, env, u, undefined, false); signs.poweredBy ??= r.headers.get("x-powered-by"); signs.server ??= r.headers.get("server"); return { status: r.status, body: r.body, contentType: r.headers.get("content-type") ?? "", disposition: r.headers.get("content-disposition"), csp: r.headers.get("content-security-policy") }; };
     // What the responses show of the server's language. The name of the account's session cookie is one sign; its value is never read.
     const cookieName = cred ? /^cookie\s+([^=;\s]+)=/.exec(cred)?.[1] : undefined;
@@ -3695,6 +3706,16 @@ const exploreUploadValidator: Validator = {
           }
           if (last.verdict !== "no") break;
         }
+        const form = before === undefined ? null : fileForm(before, d.field as string);
+        const gone = form ? emptiedFields(form.values, after === undefined ? undefined : fileForm(after, d.field as string)?.values) : [];
+        if (form && gone.length) {
+          const back = await putBack(form);
+          const what = `the upload emptied ${gone.length} field${gone.length > 1 ? "s" : ""} of the form ${pathOnly(readUrl!)} shows around "${(d.field as string).slice(0, 60)}" (${gone.slice(0, 6).map((n) => n.slice(0, 40)).join(", ")})`;
+          const then = `the form was sent back as the page showed it before, ${back ? "and the page shows the values again" : `but the page still shows them empty: ${actor && actor !== "anon" ? `account ${actor.toUpperCase()}'s` : "the"} record is left changed`}`;
+          // Nothing found and a record emptied: the body was not read, and another file would empty the record again.
+          if (last.verdict === "no") { last = { ...last, reason: `${what}: the route did not read them from a multipart body${form.multipart ? "" : " (a browser sends that form url-encoded, the file's name in place of the file)"}, so no other file was sent; ${then}` }; break; }
+          shown = form.values; wiped = `; ${what}; ${then}`;
+        }
         if (last.verdict !== "no") break;
       }
       return last;
@@ -3711,7 +3732,7 @@ const exploreUploadValidator: Validator = {
       // The second file goes the way the first was taken (its honest type, or as an image).
       const c = cf ? await put(cf, (body) => body.includes(cf.expected) || body.includes(cf.source), (served, control) => uploadOracle({ served, control, expected: cf.expected, source: cf.source }), [m.declared === mf.type ? cf.type : "image/png"]) : undefined;
       const kept = [m, c].flatMap((x) => (x?.at ? [pathOnly(x.at)] : []));
-      const stays = kept.length ? `; ${kept.join(" and ")} stay${kept.length > 1 ? "" : "s"} on the server, in the place the upload fills: delete ${kept.length > 1 ? "them" : "it"}` : "";
+      const stays = kept.length ? `; ${kept.join(" and ")} stay${kept.length > 1 ? "" : "s"} on the server, in the place the upload fills: delete ${kept.length > 1 ? "them" : "it"}${wiped}` : wiped;
       const as = (x: Put, honest: string) => (x.declared !== honest ? `, declared as ${x.declared} (the type a client declares is its own to choose)` : "");
       const by = actor && actor !== "anon" ? `account ${actor.toUpperCase()}` : "a caller with no session";
       // The answer that decides: the file that ran, else the page served. Its body is kept, capped, with its hash.

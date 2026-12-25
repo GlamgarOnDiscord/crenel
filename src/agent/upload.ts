@@ -15,6 +15,7 @@
 
 import { actingPath } from "./gate.js";
 import { cspForbidsInline } from "./inject.js";
+import { formField } from "./massassign.js";
 
 export interface Served { status: number; body: string; contentType: string; disposition?: string | null; csp?: string | null }
 const ok2xx = (s: number) => s >= 200 && s < 300;
@@ -78,6 +79,40 @@ export function servedCandidates(input: { name: string; uploadUrl: string; respo
   }
   if (input.dir) add(input.name, new URL(input.dir.endsWith("/") ? input.dir : `${input.dir}/`, input.uploadUrl).toString());
   return out.slice(0, 4);
+}
+
+/**
+ * The form a page shows around a file field: how a browser sends it, and the value of each of its other named
+ * controls. A form with no multipart enctype is sent url-encoded, the file's name in place of the file. Passwords,
+ * files and buttons have no value to read. Null when the page shows no form with that file field. Pure.
+ */
+export function fileForm(html: string, field: string): { multipart: boolean; values: Record<string, string> } | null {
+  for (const m of html.replace(/<!--[\s\S]*?-->/g, "").matchAll(/<form\b([^>]*)>([\s\S]*?)(?:<\/form>|(?=<form\b)|$)/gi)) {
+    const inner = m[2] ?? "", names: string[] = [];
+    let file = false;
+    for (const c of inner.matchAll(/<(input|textarea|select)\b[^>]*>/gi)) {
+      const name = /\sname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(c[0]);
+      const n = name ? name[1] ?? name[2] ?? name[3] ?? "" : "";
+      if (!n) continue;
+      if (c[1]!.toLowerCase() === "input" && /\stype\s*=\s*["']?file\b/i.test(c[0])) { if (n === field) file = true; continue; }
+      if (!names.includes(n)) names.push(n);
+    }
+    if (!file) continue;
+    const values: Record<string, string> = {};
+    for (const n of names) { const v = formField(inner, n); if (v !== undefined) values[n] = v; }
+    return { multipart: /\senctype\s*=\s*["']?multipart\/form-data/i.test(` ${m[1] ?? ""}`), values };
+  }
+  return null;
+}
+
+/**
+ * The fields a write emptied: those the form showed with a value before it and shows empty after it. A route that
+ * does not read a multipart body reads no field of it, and one that then saves the form saves it empty: the
+ * account's own record is wiped by the upload meant to test it. A field the page no longer shows is not counted
+ * (another page answered). Pure.
+ */
+export function emptiedFields(before: Record<string, string>, after: Record<string, string> | undefined): string[] {
+  return after ? Object.keys(before).filter((n) => before[n] !== "" && after[n] === "") : [];
 }
 
 const ACTIVE_TYPE = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)\b/i;
