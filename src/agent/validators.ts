@@ -36,6 +36,7 @@ import { crossWriteOracle } from "./xwrite.js";
 import { userEnumOracle } from "./userenum.js";
 import { timingOracle } from "./timing.js";
 import { gateDenied, privEscOracle } from "./privesc.js";
+import { signupControls, signupPrivOracle } from "./signup.js";
 import { bflaOracle } from "./bfla.js";
 import { massAssignOracle, buildBody, setPath, withoutField, fieldRaw, fieldValue, createdId, createAssignOracle, privilegeField } from "./massassign.js";
 import { corsOracle } from "./cors.js";
@@ -45,7 +46,7 @@ import { reuseOracle } from "./reuse.js";
 import { flagOracle } from "./flag.js";
 import { ensureSessions, forgetSession, holdSession, sessionCookie, sessionToken, sessionCredential } from "./sessions.js";
 import { takeoverOracle } from "./takeover.js";
-import { login, loginAttempt, loginShape, loginUrl, type LoginSpec } from "../checks/session.js";
+import { login, loginAttempt, loginShape, loginUrl, sessionHeaders, type LoginSpec, type Session } from "../checks/session.js";
 import { credentialLeak, MIN_PASSWORD, usablePassword, type CredentialForm } from "./credleak.js";
 import { redirectOracle, redirectHost, type RedirectResp } from "./redirect.js";
 import { writeLikeBrowser } from "./formtoken.js";
@@ -2708,6 +2709,88 @@ const exploreJwtForgeValidator: Validator = {
   },
 };
 
+/* explore.signup-privilege: a sign-up that takes a field giving the new account an access. Two accounts are
+ * created, one as the form is and one with the field; each logs in through the declared flow, and the gate is read
+ * under each. See signup.ts for what makes the difference a proof. The accounts cannot be taken back: they are named. */
+const exploreSignupPrivValidator: Validator = {
+  class: "explore.signup-privilege",
+  name: "privilege at sign-up (a gate refused to an account signed up as the form is, open to one signed up with a field)",
+  async validate(claim, env) {
+    const d = claim.detail as { url?: unknown; body?: unknown; field?: unknown; value?: unknown; gateUrl?: unknown; login?: unknown; bodyType?: unknown; as?: unknown };
+    const no = (reason: string, evidence?: Evidence, left?: string): ClaimVerdict => ({ claimId: claim.id, state: "unproven", validator: this.name, reason, evidence, ...(left ? { left } : {}) });
+    if (!env.scope.allowActiveTesting) return no("a sign-up creates accounts: needs allowActiveTesting");
+    if (typeof d.url !== "string" || typeof d.gateUrl !== "string") return no("need detail.url (the sign-up endpoint) and detail.gateUrl (a page or endpoint an ordinary account cannot reach)");
+    if (typeof d.field !== "string" || !d.field || d.value === undefined) return no("need detail.field and detail.value (the field the sign-up should not take)");
+    if (!d.body || typeof d.body !== "object" || Array.isArray(d.body)) return no("need detail.body: the fields of the sign-up, as an object");
+    const url = resolveExploreUrl(d.url, env.stagingUrl), gate = resolveExploreUrl(d.gateUrl, env.stagingUrl);
+    if (!url || !gate) return no("not http(s) URLs");
+    if (!env.stagingUrl || new URL(url).origin !== new URL(env.stagingUrl).origin) return no("the sign-up goes only to the declared stagingUrl's origin");
+    // The gate is read with the sessions of the accounts just created: they go to the origin that opened them, and no other.
+    if (new URL(gate).origin !== new URL(env.stagingUrl).origin) return no("the gate is read only on the declared stagingUrl's origin: a new account's session is not sent anywhere else");
+    const member = parseActor(d.as) ?? "a";
+    if (member === "anon") return no("need detail.as: a declared account that holds no privilege");
+    if (!actorCred(env.options, member)) return no(`no session for account ${member.toUpperCase()}`);
+    const spec = (((env.options["authz-matrix"] ?? {}) as AuthzOptions).accounts?.[member] as { login?: LoginSpec } | undefined)?.login;
+    if (!spec) return no(`account ${member.toUpperCase()} declares no login flow: a new account has no way to sign in that this validator knows`);
+    // A body that already sets the field would give it to the control too: it is taken out, the probe puts it back.
+    const stripped = withoutField(d.body as Record<string, unknown>, d.field), text = JSON.stringify(stripped.base);
+    const setAs = !d.field.includes(".") && stripped.path ? stripped.path : d.field;
+    if (!text.includes("__UNIQUE__") || !text.includes("__PASSWORD__")) return no('detail.body needs "__UNIQUE__" where the new account\'s name or address goes and "__PASSWORD__" where its password goes: the validator creates two accounts of its own');
+    // What the new account types at the login: said by the claim, else the sign-up field named as the login's own.
+    const own = (stripped.base as Record<string, unknown>)[spec.usernameField ?? "username"];
+    const nameTpl = typeof d.login === "string" && d.login ? d.login : typeof own === "string" ? own : "";
+    if (!nameTpl.includes("__UNIQUE__")) return no(`need detail.login: what the new account logs in with, with "__UNIQUE__" in it (the sign-up body has no "${spec.usernameField ?? "username"}" field to take it from)`);
+    const bodyType: "json" | "form" = d.bodyType === "form" || (d.bodyType !== "json" && spec.format === "form") ? "form" : "json";
+    const lctx = { stagingUrl: env.stagingUrl, scope: env.scope } as unknown as CheckContext;
+    const gateAs = async (headers: Record<string, string>) => { const r = await safeFetch(gate, env.scope, { method: "GET", headers, followRedirects: false }); return { status: r.status, body: r.body, location: r.headers.get("location") ?? undefined }; };
+    const declared = async (a: Actor) => { const r = await sendAs({ url: gate, method: "GET", as: a }, a, env, gate, undefined, false); return { status: r.status, body: r.body, location: r.headers.get("location") ?? undefined }; };
+    const made: string[] = [];
+    const left = () => (made.length ? `${made.length === 1 ? "account" : "accounts"} ${made.map((n) => `"${n}"`).join(" and ")} created through ${pathOnly(url)} and left in place: delete ${made.length === 1 ? "it" : "them"}` : undefined);
+    /** One new account: signed up (with the field or without), then logged in through the declared flow. */
+    const account = async (withField: boolean) => {
+      const u = nonce("u"), pw = `Cr-9a${randomBytes(12).toString("base64url")}`, name = nameTpl.replace(/__UNIQUE__/g, u);
+      const fields = JSON.parse(text.replace(/__UNIQUE__/g, u).replace(/__PASSWORD__/g, () => JSON.stringify(pw).slice(1, -1))) as Record<string, unknown>;
+      const { body, contentType } = buildBody(fields, withField ? { [setAs]: d.value } : null, bodyType);
+      const signup = await sendAs({ url, method: "POST", headers: { "content-type": contentType }, body, as: "anon" }, "anon", env, url, undefined, false);
+      if (signup.status >= 400) return { name, signup: signup.status };
+      made.push(name);
+      const a = await loginAttempt(lctx, spec, name, pw, process.env, undefined, `signup ${u}`);
+      if (a.status >= 500) throw new Error(`the login answered ${a.status}`);
+      const session: Session | null = a.session ?? (a.pageCookie ? { cookie: a.pageCookie } : null);
+      return { name, signup: signup.status, session, seen: { session: !!session, shape: loginShape(a) } };
+    };
+    let anon, mem, plain, wrong, plain1, raised, raisedGate, plain2;
+    try {
+      anon = await declared("anon");
+      mem = await declared(member);
+      // No account is created for a gate that is not a boundary an ordinary account is behind.
+      const broken = signupControls({ gateUrl: gate, anon, member: mem });
+      if (broken) return no(broken.reason, { request: `GET ${pathOnly(gate)} without a session, then as ${member.toUpperCase()}`, response: `HTTP ${anon.status}, ${mem.status}` });
+      plain = await account(false);
+      if (!plain.seen) return no(`the sign-up was refused (HTTP ${plain.signup}, sent as ${bodyType}) before the field was added: nothing was tested. Check detail.url, detail.bodyType and the fields of detail.body against the sign-up's own form`);
+      const w = await loginAttempt(lctx, spec, plain.name, `Cr-${randomBytes(12).toString("base64url")}`, process.env, undefined, `signup wrong ${plain.name}`);
+      if (w.status >= 500) throw new Error(`the login answered ${w.status}`);
+      wrong = { shape: loginShape(w) };
+      // The second account is only created once the first is shown to be a control: signed in, and refused.
+      if (!plain.session || plain.seen.shape === wrong.shape) plain1 = plain2 = raisedGate = { status: 0, body: "" };
+      else {
+        plain1 = await gateAs(sessionHeaders(plain.session));
+        if (!gateDenied(plain1, gate)) plain2 = raisedGate = plain1;
+        else {
+          raised = await account(true);
+          raisedGate = raised.session ? await gateAs(sessionHeaders(raised.session)) : { status: 0, body: "" };
+          plain2 = await gateAs(sessionHeaders(plain.session));
+        }
+      }
+    } catch (e) { return no(`request failed: ${(e as Error).message}`, undefined, left()); }
+    if (raised && !raised.seen) return no(`the sign-up was refused once the field was added (HTTP ${raised.signup}, against ${plain.signup} without it): the application does not take "${d.field}" there`, undefined, left());
+    const r = signupPrivOracle({ gateUrl: gate, anon, member: mem, plainLogin: plain.seen, wrongLogin: wrong, plain1, plain2, raisedLogin: raised?.seen ?? { session: false, shape: "" }, raised: raisedGate });
+    const evidence: Evidence = { request: `POST ${pathOnly(url)} twice, without then with {"${d.field}": ${JSON.stringify(d.value)}}; each account logs in at ${pathOnly(loginUrl(lctx, spec))}, gate GET ${pathOnly(gate)}`, response: r.reason, control: `gate without a session: HTTP ${anon.status}; as ${member.toUpperCase()}: HTTP ${mem.status}; as the account signed up without the field: HTTP ${plain1.status}, ${plain2.status}; a wrong password for it: ${wrong.shape.trim()}, its own: ${plain.seen.shape.trim()}` };
+    if (r.verdict === "escalated") return { claimId: claim.id, state: "proven", validator: this.name, reason: `Privilege at sign-up at ${pathOnly(url)}: ${r.reason}; ${left()}`, evidence, ceiling: "critical", left: left() };
+    return refute(no(r.reason, evidence, left()), r.held);
+  },
+};
+
 /* explore.session-forge: a session cookie that names its account where the client can rewrite it. Nothing comes
    from the model but the page. The validator takes the attacker's own cookie, writes the victim's name in place of
    the attacker's in the one cookie that carries it readable, and reads the page: it must be the victim's page, while
@@ -3094,7 +3177,7 @@ const exploreWeakCredentialValidator: Validator = {
 };
 const one_ = (s: string) => s.replace(/\s+/g, " ").slice(0, 80);
 
-export const GENERIC_VALIDATORS: Validator[] = [exploreSessionForgeValidator, exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator, exploreFixationValidator];
+export const GENERIC_VALIDATORS: Validator[] = [exploreSessionForgeValidator, exploreReplayValidator, exploreCrossActorValidator, exploreSecretValidator, exploreCredentialValidator, exploreFileValidator, exploreInjectionValidator, exploreSsrfValidator, exploreStoredXssValidator, exploreDomXssValidator, exploreLfiValidator, exploreJwtNoneValidator, exploreMassAssignValidator, exploreCorsValidator, exploreReuseValidator, exploreRedirectValidator, exploreGraphqlValidator, exploreJwtForgeValidator, exploreCrossWriteValidator, exploreTakeoverValidator, exploreRateLimitValidator, exploreWeakCredentialValidator, exploreUserEnumValidator, exploreePrivEscValidator, exploreSignupPrivValidator, exploreDataExposureValidator, exploreBflaValidator, exploreFlagValidator, exploreErrorDisclosureValidator, exploreThrottleBypassValidator, exploreCsrfValidator, exploreFixationValidator];
 
 export const VALIDATORS: Validator[] = [authzValidator, baasValidator, headerValidator, replayValidator, fileReplayValidator, plainHttpValidator, ...GENERIC_VALIDATORS];
 

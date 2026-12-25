@@ -2370,3 +2370,91 @@ test("probeBreaker: probing stops when the first request times out, or after two
   for (let i = 0; i < 5; i++) await assert.rejects(errors.run(refused));
   assert.equal(errors.halted(), null);
 });
+
+test("signup-privilege: two accounts signed up alike but for one field, and only that one reaches the gate", async () => {
+  // A page application: form login (a cookie), sign-up at /register, an admin page that sends a member home and a
+  // visitor to the login. "takes": the sign-up stores is_admin. "ignores": it does not. "all": every new account is
+  // an administrator. "open": the page answers any signed-in account. "nologin": new accounts cannot sign in.
+  // "samecookie": the login sets a cookie and redirects alike whatever the password. "strict": a body with the
+  // field is refused. Every form carries an anti-forgery token of its page.
+  const prev = process.env.CRENEL_T_SIGNUP_PW;
+  process.env.CRENEL_T_SIGNUP_PW = "pw-of-a";
+  try {
+    for (const mode of ["takes", "ignores", "all", "open", "nologin", "samecookie", "strict"] as const) {
+      const users = new Map<string, { pw: string; admin: boolean }>([["a@x.io", { pw: "pw-of-a", admin: false }]]);
+      const sessions = new Map<string, string>();
+      let n = 0, signups = 0;
+      const srv = createServer((req, res) => {
+        const u = new URL(req.url!, "http://x");
+        const cookies = Object.fromEntries((req.headers.cookie ?? "").split(/;\s*/).filter(Boolean).map((c) => c.split("=") as [string, string]));
+        const who = sessions.get(cookies.sid ?? ""), me = who ? users.get(who) : undefined;
+        const send = (st: number, b: string, h: Record<string, string | string[]> = {}) => { res.writeHead(st, { "content-type": "text/html", ...h }); res.end(b); };
+        const form = (action: string) => send(200, `<html><form method="post" action="${action}"><input type="hidden" name="_tok" value="tok-Zq7pL0mNw3XeR8tYu2IoB5vC"><input name="email"><input name="password" type="password"></form></html>`);
+        if (req.method === "GET" && u.pathname === "/") return send(200, `<html><a href="/login">in</a> <a href="/register">new</a></html>`);
+        if (req.method === "GET" && (u.pathname === "/login" || u.pathname === "/register")) return form(u.pathname);
+        if (req.method === "GET" && u.pathname === "/home") return send(200, "<html>home</html>");
+        if (req.method === "GET" && u.pathname === "/admin") return !me ? send(302, "", { location: "/login" }) : me.admin || mode === "open" ? send(200, "<html>every account</html>") : send(302, "", { location: "/home" });
+        if (req.method !== "POST") return send(404, "nope");
+        let c = ""; req.on("data", (d) => (c += d)); req.on("end", () => {
+          const f = new URLSearchParams(c);
+          if (f.get("_tok") !== "tok-Zq7pL0mNw3XeR8tYu2IoB5vC") return send(419, "page expired");
+          if (u.pathname === "/register") {
+            if (!f.get("email") || !f.get("password") || f.get("password") !== f.get("password_confirmation")) return send(422, "invalid");
+            if (mode === "strict" && f.has("is_admin")) return send(422, "unknown field");
+            signups++;
+            users.set(f.get("email")!, { pw: f.get("password")!, admin: mode === "all" || (mode === "takes" && f.get("is_admin") === "1") });
+            return send(302, "", { location: "/login" });
+          }
+          if (u.pathname === "/login") {
+            const x = users.get(f.get("email") ?? ""), ok = !!x && x.pw === f.get("password") && (mode !== "nologin" || f.get("email") === "a@x.io");
+            if (mode === "samecookie") { const sid = `s${++n}`; if (ok) sessions.set(sid, f.get("email")!); return send(302, "", { location: "/home", "set-cookie": `sid=${sid}; Path=/` }); }
+            if (!ok) return send(302, "", { location: "/login" });
+            const sid = `s${++n}`; sessions.set(sid, f.get("email")!);
+            return send(302, "", { location: "/home", "set-cookie": `sid=${sid}; Path=/` });
+          }
+          return send(404, "nope");
+        });
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      const dir = mkdtempSync(join(tmpdir(), "crenel-signup-"));
+      try {
+        const login = { url: "/login", username: "a@x.io", passwordEnv: "CRENEL_T_SIGNUP_PW", usernameField: "email", passwordField: "password", format: "form" as const };
+        const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: true }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { login } } } } };
+        const detail = { url: "/register", body: { email: "__UNIQUE__@crenel.test", password: "__PASSWORD__", password_confirmation: "__PASSWORD__" }, field: "is_admin", value: "1", gateUrl: "/admin" };
+        const v = await validateClaim(claim("explore.signup-privilege", detail), env);
+        assert.equal(v.state, mode === "takes" ? "proven" : "unproven", `${mode}: ${v.reason}`);
+        const made = [...users.keys()].filter((k) => k !== "a@x.io");
+        if (mode === "takes") {
+          assert.match(v.reason, /^Privilege at sign-up at \/register: the gate refuses a caller with no session \(HTTP 302 to \/login\), the declared account \(HTTP 302 to \/home\) and an account signed up as the form is \(HTTP 302 to \/home, before and after\), and answers the account signed up with the field \(HTTP 200\)/);
+          assert.equal(signups, 2);
+          for (const m of made) assert.ok(v.left?.includes(`"${m}"`), "each account left on the target is named");
+          assert.doesNotMatch(JSON.stringify(v), /Cr-9a/, "no password of a created account is in the verdict");
+        }
+        if (mode === "ignores") { assert.equal(v.refuted, true, v.reason); assert.match(v.reason, /still refuses the account signed up with the field \(HTTP 302 to \/home\)/); assert.equal(signups, 2); assert.ok(v.left); }
+        // Every new account is an administrator: the field is not what opens the gate, and no second account is made.
+        if (mode === "all") { assert.match(v.reason, /without the field reaches the gate/); assert.equal(signups, 1); assert.notEqual(v.refuted, true); }
+        // Not a boundary an ordinary account is behind: nothing is created.
+        if (mode === "open") { assert.match(v.reason, /does not refuse the declared account/); assert.equal(signups, 0); assert.equal(v.left, undefined); }
+        if (mode === "nologin") { assert.match(v.reason, /did not get a session from the declared login/); assert.equal(signups, 1); }
+        if (mode === "samecookie") { assert.match(v.reason, /as it answers a wrong one/); assert.equal(signups, 1); }
+        if (mode === "strict") { assert.match(v.reason, /refused once the field was added \(HTTP 422, against 302 without it\)/); assert.equal(signups, 1); assert.notEqual(v.state, "proven"); }
+        // A sign-up the server refuses as written tested nothing, and says what to check.
+        if (mode === "takes") {
+          const bad = await validateClaim(claim("explore.signup-privilege", { ...detail, body: { email: "__UNIQUE__@crenel.test", password: "__PASSWORD__" } }), env);
+          assert.match(bad.reason, /^the sign-up was refused \(HTTP 422, sent as form\) before the field was added: nothing was tested/);
+          assert.equal(bad.left, undefined);
+          // A gate on another origin, even an allowed one, is never read with a new account's session: nothing is sent.
+          const before = signups;
+          const away = await validateClaim(claim("explore.signup-privilege", { ...detail, gateUrl: "http://127.0.0.1:9/admin" }), env);
+          assert.match(away.reason, /the gate is read only on the declared stagingUrl's origin/);
+          assert.equal(signups, before);
+          // Without active mode nothing is sent.
+          const ro = await validateClaim(claim("explore.signup-privilege", detail), { ...env, scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base }) });
+          assert.match(ro.reason, /needs allowActiveTesting/);
+          assert.equal(signups, before);
+        }
+      } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+    }
+  } finally { if (prev === undefined) delete process.env.CRENEL_T_SIGNUP_PW; else process.env.CRENEL_T_SIGNUP_PW = prev; }
+});
