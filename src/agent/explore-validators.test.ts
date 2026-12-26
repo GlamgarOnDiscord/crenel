@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Scope } from "../core/scope.js";
-import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, familiesWithin, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_TIMING_COST, type Claim, type ValidatorEnv } from "./validators.js";
+import { actorIds, controlUrl, ownObjectUrls, isTimeout, probeBreaker, sendAs, validateClaim, familiesWithin, INJECTION_KINDS, INJECTION_KIND_COST, INJECTION_READ_COST, INJECTION_TIMING_COST, type Claim, type ValidatorEnv } from "./validators.js";
 import { freeArgsProblem, freeArgv } from "../toolbox/free-args.js";
 
 // Key-shaped strings are assembled at run time, so the test file itself holds no secret a scanner would flag.
@@ -2813,4 +2813,67 @@ test("injection: a partial sweep says so on every way out, and never counts the 
     // A named family is untouched by the run's selection.
     assert.doesNotMatch((await validateClaim({ id: "c", class: "explore.injection", source: "llm", detail: { url: "/gone", param: "q", kind: "command" } }, env)).reason, /request budget did not hold/);
   } finally { srv.close(); }
+});
+
+test("injection: on a route whose answer redirects, the probe families are packed again at what a request really costs", async () => {
+  // A form that answers every POST with a redirect to the page that shows the result: two requests a probe.
+  // The same form on /direct answers in place: one request a probe.
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://x");
+    if (req.method === "POST" && u.pathname === "/hop") { req.resume(); req.on("end", () => { res.writeHead(302, { location: "/shown" }); res.end(); }); return; }
+    res.writeHead(200, { "content-type": "text/html" }); res.end("<html><body><p>nothing found</p></body></html>");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+  const dir = mkdtempSync(join(tmpdir(), "crenel-hop-"));
+  try {
+    const fresh = () => new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, allowActiveTesting: true, stagingUrl: base });
+    const run = async (detail: Record<string, unknown>, room?: number, opts: { scope?: Scope; held?: (typeof INJECTION_KINDS)[number][] } = {}) => {
+      const scope = opts.scope ?? fresh(), before = scope.requestsSent;
+      const v = await validateClaim(claim("explore.injection", { param: "q", where: "body", method: "POST", value: "tea", ...detail }), { scope, projectDir: dir, stagingUrl: base, checks: [], options: {}, ...(room === undefined ? {} : { injectionRoom: room }), ...(opts.held ? { injectionFamilies: opts.held } : {}) });
+      return { v, sent: scope.requestsSent - before };
+    };
+    // 60 requests left, two a probe, four spent on the reference answer asked twice: 28 probes fit, which is xss,
+    // template and command, each whole. sql does not.
+    const hop = await run({ url: "/hop" }, 60);
+    assert.equal(hop.v.state, "unproven");
+    assert.match(hop.v.reason, /Only the xss, template, command probes were sent: the request budget did not hold the others \(sql, nosql, code\): each request to \/hop costs 2 \(its answer redirects/);
+    assert.ok(hop.sent <= 60, `the sweep stays within what was left (${hop.sent} sent)`);
+    // What the loop packed at one request a probe (sql, xss, template in 60) is packed again whole: command fits
+    // in the room sql leaves, and is sent.
+    const repacked = await run({ url: "/hop" }, 60, { held: ["sql", "xss", "template"] });
+    assert.match(repacked.v.reason, /Only the xss, template, command probes were sent/);
+    // The same room on a route that answers in place: nothing is packed again, every family is sent as before.
+    const direct = await run({ url: "/direct" }, 60);
+    assert.doesNotMatch(direct.v.reason, /Only the/);
+    assert.ok(direct.sent > hop.sent, "a full sweep sends more than the packed one");
+    // Without what the budget holds (a validator run alone), the route is swept whole whatever a probe costs.
+    assert.doesNotMatch((await run({ url: "/hop" })).v.reason, /Only the/);
+    // A family asked for by name that no longer fits at that cost is refused with the count, and sends nothing more.
+    const named = await run({ url: "/hop", kind: "sql" }, 60);
+    assert.match(named.v.reason, /request budget too low for the sql probes: each request to \/hop costs 2 .*they need 84 requests and 56 are left/);
+    assert.equal(named.sent, 4, "the reference answer asked twice, each with its redirect");
+    // And one that fits is sent whole: as many requests as the same family asked without a budget.
+    const fits = await run({ url: "/hop", kind: "nosql" }, 60);
+    assert.doesNotMatch(fits.v.reason, /budget too low/);
+    assert.equal(fits.sent, (await run({ url: "/hop", kind: "nosql" })).sent, "the family that fits is sent whole");
+    // A family that asks no reference answer knows the cost once the route was measured in the run, and only then.
+    const scope = fresh();
+    assert.doesNotMatch((await run({ url: "/hop", kind: "xss" }, 6, { scope })).v.reason, /budget too low/, "a route never measured is not refused");
+    await run({ url: "/hop", kind: "nosql" }, 200, { scope });
+    const known = await run({ url: "/hop", kind: "xss" }, 6, { scope });
+    assert.match(known.v.reason, /request budget too low for the xss probes: each request to \/hop costs 2 .*they need 8 requests and 6 are left/);
+    assert.equal(known.sent, 0, "refused before any request");
+    // A stored value read back on another page (detail.readUrl): those reads are counted with the probes.
+    const need = INJECTION_KIND_COST.template * 2 + INJECTION_READ_COST.template!;
+    const short = await run({ url: "/hop", kind: "template", readUrl: "/shown" }, need - 1, { scope });
+    assert.match(short.v.reason, new RegExp(`request budget too low for the template probes: .*they need ${need} requests, the ${INJECTION_READ_COST.template} reads of /shown included, and ${need - 1} are left`));
+    assert.equal(short.sent, 0);
+    const enough = await run({ url: "/hop", kind: "template", readUrl: "/shown" }, need, { scope });
+    assert.doesNotMatch(enough.v.reason, /budget too low/);
+    assert.ok(enough.sent <= need, `the family and its reads stay within what was left (${enough.sent} sent)`);
+    // The reflection probes alone, packed by the loop: the route is measured first, and they are sent only if they fit.
+    const few = await run({ url: "/hop" }, 20, { held: ["xss", "template"] });
+    assert.ok(few.sent <= 20, `packed families stay within what was left (${few.sent} sent)`);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });

@@ -116,6 +116,8 @@ export interface ValidatorEnv {
   pagesPerAccount?: number;
   /** The probe families an injection claim that names none may send, when the request budget no longer holds them all (familiesWithin). */
   injectionFamilies?: readonly InjectionKind[];
+  /** What the run's request budget still holds for an injection claim. The validator packs its probe families again when a request to the route costs more than one (an answer that redirects). */
+  injectionRoom?: number;
 }
 
 export interface Validator {
@@ -1209,6 +1211,8 @@ export function familiesWithin(left: number, timing = false, skip: readonly Inje
   }
   return out;
 }
+/** What a request to a route was seen to cost in a run (one, or one for every redirect hop followed), by scope and by method and path. */
+const hopSeen = new WeakMap<object, Map<string, number>>();
 /** What detail.readUrl adds to an injection claim: one read of the page that renders the stored value after each probe of the family. */
 export const INJECTION_READ_COST: Partial<Record<InjectionKind, number>> = { template: 4, command: 10 };
 /** What the time-based probes add to an injection claim that asks for them (detail.timing): three forms, six samples each. */
@@ -1278,14 +1282,19 @@ const exploreInjectionValidator: Validator = {
     // A value in a cookie of the client's own is one only that client sends: markup it brings back runs in the
     // browser that sent it and in no other, so the reflection probes are not sent there.
     // A claim that names no family sends them all, or those the run says its request budget still holds.
-    const held = !kind && env.injectionFamilies ? env.injectionFamilies : null;
-    const want = (...k: InjectionKind[]) => (kind ? k.includes(kind) : !held || k.some((x) => held.includes(x))) && !(where === "cookie" && k.length === 1 && k[0] === "xss");
+    let held: readonly InjectionKind[] | null = !kind && env.injectionFamilies ? env.injectionFamilies : null;
+    const want = (...k: InjectionKind[]) => { const h = held; return (kind ? k.includes(kind) : !h || k.some((x) => h.includes(x))) && !(where === "cookie" && k.length === 1 && k[0] === "xss"); };
     // What a partial sweep says of itself, on every way out: the families sent (the reflection probes are never
     // sent for a cookie) and the ones the budget did not hold.
-    const sentFamilies = held?.filter((k) => !(where === "cookie" && k === "xss")) ?? [];
-    const only = kind ? ` Only the ${kind} probes were sent (detail.kind): submit it without kind to send every family.`
-      : held ? ` Only the ${sentFamilies.join(", ") || "no"} probes were sent: the request budget did not hold the others (${INJECTION_KINDS.filter((k) => !sentFamilies.includes(k)).join(", ")}), which says nothing about them.` : "";
-    const partial = held ? only : "";
+    // Said again once the real cost of a request to this route is measured (hopNote, below).
+    let sentFamilies: InjectionKind[] = [], only = "", partial = "", hopNote = "";
+    const describe = () => {
+      sentFamilies = held?.filter((k) => !(where === "cookie" && k === "xss")) ?? [];
+      only = kind ? ` Only the ${kind} probes were sent (detail.kind): submit it without kind to send every family.`
+        : held ? ` Only the ${sentFamilies.join(", ") || "no"} probes were sent: the request budget did not hold the others (${INJECTION_KINDS.filter((k) => !sentFamilies.includes(k)).join(", ")})${hopNote}, which says nothing about them.` : "";
+      partial = held ? only : "";
+    };
+    describe();
 
     // Second order (detail.readUrl): the request stores the value and another page renders it. Only a computation
     // tied to a nonce is read there (a template the page evaluates, a command a later step runs): the nonce is
@@ -1316,7 +1325,40 @@ const exploreInjectionValidator: Validator = {
     let marks: Volatile[] = [];
     let base0: Awaited<ReturnType<typeof fetchWith>> | null = null;
     const still = <A extends { body: string }>(a: A): A => (marks.length ? { ...a, body: steady(a.body, marks) } : a);
-    if (want("sql", "nosql", "code")) { try { base0 = await fetchWith(baseVal); marks = volatileMarks(base0.body, (await fetchWith(baseVal)).body) ?? []; } catch { base0 = null; /* each family reports its own failure */ } }
+    // A request whose answer redirects costs one request for every hop followed, and the reserves count one a
+    // probe. The reference answer is asked twice anyway: the second one says what a request costs on this route
+    // (the first may also open the account's session or learn a form's token). The cost is kept for the run, so a
+    // claim that asks no reference answer (a family named, or the reflection probes alone) knows it too.
+    const routeKey = `${base.method ?? "GET"} ${pathOnly(url0).split("?")[0]}`, spentAt = env.scope.requestsSent;
+    let hop = hopSeen.get(env.scope)?.get(routeKey) ?? 0;
+    // The families that compare answers ask the reference answer themselves: it is in their reserve. Asked for the
+    // others alone, it is not, and what is left is counted again below.
+    const comparing = want("sql", "nosql", "code");
+    if (comparing || (env.injectionRoom !== undefined && !kind && !hop)) {
+      try {
+        base0 = await fetchWith(baseVal);
+        const before = env.scope.requestsSent, again = await fetchWith(baseVal);
+        hop = Math.max(1, env.scope.requestsSent - before);
+        hopSeen.set(env.scope, (hopSeen.get(env.scope) ?? new Map<string, number>()).set(routeKey, hop));
+        marks = volatileMarks(base0.body, again.body) ?? [];
+      } catch { base0 = null; /* each family reports its own failure */ }
+    }
+    // More than one request a probe: the families are packed again at that cost, each whole or not at all, so the
+    // sweep is never cut halfway by the end of the budget. A family asked for by name that no longer fits is refused.
+    if (env.injectionRoom !== undefined && (hop > 1 || (!comparing && env.scope.requestsSent > spentAt))) {
+      hop = Math.max(1, hop);
+      const left = Math.max(0, env.injectionRoom - (env.scope.requestsSent - spentAt)), room = Math.floor(left / hop);
+      const why = `each request to ${pathOnly(url0)} costs ${hop} (its answer redirects, and every hop followed is a request)`;
+      if (kind) {
+        const cost = INJECTION_KIND_COST[kind] + (kind === "sql" && d.timing === true ? INJECTION_TIMING_COST : 0);
+        // A stored value is read back after each probe, on another route: at what that one was seen to cost, else one.
+        const reads = readAt ? INJECTION_READ_COST[kind] ?? 0 : 0, need = cost * hop + reads * (readAt ? hopSeen.get(env.scope)?.get(`GET ${pathOnly(readAt).split("?")[0]}`) ?? 1 : 1);
+        if (need > left) return no(`request budget too low for the ${kind} probes: ${why}, so they need ${need} requests${reads ? `, the ${reads} reads of ${pathOnly(readAt!)} included,` : ""} and ${left} are left`);
+      } else {
+        const fit = familiesWithin(room, d.timing === true, where === "cookie" ? ["xss"] : []), was: readonly InjectionKind[] = held ?? INJECTION_KINDS;
+        if (was.length !== fit.length || was.some((k) => !fit.includes(k))) { held = fit; hopNote = hop > 1 ? `: ${why}` : ""; describe(); }
+      }
+    }
 
     // Multi-field JSON (e.g. a login {user, pass:"__INJECT__"}): the model gives a
     // full body with the quoted marker "__INJECT__" at the injectable field; the
