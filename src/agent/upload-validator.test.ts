@@ -13,12 +13,12 @@ import { validateClaim, type Claim, type ValidatorEnv } from "./validators.js";
 
 const claim = (detail: Record<string, unknown>): Claim => ({ id: "c1", class: "explore.upload", source: "llm", detail });
 
-type Profile = { name: string; email: string; bio: string };
-async function withUploads(fn: (env: ValidatorEnv, app: { files: Map<string, { type: string; body: string }>; posts: string[]; profile: Profile }) => Promise<void>, active = true): Promise<void> {
-  const files = new Map<string, { type: string; body: string }>(), posts: string[] = [];
-  const profile: Profile = { name: "Ada O'Neil", email: "ada@example.org", bio: "Tea & maps" };
+type Profile = { name: string; email: string; bio: string; news: string };
+async function withUploads(fn: (env: ValidatorEnv, app: { files: Map<string, { type: string; body: string }>; posts: string[]; forms: string[]; profile: Profile }) => Promise<void>, active = true): Promise<void> {
+  const files = new Map<string, { type: string; body: string }>(), posts: string[] = [], forms: string[] = [];
+  const profile: Profile = { name: "Ada O'Neil", email: "ada@example.org", bio: "Tea & maps", news: "on" };
   const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/</g, "&lt;");
-  const profileForm = (action: string, enctype: string) => `<form action="/search"><input name="q" value=""></form><form action="${action}" method="post"${enctype}><input name="name" value="${esc(profile.name)}"><input name="email" value="${esc(profile.email)}"><textarea name="bio">${esc(profile.bio)}</textarea><input type="password" name="password"><input type="file" name="pic"><button name="go">Save</button></form>`;
+  const profileForm = (action: string, enctype: string) => `<form action="/search"><input name="q" value=""></form><form action="${action}" method="post"${enctype}><input name="name" value="${esc(profile.name)}"><input name="email" value="${esc(profile.email)}"><textarea name="bio">${esc(profile.bio)}</textarea><input type="checkbox" name="news"${profile.news ? " checked" : ""}><input type="password" name="password"><input type="file" name="pic"><button name="go">Save</button></form>`;
   let avatar = "", n = 0;
   const srv = createServer((req, res) => {
     const u = new URL(req.url!, "http://x");
@@ -35,11 +35,13 @@ async function withUploads(fn: (env: ValidatorEnv, app: { files: Map<string, { t
         posts.push(`${u.pathname} ${part?.[2] ?? "-"} ${part?.[3] ?? "-"}`);
         if (!who) return send(302, "", { location: "/login" });
         // A profile route that reads a url-encoded body only and saves every field it expects, read or not.
-        if (u.pathname === "/profile") { const q = req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded") ? new URLSearchParams(raw) : new URLSearchParams(); profile.name = q.get("name") ?? ""; profile.email = q.get("email") ?? ""; profile.bio = q.get("bio") ?? ""; return send(302, "", { location: "/profile" }); }
+        if (u.pathname === "/profile") { const q = req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded") ? new URLSearchParams(raw) : new URLSearchParams(); profile.name = q.get("name") ?? ""; profile.email = q.get("email") ?? ""; profile.bio = q.get("bio") ?? ""; profile.news = q.get("news") ?? ""; forms.push(raw); return send(302, "", { location: "/profile" }); }
+        // The same, but a form sent back is saved under a default name: filled again, not as it was.
+        if (u.pathname === "/renamed") { const q = req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded") ? new URLSearchParams(raw) : new URLSearchParams(); profile.name = q.has("name") ? "Member" : ""; profile.email = q.get("email") ?? ""; profile.bio = q.get("bio") ?? ""; profile.news = q.get("news") ?? ""; return send(302, "", { location: "/renamed" }); }
         // One that reads a multipart body, stores the file where it is served, and saves every field the same way.
         if (u.pathname === "/account") {
           const f = (n: string) => new RegExp(`name="${n}"\\r\\n\\r\\n([\\s\\S]*?)\\r\\n--`).exec(raw)?.[1] ?? "";
-          profile.name = f("name"); profile.email = f("email"); profile.bio = f("bio");
+          profile.name = f("name"); profile.email = f("email"); profile.bio = f("bio"); profile.news = f("news");
           if (part?.[2]) files.set(`/pics/${part[2]}`, { type: ext === "html" ? "text/html" : "text/plain", body: part[4]! });
           return send(200, part?.[2] ? `<p>Saved <a href="/pics/${part[2]}">${part[2]}</a></p>` : "<p>Saved</p>");
         }
@@ -55,7 +57,7 @@ async function withUploads(fn: (env: ValidatorEnv, app: { files: Map<string, { t
         return send(404, "nope");
       }
       if (u.pathname === "/me") return who ? send(200, `<h1>Me</h1><img src="/img/logo.png">${avatar ? `<img src="${avatar.slice(1)}">` : ""}<form action="/avatar" method="post" enctype="multipart/form-data"><input type="file" name="avatar"></form>`) : send(302, "", { location: "/login" });
-      if (u.pathname === "/profile") return who ? send(200, profileForm("/profile", "")) : send(302, "", { location: "/login" });
+      if (u.pathname === "/profile" || u.pathname === "/renamed") return who ? send(200, profileForm(u.pathname, "")) : send(302, "", { location: "/login" });
       if (u.pathname === "/account") return who ? send(200, profileForm("/account", ' enctype="multipart/form-data"')) : send(302, "", { location: "/login" });
       // The application that answers every address under /shell with a page that echoes the address.
       if (u.pathname.startsWith("/shell")) return send(200, `<p>You asked for ${decodeURIComponent(u.pathname)}</p>`);
@@ -72,7 +74,7 @@ async function withUploads(fn: (env: ValidatorEnv, app: { files: Map<string, { t
   const dir = mkdtempSync(join(tmpdir(), "crenel-upload-"));
   try {
     const env: ValidatorEnv = { scope: new Scope({ allowedHosts: ["127.0.0.1"], allowPrivate: true, stagingUrl: base, allowActiveTesting: active }), projectDir: dir, stagingUrl: base, checks: [], options: { "authz-matrix": { accounts: { a: { token: "tok-a" } } } } };
-    await fn(env, { files, posts, profile });
+    await fn(env, { files, posts, forms, profile });
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -155,11 +157,21 @@ test("upload: a record the upload emptied is put back the way a browser sends th
     // empty form and saved. The validator sees the fields empty, sends the form back, and stops.
     const v = await validateClaim(claim({ url: "/profile", field: "pic", fields: { name: was.name, email: was.email }, as: "a", readUrl: "/profile" }), env);
     assert.equal(v.state, "unproven");
-    assert.match(v.reason, /the upload emptied 3 fields of the form \/profile shows around "pic" \(name, email, bio\): the route did not read them from a multipart body \(a browser sends that form url-encoded/);
+    assert.match(v.reason, /the upload emptied 4 fields of the form \/profile shows around "pic" \(name, email, bio, news\): the route did not read them from a multipart body \(a browser sends that form url-encoded/);
     assert.match(v.reason, /so no other file was sent; the form was sent back as the page showed it before, and the page shows the values again/);
     assert.deepEqual(app.profile, was, "every field is back, the one the claim did not give and the escaped ones included");
     assert.deepEqual(app.posts.map((p) => p.split(" ")[1] === "-" ? "form" : "file"), ["file", "form"], "one file, then the form: the file is not sent again as an image");
     assert.doesNotMatch(v.reason, /Ada|example\.org|Tea/, "the reason names the fields, never their values");
+    // What went back is what a browser sends with no file chosen: every entry, and the file field empty.
+    assert.deepEqual([...new URLSearchParams(app.forms.at(-1)).keys()], ["name", "email", "bio", "news", "pic"]);
+    assert.equal(new URLSearchParams(app.forms.at(-1)).get("pic"), "");
+  });
+  await withUploads(async (env, app) => {
+    // A route that fills the name with something else when the form comes back: filled is not put back.
+    const v = await validateClaim(claim({ url: "/renamed", field: "pic", as: "a", readUrl: "/renamed" }), env);
+    assert.equal(v.state, "unproven");
+    assert.match(v.reason, /the form was sent back as the page showed it before, but the page does not show the values it had: account A's record is left changed/);
+    assert.equal(app.profile.name, "Member");
   });
   await withUploads(async (env, app) => {
     const was = { ...app.profile };
@@ -168,7 +180,7 @@ test("upload: a record the upload emptied is put back the way a browser sends th
     const v = await validateClaim(claim({ url: "/account", field: "pic", fields: { name: was.name, email: was.email }, as: "a", readUrl: "/account" }), env);
     assert.equal(v.state, "proven", v.reason);
     assert.match(v.reason, /the \.html file account A uploaded is served as a page at \/pics\/cr\w+\.html/);
-    assert.match(v.reason, /the upload emptied 1 field of the form \/account shows around "pic" \(bio\); the form was sent back as the page showed it before, and the page shows the values again/);
+    assert.match(v.reason, /the upload emptied 2 fields of the form \/account shows around "pic" \(bio, news\); the form was sent back as the page showed it before, and the page shows the values again/);
     assert.deepEqual(app.profile, was);
   });
   await withUploads(async (env, app) => {

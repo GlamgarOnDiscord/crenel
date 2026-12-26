@@ -62,7 +62,7 @@ export function fieldRaw(body: string, field: string): string | number | boolean
   return walk(root);
 }
 
-const unescapeHtml = (t: string) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (m: string, d: string | undefined, h: string | undefined, n: string | undefined) => d || h ? ((c) => (c <= 0x10ffff ? String.fromCodePoint(c) : m))(d ? Number(d) : parseInt(h!, 16)) : ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[n!.toLowerCase()]!);
+export const unescapeHtml = (t: string) => t.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (m: string, d: string | undefined, h: string | undefined, n: string | undefined) => d || h ? ((c) => (c <= 0x10ffff ? String.fromCodePoint(c) : m))(d ? Number(d) : parseInt(h!, 16)) : ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[n!.toLowerCase()]!);
 
 /** What to write to put a field back: a value read from a page is text, and a route that was just given a number or a
  * boolean is given the same kind again when the text reads as one. A value read from JSON keeps its own type. Pure. */

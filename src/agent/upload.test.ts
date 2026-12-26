@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { codeFile, markupFile, servedCandidates, serverKind, uploadOracle, type Served, fileForm, emptiedFields } from "./upload.js";
+import { codeFile, markupFile, servedCandidates, serverKind, uploadOracle, type Served, fileForm, emptiedFields, sameFields } from "./upload.js";
 
 const s = (status: number, body: string, contentType = "text/html", extra: Partial<Served> = {}): Served => ({ status, body, contentType, ...extra });
 const gone = s(404, "not found");
@@ -62,17 +62,31 @@ test("servedCandidates: the address that names the file, then what the page carr
   assert.deepEqual(servedCandidates({ name: "cr1.html", uploadUrl: up, response: { body: "", location: "/files/77.html" } }), ["http://t/files/77.html"]);
 });
 
-test("fileForm, emptiedFields: the form around the file field, how a browser sends it, and what a write emptied", () => {
-  const page = (name: string, bio: string, enctype = "") => `<form action="/search"><input name="q" value="x"></form><!-- <form><input type="file" name="pic"><input name="old" value="1"></form> --><form method="post"${enctype}><input name="name" value="${name}"><textarea name="bio">${bio}</textarea><input type="password" name="password" value="s3cret"><input type=file name=pic><input type="file" name="other"><button name="go">Save</button></form>`;
-  const before = fileForm(page("Ada &amp; Co", "Tea"), "pic");
-  assert.deepEqual(before, { multipart: false, values: { name: "Ada & Co", bio: "Tea" } }, "the other form, the commented one, the password and the files are left out");
-  assert.equal(fileForm(page("Ada", "Tea", ' enctype="multipart/form-data"'), "pic")?.multipart, true);
-  assert.equal(fileForm(page("Ada", "Tea"), "avatar"), null, "no form with that file field");
+test("fileForm, emptiedFields, sameFields: the form around the file field, what a browser sends for it, and what a write emptied", () => {
+  const page = (o: { name?: string; bio?: string; news?: boolean; plan?: string; enctype?: string } = {}) => `<form action="/search"><input name="q" value="x"></form><!-- <form><input type="file" name="pic"><input name="old" value="1"></form> -->`
+    + `<form id="me" action="/me" method="post"${o.enctype ?? ""}><input name="name" value="${o.name ?? "Ada &amp; Co"}"><textarea name="bio">${o.bio ?? "Tea <!-- kept -->"}</textarea><input type="password" name="password" value="s3cret">`
+    + `<input type="checkbox" name="news"${o.news === false ? "" : " checked"}><select name="plan"><option value="">none</option><option value="pro"${o.plan === "" ? "" : " selected"}>Pro</option></select>`
+    + `<input name="frozen" value="1" disabled><input type=file name=pic><input type="file" name="other"><button name="go">Save</button></form><input name="city" value="Brest" form="me"><input name="elsewhere" value="1" form="other">`;
+  const before = fileForm(page(), "pic")!;
+  assert.deepEqual(before, { multipart: false, names: ["name", "bio", "news", "plan", "city"], entries: [["name", "Ada & Co"], ["bio", "Tea <!-- kept -->"], ["news", "on"], ["plan", "pro"], ["city", "Brest"]] },
+    "the other form, the commented one, the password, the files, the button, the disabled field and another form's control are left out; a comment mark in a textarea is text; a control that names the form is its own");
+  assert.equal(fileForm(page({ enctype: ' enctype="multipart/form-data"' }), "pic")?.multipart, true);
+  assert.equal(fileForm(page(), "avatar"), null, "no form with that file field");
   assert.equal(fileForm("<h1>Sign in</h1><form><input name=user></form>", "pic"), null);
-  assert.deepEqual(emptiedFields(before!.values, fileForm(page("", "Tea"), "pic")!.values), ["name"]);
-  assert.deepEqual(emptiedFields(before!.values, fileForm(page("", ""), "pic")!.values), ["name", "bio"]);
-  assert.deepEqual(emptiedFields(before!.values, fileForm(page("Bob", "Coffee"), "pic")!.values), [], "a changed value is not an emptied one");
-  assert.deepEqual(emptiedFields({ name: "", bio: "Tea" }, { name: "", bio: "Tea" }), [], "empty before is not emptied");
-  assert.deepEqual(emptiedFields(before!.values, undefined), [], "another page answered: nothing is concluded");
-  assert.deepEqual(emptiedFields(before!.values, { bio: "Tea" }), [], "a field the page no longer shows is not counted");
+  assert.deepEqual(emptiedFields(before, fileForm(page({ name: "" }), "pic")), ["name"]);
+  assert.deepEqual(emptiedFields(before, fileForm(page({ name: "", bio: "", news: false, plan: "" }), "pic")), ["name", "bio", "news", "plan"], "a box unchecked and a choice lost are emptied fields too");
+  assert.deepEqual(emptiedFields(before, fileForm(page({ name: "Bob", bio: "Coffee" }), "pic")), [], "a changed value is not an emptied one");
+  assert.deepEqual(emptiedFields(fileForm(page({ name: "" }), "pic")!, fileForm(page({ name: "" }), "pic")), [], "empty before is not emptied");
+  assert.deepEqual(emptiedFields(before, null), [], "another page answered: nothing is concluded");
+  assert.deepEqual(emptiedFields(before, { multipart: false, names: ["bio"], entries: [["bio", "Tea"]] }), [], "a field the page no longer shows is not counted");
+  // Put back means the same values, not merely values.
+  assert.equal(sameFields(["name", "news"], before, fileForm(page(), "pic")), true);
+  assert.equal(sameFields(["name"], before, fileForm(page({ name: "Bob" }), "pic")), false, "another value is not the value it had");
+  assert.equal(sameFields(["name"], before, null), false);
+  // Two forms with the same file field: the one whose action is the upload's address, else the first.
+  const two = `<form action="/banner" method="post"><input name="title" value="Hello"><input type="file" name="pic"></form><form method="post"><input name="name" value="Ada"><input type="file" name="pic"></form>`;
+  assert.deepEqual(fileForm(two, "pic")?.names, ["title"]);
+  assert.deepEqual(fileForm(two, "pic", { upload: "http://h/profile?id=3", page: "http://h/profile?id=3&tab=1" })?.names, ["name"], "a form with no action posts to its own page");
+  assert.deepEqual(fileForm(two, "pic", { upload: "http://h/banner", page: "http://h/profile" })?.names, ["title"]);
+  assert.deepEqual(fileForm(two, "pic", { upload: "http://h/api/upload", page: "http://h/profile" })?.names, ["title"], "no form posts there: the first one");
 });
