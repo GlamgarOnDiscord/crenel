@@ -15,6 +15,7 @@
 
 import { actingPath } from "./gate.js";
 import { cspForbidsInline } from "./inject.js";
+import { unescapeHtml } from "./massassign.js";
 
 export interface Served { status: number; body: string; contentType: string; disposition?: string | null; csp?: string | null }
 const ok2xx = (s: number) => s >= 200 && s < 300;
@@ -78,6 +79,88 @@ export function servedCandidates(input: { name: string; uploadUrl: string; respo
   }
   if (input.dir) add(input.name, new URL(input.dir.endsWith("/") ? input.dir : `${input.dir}/`, input.uploadUrl).toString());
   return out.slice(0, 4);
+}
+
+/**
+ * A form with a file field: how a browser sends it, the names of its other controls, what a browser would send for
+ * them, and the same entries as the page wrote them (`raw`, entities not decoded), to compare two reads of the page.
+ */
+export interface FileForm { multipart: boolean; names: string[]; entries: [string, string][]; raw: [string, string][] }
+
+/**
+ * The form a page shows around a file field: how a browser sends it (a form with no multipart enctype is sent
+ * url-encoded, the file's name in place of the file), its other named controls, and the entries a browser would
+ * send for them: every text field, each checked box, each chosen option. Controls that stand outside the form and
+ * name it (the `form` attribute) are its own. Passwords, files and buttons have no value to read; a disabled
+ * control, one in a disabled fieldset and a disabled option are not sent. What a browser does not render (a
+ * comment, a script, a style, a template) is not a form, and what is typed in a textarea is text. Where several
+ * forms carry that file field, the one whose action is the upload's address. Null when the page shows no form with
+ * that file field. Pure.
+ */
+export function fileForm(html: string, field: string, at?: { upload: string; page: string }): FileForm | null {
+  const live = html.replace(/<textarea\b[\s\S]*?<\/textarea\s*>|<!--[\s\S]*?-->|<(script|style|template)\b[\s\S]*?<\/\1\s*>/gi, (m) => (/^<textarea/i.test(m) ? m : ""));
+  // The same page, the text of its textareas blanked: tags are looked for here, so one typed in a textarea is not one.
+  const tags = live.replace(/(<textarea\b[^>]*>)([\s\S]*?)(?=<\/textarea)/gi, (_m, open: string, text: string) => open + " ".repeat(text.length)), lower = tags.toLowerCase();
+  const rawAttr = (tag: string, name: string): string | undefined => { const m = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, "i").exec(tag); return m ? m[1] ?? m[2] ?? m[3] ?? "" : undefined; };
+  const attr = (tag: string, name: string): string | undefined => { const v = rawAttr(tag, name); return v === undefined ? undefined : unescapeHtml(v); };
+  const off = [...tags.matchAll(/<fieldset\b[^>]*\sdisabled\b[^>]*>[\s\S]*?(?:<\/fieldset\s*>|$)/gi)].map((m) => [m.index!, m.index! + m[0].length] as const);
+  const found: { form: FileForm; action: string }[] = [];
+  for (const m of tags.matchAll(/<form\b([^>]*)>([\s\S]*?)(?:<\/form>|(?=<form\b)|$)/gi)) {
+    const head = `<form ${m[1] ?? ""}>`, from = m.index!, to = from + m[0].length, id = attr(head, "id");
+    const form: FileForm = { multipart: /^multipart\/form-data/i.test(attr(head, "enctype") ?? ""), names: [], entries: [], raw: [] };
+    const add = (name: string, raw: string, value = unescapeHtml(raw)) => { form.entries.push([name, value]); form.raw.push([name, raw]); };
+    let file = false;
+    for (const c of tags.matchAll(/<(input|textarea|select)\b[^>]*>/gi)) {
+      const tag = c[0], kind = c[1]!.toLowerCase(), i = c.index!, owner = attr(tag, "form");
+      if (owner !== undefined ? owner !== id || !id : i < from || i >= to) continue;
+      const name = attr(tag, "name");
+      if (!name || /\sdisabled\b/i.test(tag) || off.some(([a, b]) => i > a && i < b)) continue;
+      const type = kind === "input" ? (attr(tag, "type") ?? "text").toLowerCase() : kind;
+      if (type === "file") { if (name === field) file = true; continue; }
+      if (["password", "submit", "button", "image", "reset"].includes(type)) continue;
+      const end = kind === "input" ? i + tag.length : lower.indexOf(`</${kind}`, i + tag.length);
+      if (end < 0) continue;
+      if (!form.names.includes(name)) form.names.push(name);
+      const inner = live.slice(i + tag.length, end);
+      if (type === "checkbox" || type === "radio") { if (/\schecked\b/i.test(tag)) add(name, rawAttr(tag, "value") ?? "on"); }
+      else if (kind === "input") add(name, rawAttr(tag, "value") ?? "");
+      else if (kind === "textarea") add(name, inner.replace(/^\r?\n/, ""));
+      else {
+        // The options marked, or the first one where none is and the list takes one: a browser shows that one.
+        const options = [...inner.matchAll(/<option\b[^>]*>([^<]*)/gi)].map((o) => ({ tag: o[0].slice(0, o[0].indexOf(">") + 1), text: o[1]!.trim() })).filter((o) => !/\sdisabled\b/i.test(o.tag));
+        const chosen = options.filter((o) => /\sselected\b/i.test(o.tag));
+        for (const o of chosen.length ? chosen : /\smultiple\b/i.test(tag) ? [] : options.slice(0, 1)) add(name, rawAttr(o.tag, "value") ?? o.text);
+      }
+    }
+    if (file) found.push({ form, action: attr(head, "action") ?? "" });
+  }
+  if (!found.length) return null;
+  const path = (raw: string, base: string): string | null => { try { return new URL(raw, base).pathname; } catch { return null; } };
+  const target = at ? path(at.upload, at.page) : null;
+  return (target === null ? undefined : found.find((x) => path(x.action || at!.page, at!.page) === target))?.form ?? found[0]!.form;
+}
+
+/** What a browser would send for one field of the form, in order. */
+const sentFor = (form: FileForm, name: string): string[] => form.entries.filter(([n]) => n === name).map(([, v]) => v);
+
+/**
+ * The fields a write emptied: those the form sent a value for before it and shows empty, unchecked or unchosen
+ * after it. A route that does not read a multipart body reads no field of it, and one that then saves the form
+ * saves it empty: the account's own record is wiped by the upload meant to test it. A field the page no longer
+ * shows is not counted (another page answered). Pure.
+ */
+export function emptiedFields(before: FileForm, after: FileForm | null | undefined): string[] {
+  return after ? before.names.filter((n) => sentFor(before, n).some((v) => v !== "") && after.names.includes(n) && sentFor(after, n).every((v) => v === "")) : [];
+}
+
+/**
+ * Whether the page writes the fields named the same way in both forms: what was emptied is back as it was, not
+ * merely filled. Compared as written, entities not decoded: a value this reader decoded wrongly (an entity it does
+ * not know) comes back written another way, and is not called put back. Pure.
+ */
+export function sameFields(names: string[], before: FileForm, after: FileForm | null | undefined): boolean {
+  const written = (f: FileForm, name: string) => JSON.stringify(f.raw.filter(([n]) => n === name).map(([, v]) => v));
+  return !!after && names.every((n) => written(before, n) === written(after, n));
 }
 
 const ACTIVE_TYPE = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml)\b/i;
